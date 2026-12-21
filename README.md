@@ -1,8 +1,381 @@
 # mothtrap-python
 
-Mothtrap is a self-hosted error tracker. This repo holds the Python SDK of [Mothtrap](https://github.com/amedina068/mothtrap). It sends errors and log messages with the Mothtrap ingest protocol v1.
+Mothtrap is a self-hosted error tracker. This package is the Python SDK of [Mothtrap](https://github.com/amedina068/mothtrap). It sends errors and log messages with the Mothtrap ingest protocol v1.
 
-The SDK is in development. No version is on PyPI yet.
+The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, WSGI and ASGI integrations import their framework only when your app uses them.
+
+## Support
+
+| SDK | Protocol | Oldest Mothtrap | Python |
+|---|---|---|---|
+| 0.1.x | 1.2 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
+
+The SDK sends the header `Mothtrap-Protocol: 1.2`. It sends only `event` items, so a server of protocol 1.0 or 1.1 accepts them.
+
+## Install
+
+Version 0.1.0 is not on PyPI yet. After the first release, install it with pip or uv:
+
+```sh
+pip install mothtrap
+uv add mothtrap
+```
+
+The extras `django`, `flask`, `fastapi` and `starlette` install a supported version of the framework. The SDK does not need them.
+
+## Quick start
+
+1. Open the project in Mothtrap. Copy the server key (`mts_...`) from the Keys page.
+2. Set the URL and the key in the environment:
+
+   ```dotenv
+   MOTHTRAP_URL=https://errors.example.com
+   MOTHTRAP_KEY=mts_...
+   ```
+
+3. Start the SDK as early as possible, for example at the top of the entry point of your app:
+
+   ```python
+   import mothtrap
+
+   mothtrap.init(environment="production")
+   ```
+
+`init()` installs `sys.excepthook` and `threading.excepthook`. Each hook keeps the hook that the app had before. The SDK sends the events from a background thread. At exit, it sends the queued events for up to 2 seconds.
+
+## Send events
+
+```python
+import mothtrap
+
+try:
+    payments.charge(order)
+except Exception as error:
+    mothtrap.capture_exception(error)
+
+mothtrap.capture_message("Order {order} failed", "warning", {"order": order.id})
+
+mothtrap.add_breadcrumb("Cart loaded", "app", data={"items": 3})
+mothtrap.set_user({"id": user.id})
+mothtrap.set_tag("tenant", "acme")
+mothtrap.set_context("order", {"id": order.id})
+
+with mothtrap.new_scope() as scope:
+    scope.set_fingerprint(["payments", "{{ default }}"])
+    mothtrap.capture_exception(error)
+```
+
+A message with a placeholder, such as `{order}`, keeps its template. Mothtrap groups the events of one template in one issue.
+
+| Function | Effect |
+|---|---|
+| `init(url=None, key=None, **options) -> Client` | Makes the global client. "Options" lists the options. |
+| `capture_exception(error=None, *, level=None, mechanism=None) -> str \| None` | Sends an exception. With no argument, it sends the exception of the current `except` block. Returns the event id. A second capture of the same exception object does nothing. |
+| `capture_message(message, level="info", params=None) -> str \| None` | Sends a message. `params` is a dict for the placeholders, or a list. |
+| `capture_event(event) -> str \| None` | Sends an event in the shape of the protocol. |
+| `add_breadcrumb(message=None, category=None, *, type="default", level="info", data=None)` | Adds a breadcrumb to the current scope. |
+| `set_user(user)`, `set_tag(key, value)`, `set_tags(tags)`, `set_context(name, context)`, `set_extra(key, value)`, `set_fingerprint(parts)`, `set_transaction(name)`, `set_level(level)` | Change the current scope. |
+| `new_scope()` | A context manager with a copy of the current scope. The changes go away at the end of the block. |
+| `isolation_scope()` | A context manager with a new scope for one request, job or task. It has no breadcrumbs and no user. |
+| `get_current_scope()`, `get_global_scope()` | The current scope, and the scope of the whole process. |
+| `flush(timeout=2.0) -> bool` | Sends the queued events now. Returns `False` when the time is over. |
+| `close(timeout=None) -> bool` | Sends the queued events, then stops the global client. |
+| `last_event_id() -> str \| None` | The id of the last event. |
+| `get_client() -> Client \| None` | The global client. |
+
+Each function does nothing before `init()`. Each function catches its own errors. The SDK never throws into the app.
+
+The levels are `debug`, `info`, `warning`, `error`, `critical` and `fatal`. A function that takes a level also takes a `logging` number, for example `logging.ERROR`.
+
+## Scopes, threads and asyncio
+
+The scope holds the user, the tags, the contexts, the extra data, the fingerprint, the transaction and the breadcrumbs of the next events. The SDK keeps the scope in a `contextvars.ContextVar`:
+
+- Each thread has its own scope. A user that one thread sets does not go into the events of another thread.
+- Each asyncio task has its own scope. A task sees the data of its parent. A change in a task does not go into the parent or into the other tasks.
+- The framework integrations give each request its own scope.
+
+For a job in a worker, use `isolation_scope()`:
+
+```python
+def run_job(job):
+    with mothtrap.isolation_scope():
+        mothtrap.set_context("job", {"name": job.name, "attempts": job.attempts})
+        mothtrap.set_transaction(job.name)
+        job.run()
+```
+
+The global scope applies to all events in all threads. Change it at startup, before the app starts its threads:
+
+```python
+mothtrap.get_global_scope().set_tag("service", "billing")
+```
+
+## Logging
+
+`init()` adds one handler to the root logger. By default, each record at `INFO` or higher becomes a breadcrumb. No record becomes an event, until you set a level:
+
+```python
+import logging
+import mothtrap
+
+mothtrap.init(logging_event_level=logging.ERROR)
+```
+
+- A record with `exc_info`, for example from `logger.exception()`, sends the exception. If the SDK already captured that exception object, the record sends nothing more.
+- The event keeps the `%s` template of the record and its arguments, so Mothtrap groups the events of one log call.
+- The level of each logger of your app applies first. A record that its logger drops does not reach the handler.
+- To turn the handler off, set both `logging_breadcrumb_level` and `logging_event_level` to `None`.
+
+You can also add the handler to one logger:
+
+```python
+from mothtrap.integrations.logging import MothtrapHandler
+
+logging.getLogger("billing").addHandler(MothtrapHandler(event_level=logging.WARNING))
+```
+
+## Django
+
+Add the app and the middleware in `settings.py`. Put the middleware first:
+
+```python
+INSTALLED_APPS = [
+    "mothtrap.integrations.django",
+    # ...
+]
+
+MIDDLEWARE = [
+    "mothtrap.integrations.django.MothtrapMiddleware",
+    # ...
+]
+
+MOTHTRAP = {
+    "environment": "production",
+}
+```
+
+- The app config calls `mothtrap.init(**settings.MOTHTRAP)` when the SDK has no client. It listens to the signal `got_request_exception`.
+- The middleware gives each request its own scope. The transaction is the route, for example `POST /orders/<int:order_id>/`.
+- The user comes from `request.user` at capture time. The SDK sends only the id, unless the options allow the email and the user name.
+- The middleware is sync only. Django runs it in a thread for an async view.
+
+## Flask
+
+```python
+from flask import Flask
+import mothtrap
+from mothtrap.integrations.flask import init_app
+
+mothtrap.init(environment="production")
+app = Flask(__name__)
+init_app(app)
+```
+
+`init_app()` wraps `app.wsgi_app` with the WSGI middleware and listens to the signal `got_request_exception`. The transaction is the URL rule, for example `GET /orders/<int:order_id>`.
+
+## FastAPI and Starlette
+
+```python
+from fastapi import FastAPI
+import mothtrap
+from mothtrap.integrations.asgi import MothtrapASGIMiddleware
+
+mothtrap.init(environment="production")
+app = FastAPI()
+app.add_middleware(MothtrapASGIMiddleware)
+```
+
+The middleware captures the exceptions that the app does not handle. An `HTTPException` is not an error, so the SDK does not send it. The transaction is the route template, for example `GET /orders/{order_id}`.
+
+## Other WSGI and ASGI apps
+
+```python
+from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
+from mothtrap.integrations.asgi import MothtrapASGIMiddleware
+
+application = MothtrapWSGIMiddleware(application)  # WSGI
+app = MothtrapASGIMiddleware(app)  # ASGI
+```
+
+Each request gets its own scope and its request data. The middleware captures the exception, then raises it again.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `url` | `MOTHTRAP_URL` | The base URL of the Mothtrap server. It must start with `https://`. The SDK accepts `http://` only for an internal host (see [HTTPS and internal hosts](#https-and-internal-hosts)). A URL with a user name or a password is not valid. If the URL is not valid, the SDK logs one error and sends nothing. |
+| `key` | `MOTHTRAP_KEY` | The server key of the project (`mts_...`). A key from before the rename starts with `rbs_` and stays valid. The `repr()` of the options does not show the key. |
+| `enabled` | `True` | `False` turns off all sends. Use it in tests. |
+| `environment` | `MOTHTRAP_ENVIRONMENT`, else `production` | The environment of the events. |
+| `release` | `MOTHTRAP_RELEASE`, else the commit of `.git/HEAD` | The release of the events. The SDK reads the git files and runs no command. |
+| `dist` | `None` | The build of the release. |
+| `server_name` | the host name | The `server_name` of the events. |
+| `sample_rate` | `1.0` | The share of the events that the SDK sends, from 0 to 1. |
+| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. |
+| `before_breadcrumb` | `None` | `fn(breadcrumb, hint) -> breadcrumb or None`. Changes the breadcrumb, or returns `None` to drop it. |
+| `ignore_exceptions` | `()` | Classes, or class names such as `"PermissionError"` or `"myapp.errors.Expected"`. The SDK drops an exception of these classes and their subclasses. |
+| `max_breadcrumbs` | `50` | The number of breadcrumbs in an event (0 to 100). |
+| `send_user_email` | `False` | Sends `user.email`. |
+| `send_user_name` | `False` | Sends `user.username` and `user.name`. |
+| `send_user_ip` | `False` | Sends `user.ip_address` (the client address of a request) and the header `X-Forwarded-For`. |
+| `in_app_include`, `in_app_exclude` | `()` | Module prefixes such as `"myapp"`, or path prefixes. With a rule, each frame gets `in_app`. With no rule, the server decides. |
+| `project_root` | the current folder | Frame paths are relative to this folder. |
+| `context_lines` | `5` | The source lines before and after each frame line (0 to 5). |
+| `include_frame_vars` | `False` | Sends the local variables of each frame. |
+| `attach_stacktrace` | `False` | Adds the call stack to a message event. |
+| `request_body` | `"never"` | `"never"`, `"small"` (10 KiB or less) or `"always"` (64 KiB or less). The SDK sends only a JSON or form body. A file upload is never sent. |
+| `request_headers` | `()` | More header names to send. The default allow list is `Accept`, `Accept-Language`, `Content-Type`, `Content-Length`, `Host`, `Origin`, `Referer`, `User-Agent`, `X-Request-Id` and `X-Forwarded-For`. The SDK sends `X-Forwarded-For` only when `send_user_ip` is `True` or when this option has the name. |
+| `scrub` | `True` | Removes secrets before the send. The rules are the default PII rules of the server, plus the rules of "Privacy defaults". |
+| `scrub_fields` | `()` | More key words to remove. |
+| `timeout` | `5.0` | The timeout of one request, in seconds. The request runs in the background thread. |
+| `max_retries` | `3` | The retries of one batch. |
+| `max_retry_wait` | `10.0` | The longest `Retry-After` that the SDK waits for. A longer wait drops the batch. |
+| `compress` | `True` | Compresses a body larger than 1 KiB with gzip. |
+| `max_queue_size` | `500` | The number of events that wait for the background thread. When the queue is full, the SDK drops the new event. |
+| `shutdown_timeout` | `2.0` | The time to send the queued events at exit and after an uncaught exception, in seconds. |
+| `register_error_handlers` | `True` | Installs `sys.excepthook` and `threading.excepthook`. |
+| `logging_breadcrumb_level` | `logging.INFO` | The lowest level of a record that becomes a breadcrumb. `None` turns it off. |
+| `logging_event_level` | `None` | The lowest level of a record that becomes an event. `None` turns it off. |
+| `debug` | `False` | Logs the debug messages of the SDK, for example a full queue, to stderr. |
+| `logger` | the `mothtrap` logger | `fn(message: str) -> None`. The SDK logs its own problems here, one time for each message. |
+| `transport` | the HTTP transport | An object with `send(items, sdk)`. `MemoryTransport` keeps the events for the tests of an app. |
+
+An unknown option raises `TypeError`. A `request_body` value that is not valid raises `ValueError`. Both errors come from `init()` at startup, not from a capture.
+
+Until version 1.0.0, the SDK reads an old `RUSTYBAR_*` name when the `MOTHTRAP_*` name is not set. It then logs one warning for each old name.
+
+## HTTPS and internal hosts
+
+The SDK sends the server key in each request. On plain HTTP, each network hop between the app and the server can read the key. Thus the SDK needs `https://` for a public host.
+
+An app in Docker often reaches Mothtrap by an internal name, for example the Compose service `mothtrap`, with no TLS. The SDK accepts `http://` for these internal hosts:
+
+| Host | Example |
+|---|---|
+| `localhost` | `http://localhost:8000` |
+| A name with no dot, for example a Docker Compose service name | `http://mothtrap:8000` |
+| A name that ends in `.localhost`, `.test`, `.internal` or `.local` | `http://mothtrap.internal`, `http://host.docker.internal` |
+| A loopback or private IPv4 address: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `http://172.18.0.5:8000` |
+| The IPv6 loopback `::1`, or a unique local IPv6 address (`fc00::/7`) | `http://[fd00::5]:8000` |
+
+The SDK refuses `http://` for all other hosts:
+
+- Public names and public IP addresses.
+- Link-local addresses (`169.254.0.0/16` and `fe80::/10`). Cloud metadata services use these addresses.
+- An IPv4 address in a form other than four decimal numbers, for example `0x7f000001`, `2130706433` or `127.1`.
+- A name with no dot plus a trailing dot, for example `mothtrap.`. The trailing dot makes it a public top-level domain.
+
+The SDK reads the host from the URL text only. It does no DNS lookup. If a name with no dot resolves to a public address in your network, use `https://`.
+
+The SDK never follows a redirect, so the key never goes to another host.
+
+## Privacy defaults
+
+The SDK sends little personal data by default:
+
+- `user` has only `id`. The email, the name and the IP address need an option.
+- `request.headers` has only the allow list. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are never sent unless you add them by name.
+- No request body, no cookies, no environment variables and no local variables.
+- The scrubber puts `[Filtered]` in place of the value of each sensitive key (`password`, `token`, `secret`, `session`, `cookie` and more) and of each card number.
+
+The scrubber has the same rules as mothtrap-php, in addition to the default PII rules of the server:
+
+- More key words. A key that contains `signature`, `jwt`, `bearer`, `sessid` or `dsn` is sensitive. `sig`, `otp`, `pin` and `sid` must be a whole part of the key, for example `otp_code`. `code` and `key` must be the whole key or its last part, for example `user[code]`. So `status_code` and `cache_key_count` stay.
+- Value patterns for free text. These values become `[Filtered]`: an email address, a `Bearer` token, a JSON Web Token, a Mothtrap key (`mts_`, `mtp_`, `rbs_` or `rbp_`), a bcrypt or Argon2 hash, the password in `scheme://user:password@host`, and the value of `key=value` or `"key": "value"` with a sensitive key.
+- The free text is the exception messages, `message.formatted`, `message.params`, the breadcrumb messages, the tag values, the transaction, a request body that is a string, the query values and the source lines of the frames.
+- A placeholder with a sensitive name, for example `{password}`, gets `[Filtered]` in place of its value.
+- The `Referer` and `Origin` headers, the request URL and the URL of a breadcrumb get the URL rules. A part of the URL path becomes `[Filtered]` when it looks like a token: 32 or more letters, digits, `-` and `_`, with a digit, and not a UUID. A shorter token in the path stays. If your routes have short tokens in the path, remove them in `before_send`.
+
+## What the SDK sends
+
+- Frames are newest first. A frame has the function that holds its line, the module, the file relative to the project root, the absolute path, the line and 5 source lines before and after it.
+- The function is the qualified name, for example `Cart.total`. Python 3.11 and later give it. On Python 3.10, the SDK adds the class of `self` or `cls`.
+- A frame has `in_app` only when you set `in_app_include` or `in_app_exclude`. With a rule, a frame in `site-packages`, `dist-packages` or the standard library is not in-app. With no rule, the server applies its own rule, so the fingerprints of the server stay the same.
+- An exception chain follows `__cause__` first, then `__context__` unless `__suppress_context__` is true. The list is newest first, with at most 10 exceptions. Each cause has `mechanism.type` `chained` and `mechanism.data.relation` `__cause__` or `__context__`.
+- The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
+- A breadcrumb keeps a serialized copy of its data, not the live objects.
+- A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse.
+
+## Sending and retries
+
+The SDK sends the events from one background thread. It sends a batch at 50 events, at 1 MiB of JSON, 5 seconds after the first event, or at `flush()`.
+
+| Answer | What the SDK does |
+|---|---|
+| `202`, `422` | Done. The SDK never sends a rejected item again. |
+| A network error, `408`, `500`, `502`, `503`, `504` | Retries 3 times with a random wait of up to 1, 2 and 4 seconds. |
+| `429` | Waits for `Retry-After` when it is 10 seconds or less. Until the time is over, the SDK drops new events. A block is at most 300 seconds. |
+| `Mothtrap-Rate-Limits` (or the old `Rustybar-Rate-Limits`) | Blocks the item types of the header for the time of the header. |
+| `413` | Splits the batch in two halves one time. |
+| `400`, `415` | Drops the batch and logs one error. |
+| `401`, `403`, `404`, `405` | Turns off the client for 10 minutes and logs one error. |
+
+The requests and the waits of one batch take at most 15 seconds. After that, the SDK drops the batch. The SDK reads at most 64 KiB of the body of an answer.
+
+After `os.fork()`, the SDK starts a new background thread in the child process on the first capture.
+
+## Test your app
+
+Use `MemoryTransport` to check the events in the tests of your app:
+
+```python
+import mothtrap
+
+
+def test_checkout_reports_the_error():
+    memory = mothtrap.MemoryTransport()
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    checkout()
+    mothtrap.flush()
+    assert memory.events[0]["exceptions"][0]["type"] == "CardDeclined"
+```
+
+To turn the SDK off in tests, use `mothtrap.init(enabled=False)`.
+
+## Troubleshooting
+
+The SDK logs one line for each problem, with the prefix `[mothtrap]`, to the Python logger `mothtrap`. Set `debug=True` to also see the debug messages.
+
+| Error code or message | Cause | Fix |
+|---|---|---|
+| `missing_key`, `malformed_key` | No key, or not the key form. | Set `MOTHTRAP_KEY` to the server key. It starts with `mts_`, or with `rbs_` for a key from before the rename. |
+| `invalid_key` | The key is unknown or rotated. | Copy the current server key from the Keys page. |
+| `key_disabled` | The key is off. | Turn the key on, or use another key. |
+| `server_key_in_browser` | The request had an `Origin` header. | A Python app does not send `Origin`. Look for a proxy that adds it. |
+| `unknown_version`, or a plain `404` | The server is older than v0.4.0, or the URL is wrong. | Upgrade Mothtrap, or correct `MOTHTRAP_URL`. |
+| `rate_limited` | The key is over its limit. | Raise the limit of the key, or lower `sample_rate`. |
+| "The SDK has no URL or no key" | `MOTHTRAP_URL` or `MOTHTRAP_KEY` is not set. | Set both, or give `url` and `key` to `init()`. |
+| "The URL must start with https://" | `MOTHTRAP_URL` uses `http://` for a host that is not internal. | Use `https://`, or an internal host name (see [HTTPS and internal hosts](#https-and-internal-hosts)). |
+| "The key is a browser key" | The key starts with `mtp_` or `rbp_`. | Use the server key (`mts_`). |
+| "The queue of the SDK is full" (debug) | The app captures events faster than the server accepts them. | Lower `sample_rate`, or raise `max_queue_size`. |
+| No breadcrumbs from `logging.info()` | The level of the logger of the app is `WARNING`, the default of the root logger. | Set the level of the logger to `INFO`, for example with `logging.basicConfig(level=logging.INFO)`. |
+| No event for an uncaught exception | Another library replaced `sys.excepthook` after `init()`. | Call `init()` after that library, or capture the exception in your code. |
+
+## Development
+
+You need Python 3.10 or later, [uv](https://docs.astral.sh/uv/), Node 22.12 or later, and git.
+
+```sh
+git clone https://github.com/amedina068/mothtrap-python.git
+cd mothtrap-python
+uv sync
+scripts/fetch-protocol.sh
+```
+
+`scripts/fetch-protocol.sh` clones the [mothtrap-protocol](https://github.com/amedina068/mothtrap-protocol) tag of `.protocol-ref` into `.mothtrap-protocol/`. The tests validate the batches against its JSON Schema. The contract suite uses its reference server.
+
+| Check | Command |
+|---|---|
+| Tests with coverage | `uv run pytest --cov` |
+| Format | `uv run ruff format --check .` |
+| Lint | `uv run ruff check .` |
+| Types (mypy strict) | `uv run mypy` |
+| Version and CHANGELOG | `uv run python scripts/check_version.py` |
+| Build and check the packages | `uv build && uv run twine check --strict dist/*` |
+| Contract suite | `node .mothtrap-protocol/contract/runner/run.mjs --root .` |
+
+The contract suite runs the `python-plain` driver of `contract/drivers/` against the scenarios of the pinned protocol tag. [CONTRIBUTING.md](CONTRIBUTING.md) gives the rules for a change. [`docs/RELEASING.md`](docs/RELEASING.md) describes the release to PyPI.
 
 ## License
 

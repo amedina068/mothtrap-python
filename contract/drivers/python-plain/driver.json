@@ -1,0 +1,15 @@
+{
+  "name": "python-plain",
+  "kind": "server",
+  "description": "A Python script and a wsgiref app with the mothtrap package only.",
+  "setup": [["uv", "sync", "--frozen", "--quiet"]],
+  "command": ["uv", "run", "--frozen", "--quiet", "python", "contract/drivers/python-plain/run.py"],
+  "scenarios": [
+    "exception_basic", "handled_exception", "frame_names", "exception_chain", "message_template",
+    "log_levels", "release_environment", "user_default", "user_opt_in", "request_allow_list",
+    "pii_server_scrub", "breadcrumbs_context", "fingerprint_override", "dedupe", "batching", "gzip",
+    "idempotent_retry", "retry_5xx", "retry_after", "retry_limit", "rate_limit", "unsupported_type",
+    "unsupported_type_legacy_header", "protocol_header", "invalid_key", "too_large", "payload_budget",
+    "queue_job", "log_no_double", "sdk_never_throws"
+  ]
+}

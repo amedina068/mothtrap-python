@@ -1,0 +1,235 @@
+"""The scope: the data that the app attaches to the next events.
+
+Each thread, asyncio task and request has its own current scope in a
+``contextvars.ContextVar``. A change to the scope goes to the scope of the
+current context only:
+
+- The thread or the task that made a scope changes it in place.
+- Another thread or task that sees the same scope (for example a child task
+  that copied the context of its parent) gets a copy first. Thus the user and
+  the breadcrumbs of one task do not leak into its parent or its siblings.
+
+The global scope applies to all events of the process, in all threads.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import weakref
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from mothtrap._request import RequestInfo
+
+MAX_BREADCRUMBS = 100
+
+RequestFactory = Callable[[], "RequestInfo | None"]
+
+
+def _owner() -> tuple[int, weakref.ref[Any] | None]:
+    """The current thread and the current asyncio task, if one runs."""
+    task_ref: weakref.ref[Any] | None = None
+    asyncio = sys.modules.get("asyncio")
+    if asyncio is not None:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            task_ref = weakref.ref(task)
+    return threading.get_ident(), task_ref
+
+
+class Scope:
+    """The user, tags, contexts, extra, fingerprint, level, transaction and
+    breadcrumbs of the next events."""
+
+    def __init__(self) -> None:
+        self.user: dict[str, Any] | None = None
+        self.tags: dict[str, str] = {}
+        self.contexts: dict[str, dict[str, Any]] = {}
+        self.extra: dict[str, Any] = {}
+        self.fingerprint: list[str] | None = None
+        self.level: str | None = None
+        self.transaction: str | None = None
+        self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
+        self.request_factory: RequestFactory | None = None
+        self._thread: int | None = None
+        self._task: weakref.ref[Any] | None = None
+
+    def copy(self) -> Scope:
+        scope = Scope()
+        scope.user = dict(self.user) if self.user is not None else None
+        scope.tags = dict(self.tags)
+        scope.contexts = {name: dict(value) for name, value in self.contexts.items()}
+        scope.extra = dict(self.extra)
+        scope.fingerprint = list(self.fingerprint) if self.fingerprint is not None else None
+        scope.level = self.level
+        scope.transaction = self.transaction
+        scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
+        scope.request_factory = self.request_factory
+        return scope
+
+    def set_user(self, user: dict[str, Any] | None) -> None:
+        """Sets the user. Give None to remove it.
+
+        The SDK sends only ``id``, unless the options allow the email, the
+        name or the IP address.
+        """
+        self.user = dict(user) if user is not None else None
+
+    def set_tag(self, key: str, value: object) -> None:
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        else:
+            text = str(value)
+        self.tags[str(key)] = text
+
+    def set_tags(self, tags: dict[str, object]) -> None:
+        for key, value in tags.items():
+            self.set_tag(key, value)
+
+    def remove_tag(self, key: str) -> None:
+        self.tags.pop(key, None)
+
+    def set_context(self, name: str, context: dict[str, Any] | None) -> None:
+        """Sets a context. A context must be a dict. Give None to remove it."""
+        if context is None:
+            self.contexts.pop(name, None)
+        else:
+            self.contexts[name] = dict(context)
+
+    def set_extra(self, key: str, value: Any) -> None:
+        self.extra[str(key)] = value
+
+    def set_fingerprint(self, fingerprint: list[str] | None) -> None:
+        """Sets the grouping override. "{{ default }}" means the default hash."""
+        self.fingerprint = [str(part) for part in fingerprint] if fingerprint else None
+
+    def set_level(self, level: str | None) -> None:
+        self.level = level
+
+    def set_transaction(self, transaction: str | None) -> None:
+        self.transaction = transaction
+
+    def set_request_factory(self, factory: RequestFactory | None) -> None:
+        """Sets the function that reads the request data at capture time."""
+        self.request_factory = factory
+
+    def add_breadcrumb(self, breadcrumb: dict[str, Any]) -> None:
+        self.breadcrumbs.append(breadcrumb)
+
+    def clear_breadcrumbs(self) -> None:
+        self.breadcrumbs.clear()
+
+    def clear(self) -> None:
+        """Removes all data from the scope."""
+        self.user = None
+        self.tags = {}
+        self.contexts = {}
+        self.extra = {}
+        self.fingerprint = None
+        self.level = None
+        self.transaction = None
+        self.breadcrumbs = deque(maxlen=MAX_BREADCRUMBS)
+        self.request_factory = None
+
+    def _claim(self) -> Scope:
+        self._thread, self._task = _owner()
+        return self
+
+    def _is_owned(self) -> bool:
+        thread, task = _owner()
+        if thread != self._thread:
+            return False
+        if task is None or self._task is None:
+            return task is None and self._task is None
+        return task() is self._task()
+
+
+_current: ContextVar[Scope | None] = ContextVar("mothtrap_scope", default=None)
+_global = Scope()
+
+
+def get_global_scope() -> Scope:
+    """The scope of the whole process. Its data goes into each event.
+
+    Change it at startup, before the app starts its threads.
+    """
+    return _global
+
+
+def get_current_scope() -> Scope:
+    """The scope of the current thread, task or request. Read it only.
+
+    To change it, use the module functions (for example
+    ``mothtrap.set_tag()``) or ``new_scope()``.
+    """
+    scope = _current.get()
+    if scope is None:
+        scope = Scope()._claim()
+        _current.set(scope)
+    return scope
+
+
+def writable_scope() -> Scope:
+    """The current scope, or a copy of it when another thread or task owns it."""
+    scope = _current.get()
+    if scope is None:
+        scope = Scope()._claim()
+        _current.set(scope)
+    elif not scope._is_owned():
+        scope = scope.copy()._claim()
+        _current.set(scope)
+    return scope
+
+
+@contextmanager
+def new_scope() -> Iterator[Scope]:
+    """Runs the block with a copy of the current scope.
+
+    The changes go away at the end of the block.
+    """
+    scope = get_current_scope().copy()._claim()
+    token = _current.set(scope)
+    try:
+        yield scope
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def use_scope(scope: Scope) -> Iterator[Scope]:
+    """Runs the block with a scope that an integration made before.
+
+    A WSGI response iterator uses it, because it runs after the request
+    scope ended.
+    """
+    token = _current.set(scope)
+    try:
+        yield scope
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def isolation_scope() -> Iterator[Scope]:
+    """Runs the block with a new scope for one request, job or task.
+
+    The new scope is a copy of the current scope with no breadcrumbs, no user
+    and no request. The framework integrations use it for each request.
+    """
+    scope = get_current_scope().copy()
+    scope.breadcrumbs.clear()
+    scope.user = None
+    scope.request_factory = None
+    token = _current.set(scope._claim())
+    try:
+        yield scope
+    finally:
+        _current.reset(token)

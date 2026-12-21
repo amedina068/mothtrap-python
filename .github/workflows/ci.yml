@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests on Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.4"
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+
+      - name: Set up Node for the reference server
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+
+      # The tests validate each batch against the JSON Schema of the pinned
+      # mothtrap-protocol tag.
+      - name: Get the pinned mothtrap-protocol tag
+        run: scripts/fetch-protocol.sh
+
+      - name: Install the dependencies
+        run: uv sync --frozen
+
+      - name: Run the tests with coverage
+        run: uv run --frozen pytest --cov --cov-report=term-missing
+
+  quality:
+    name: Lint, types, build and version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.4"
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install the dependencies
+        run: uv sync --frozen
+
+      - name: Check the format with ruff
+        run: uv run --frozen ruff format --check .
+
+      - name: Lint with ruff
+        run: uv run --frozen ruff check .
+
+      - name: Check the types with mypy (strict)
+        run: uv run --frozen mypy
+
+      - name: Make sure that the version and the CHANGELOG match
+        run: uv run --frozen python scripts/check_version.py
+
+      - name: Make sure that each action is pinned to a commit SHA
+        run: scripts/check-action-pins.sh
+
+      - name: Build the sdist and the wheel
+        run: uv build
+
+      - name: Check the packages with twine
+        run: uv run --frozen twine check --strict dist/*
+
+      - name: Install the wheel in a clean environment and import it
+        run: |
+          uv venv /tmp/wheel-check
+          uv pip install --python /tmp/wheel-check/bin/python dist/*.whl
+          /tmp/wheel-check/bin/python -c "import mothtrap; print(mothtrap.__version__)"

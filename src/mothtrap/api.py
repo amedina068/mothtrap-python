@@ -1,0 +1,264 @@
+"""The module functions of the SDK and the global client.
+
+Each function does nothing before ``init()``. Each function catches its own
+errors. The SDK never throws into the app.
+"""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
+
+from mothtrap.client import Client
+from mothtrap.options import BeforeBreadcrumb, BeforeSend, RequestBodyPolicy, build_options
+from mothtrap.scope import Scope, writable_scope
+from mothtrap.transport import Transport
+
+_client: Client | None = None
+_lock = threading.Lock()
+_atexit_registered = False
+
+
+def init(
+    url: str | None = None,
+    key: str | None = None,
+    *,
+    enabled: bool | str = True,
+    environment: str | None = None,
+    release: str | None = None,
+    dist: str | None = None,
+    server_name: str | None = None,
+    sample_rate: float = 1.0,
+    before_send: BeforeSend | None = None,
+    before_breadcrumb: BeforeBreadcrumb | None = None,
+    ignore_exceptions: Iterable[type[BaseException] | str] = (),
+    max_breadcrumbs: int = 50,
+    send_user_email: bool = False,
+    send_user_name: bool = False,
+    send_user_ip: bool = False,
+    in_app_include: Iterable[str] | str = (),
+    in_app_exclude: Iterable[str] | str = (),
+    project_root: str | None = None,
+    context_lines: int = 5,
+    include_frame_vars: bool = False,
+    attach_stacktrace: bool = False,
+    request_body: RequestBodyPolicy = "never",
+    request_headers: Iterable[str] | str = (),
+    scrub: bool = True,
+    scrub_fields: Iterable[str] | str = (),
+    timeout: float = 5.0,
+    max_retries: int = 3,
+    max_retry_wait: float = 10.0,
+    compress: bool = True,
+    max_queue_size: int = 500,
+    shutdown_timeout: float = 2.0,
+    register_error_handlers: bool = True,
+    logging_breadcrumb_level: int | None = logging.INFO,
+    logging_event_level: int | None = None,
+    debug: bool = False,
+    logger: Callable[[str], None] | None = None,
+    transport: Transport | None = None,
+) -> Client:
+    """Makes the global client. README.md lists each option.
+
+    ``url`` and ``key`` read ``MOTHTRAP_URL`` and ``MOTHTRAP_KEY`` when they
+    are not given. A second call replaces the client: the SDK sends the
+    events of the old client first.
+    """
+    global _client, _atexit_registered
+    options = build_options(
+        url=url,
+        key=key,
+        enabled=enabled,
+        environment=environment,
+        release=release,
+        dist=dist,
+        server_name=server_name,
+        sample_rate=sample_rate,
+        before_send=before_send,
+        before_breadcrumb=before_breadcrumb,
+        ignore_exceptions=tuple(ignore_exceptions),
+        max_breadcrumbs=max_breadcrumbs,
+        send_user_email=send_user_email,
+        send_user_name=send_user_name,
+        send_user_ip=send_user_ip,
+        in_app_include=in_app_include,
+        in_app_exclude=in_app_exclude,
+        project_root=project_root,
+        context_lines=context_lines,
+        include_frame_vars=include_frame_vars,
+        attach_stacktrace=attach_stacktrace,
+        request_body=request_body,
+        request_headers=request_headers,
+        scrub=scrub,
+        scrub_fields=scrub_fields,
+        timeout=timeout,
+        max_retries=max_retries,
+        max_retry_wait=max_retry_wait,
+        compress=compress,
+        max_queue_size=max_queue_size,
+        shutdown_timeout=shutdown_timeout,
+        register_error_handlers=register_error_handlers,
+        logging_breadcrumb_level=logging_breadcrumb_level,
+        logging_event_level=logging_event_level,
+        debug=debug,
+        logger=logger,
+        transport=transport,
+    )
+    client = Client(options)
+    with _lock:
+        old, _client = _client, client
+        if not _atexit_registered:
+            atexit.register(_shutdown)
+            _atexit_registered = True
+    if old is not None:
+        old.close(options.shutdown_timeout)
+
+    # The integrations import this module, so the imports are here.
+    from mothtrap.integrations import excepthook
+    from mothtrap.integrations import logging as logging_integration
+
+    if options.register_error_handlers:
+        excepthook.install()
+        client.add_integration("excepthook")
+        client.add_integration("threading")
+    else:
+        excepthook.uninstall()
+    if logging_integration.install(options.logging_breadcrumb_level, options.logging_event_level):
+        client.add_integration("logging")
+    return client
+
+
+def get_client() -> Client | None:
+    """The global client, or None before ``init()``."""
+    return _client
+
+
+def _shutdown() -> None:
+    client = _client
+    if client is not None:
+        client.close()
+
+
+def capture_exception(
+    error: BaseException | None = None,
+    *,
+    level: str | int | None = None,
+    mechanism: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Sends an exception. Returns the event id, or None.
+
+    With no argument, it sends the exception of the current ``except`` block.
+    A second capture of the same exception object does nothing.
+    """
+    client = _client
+    if client is None:
+        return None
+    return client.capture_exception(error, level=level, mechanism=mechanism)
+
+
+def capture_message(
+    message: str,
+    level: str | int = "info",
+    params: Mapping[str, Any] | Sequence[Any] | None = None,
+) -> str | None:
+    """Sends a message. A placeholder such as ``{order}`` takes its value from params."""
+    client = _client
+    if client is None:
+        return None
+    return client.capture_message(message, level, params)
+
+
+def capture_event(event: dict[str, Any]) -> str | None:
+    """Sends an event in the shape of the protocol."""
+    client = _client
+    if client is None:
+        return None
+    return client.capture_event(event)
+
+
+def add_breadcrumb(
+    message: str | None = None,
+    category: str | None = None,
+    *,
+    type: str = "default",
+    level: str | int = "info",
+    data: Mapping[str, Any] | None = None,
+) -> None:
+    """Adds a breadcrumb to the scope of the current thread, task or request."""
+    client = _client
+    if client is not None:
+        client.add_breadcrumb(message, category, type=type, level=level, data=data)
+
+
+def _change_scope(change: Callable[[Scope], None]) -> None:
+    client = _client
+    if client is None:
+        return
+    try:
+        change(writable_scope())
+    except Exception as failure:
+        client.logger.error(f"The SDK failed to change the scope: {failure}")
+
+
+def set_user(user: Mapping[str, Any] | None) -> None:
+    """Sets the user of the current scope. The SDK sends only ``id`` by default."""
+    _change_scope(lambda scope: scope.set_user(dict(user) if user is not None else None))
+
+
+def set_tag(key: str, value: object) -> None:
+    """Sets a tag of the current scope."""
+    _change_scope(lambda scope: scope.set_tag(key, value))
+
+
+def set_tags(tags: Mapping[str, object]) -> None:
+    """Sets more than one tag of the current scope."""
+    _change_scope(lambda scope: scope.set_tags(dict(tags)))
+
+
+def set_context(name: str, context: Mapping[str, Any] | None) -> None:
+    """Sets a context. A context must be a dict. Give None to remove it."""
+    _change_scope(lambda scope: scope.set_context(name, dict(context) if context else None))
+
+
+def set_extra(key: str, value: Any) -> None:
+    """Sets a value of ``extra`` in the current scope."""
+    _change_scope(lambda scope: scope.set_extra(key, value))
+
+
+def set_fingerprint(fingerprint: Sequence[str] | None) -> None:
+    """Sets the grouping override. ``{{ default }}`` means the default hash."""
+    _change_scope(lambda scope: scope.set_fingerprint(list(fingerprint) if fingerprint else None))
+
+
+def set_transaction(transaction: str | None) -> None:
+    """Sets the transaction: the route, the job or the command."""
+    _change_scope(lambda scope: scope.set_transaction(transaction))
+
+
+def set_level(level: str | None) -> None:
+    """Sets the level of the next events of the current scope."""
+    _change_scope(lambda scope: scope.set_level(level))
+
+
+def last_event_id() -> str | None:
+    """The id of the last event that the global client captured."""
+    client = _client
+    return client.last_event_id if client is not None else None
+
+
+def flush(timeout: float = 2.0) -> bool:
+    """Sends the queued events now. Returns False when the time is over."""
+    client = _client
+    return True if client is None else client.flush(timeout)
+
+
+def close(timeout: float | None = None) -> bool:
+    """Sends the queued events, then stops the global client."""
+    global _client
+    with _lock:
+        client, _client = _client, None
+    return True if client is None else client.close(timeout)
