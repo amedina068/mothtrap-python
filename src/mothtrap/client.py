@@ -1,0 +1,707 @@
+"""The client captures events and gives them to the background worker.
+
+Each public method catches its own errors: the SDK never throws into the app.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
+from typing import Any
+
+from mothtrap._logger import SdkLogger
+from mothtrap._request import RequestInfo, trace_from
+from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
+from mothtrap.event import EventFactory, format_time, normalize_level
+from mothtrap.options import Options, key_problem, url_problem
+from mothtrap.scope import (
+    MAX_BREADCRUMBS,
+    Scope,
+    get_current_scope,
+    get_global_scope,
+    writable_scope,
+)
+from mothtrap.scrubber import FILTERED, Scrubber
+from mothtrap.serializer import MAX_DEPTH, MAX_KEYS, cut, serialize
+from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
+
+MAX_EVENT_BYTES = 1024 * 1024
+CAPTURED_MARKER = "__mothtrap_captured__"
+BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
+
+Event = dict[str, Any]
+Hint = dict[str, Any]
+EventProcessor = Callable[[Event, Hint], "Event | None"]
+
+# True while the client prepares an event in this thread or task. A capture
+# inside before_send, an event processor or a log handler is dropped, so the
+# capture does not recurse.
+_busy: ContextVar[bool] = ContextVar("mothtrap_busy", default=False)
+
+
+class Client:
+    """Captures events and sends them in batches from a background thread."""
+
+    def __init__(self, options: Options) -> None:
+        self.options = options
+        self.logger = SdkLogger(options.logger, options.debug)
+        for name in options.deprecated_env:
+            new_name = "MOTHTRAP_" + name.removeprefix("RUSTYBAR_")
+            self.logger.error(f"{name} is deprecated. Rename it to {new_name}.")
+        self.events = EventFactory(options)
+        self.scrubber = Scrubber(options.scrub_fields)
+        self._integrations: list[str] = list(options.integrations)
+        self._processors: list[EventProcessor] = []
+        self._last_event_id: str | None = None
+        self.state: SendState | None = None
+        self.transport = self._make_transport()
+        self._worker: BackgroundWorker | None = None
+        if self.transport is not None:
+            self._worker = BackgroundWorker(
+                self.transport, self.sdk, self.logger, options.max_queue_size
+            )
+
+    def __repr__(self) -> str:
+        return f"Client(url={self.options.url!r}, enabled={self.is_enabled()})"
+
+    def is_enabled(self) -> bool:
+        return self.options.enabled and self._worker is not None
+
+    @property
+    def last_event_id(self) -> str | None:
+        return self._last_event_id
+
+    def add_integration(self, name: str) -> None:
+        """Names an active integration in ``sdk.integrations``."""
+        if name not in self._integrations:
+            self._integrations.append(name)
+
+    def add_event_processor(self, processor: EventProcessor) -> None:
+        """Adds a function that can change or drop each event before before_send."""
+        self._processors.append(processor)
+
+    def sdk(self) -> dict[str, Any]:
+        sdk: dict[str, Any] = {
+            "name": self.options.sdk_name or SDK_NAME,
+            "version": VERSION,
+            "packages": [{"name": PACKAGE_NAME, "version": VERSION}],
+        }
+        if self._integrations:
+            sdk["integrations"] = list(self._integrations)
+        return sdk
+
+    def capture_exception(
+        self,
+        error: BaseException | None = None,
+        *,
+        level: str | int | None = None,
+        mechanism: Mapping[str, Any] | None = None,
+        fields: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Captures an exception. Returns the event id, or None.
+
+        With no exception, it captures the exception that the current
+        ``except`` block handles. A second capture of the same exception
+        object does nothing.
+        """
+        try:
+            if not self.options.enabled:
+                return None
+            if error is None:
+                error = sys.exc_info()[1]
+                if error is None:
+                    return None
+            if getattr(error, CAPTURED_MARKER, False):
+                return None
+            try:
+                setattr(error, CAPTURED_MARKER, True)
+            except Exception:
+                pass
+            if self._ignored(error):
+                return None
+            found = dict(mechanism or {})
+            found.setdefault("type", "generic")
+            found.setdefault("handled", True)
+            event = self.events.from_exception(error, found, normalize_level(level, "error"))
+            if fields:
+                event.update(fields)
+            return self.capture_event(event, {"exception": error})
+        except Exception as failure:
+            self.logger.error(f"capture_exception failed: {failure}")
+            return None
+
+    def was_captured(self, error: BaseException) -> bool:
+        """True when the SDK already captured this exception object."""
+        return bool(getattr(error, CAPTURED_MARKER, False))
+
+    def capture_message(
+        self,
+        message: str,
+        level: str | int = "info",
+        params: Mapping[str, Any] | Sequence[Any] | None = None,
+        *,
+        formatted: str | None = None,
+        fields: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Captures a message.
+
+        A placeholder such as ``{order}`` takes its value from ``params``,
+        and the event keeps the template for the grouping.
+        """
+        try:
+            if not self.options.enabled:
+                return None
+            event = self.events.from_message(
+                str(message), normalize_level(level, "info"), params, formatted
+            )
+            if fields:
+                event.update(fields)
+            return self.capture_event(event, {})
+        except Exception as failure:
+            self.logger.error(f"capture_message failed: {failure}")
+            return None
+
+    def capture_event(self, event: Event, hint: Hint | None = None) -> str | None:
+        """Captures an event in the shape of PROTOCOL.md, section 10."""
+        if _busy.get():
+            return None
+        token = _busy.set(True)
+        try:
+            if not self.is_enabled() or self._blocked():
+                return None
+            rate = self.options.sample_rate
+            if rate < 1.0 and random.random() >= rate:
+                return None
+            prepared = self._prepare(dict(event), hint or {})
+            if prepared is None:
+                return None
+            data, size = prepared
+            event_id = str(uuid.uuid4())
+            worker = self._worker
+            if worker is not None and worker.submit(
+                {"type": "event", "id": event_id, "data": data}, size
+            ):
+                self._last_event_id = event_id
+                return event_id
+            return None
+        except Exception as failure:
+            self.logger.error(f"capture_event failed: {failure}")
+            return None
+        finally:
+            _busy.reset(token)
+
+    def add_breadcrumb(
+        self,
+        message: str | None = None,
+        category: str | None = None,
+        *,
+        type: str = "default",
+        level: str | int = "info",
+        data: Mapping[str, Any] | None = None,
+        timestamp: float | None = None,
+        hint: Hint | None = None,
+    ) -> None:
+        """Adds a breadcrumb to the scope of the current context."""
+        try:
+            if not self.options.enabled or self.options.max_breadcrumbs == 0:
+                return
+            crumb: dict[str, Any] = {
+                "timestamp": format_time(timestamp),
+                "type": type if type in BREADCRUMB_TYPES else "default",
+                "level": normalize_level(level, "info"),
+            }
+            if category:
+                crumb["category"] = cut(str(category), 64)
+            if message is not None:
+                crumb["message"] = cut(str(message), 8192)
+            if data:
+                # The scope keeps a copy, not the live objects.
+                copy = serialize(dict(data), max_depth=3)
+                crumb["data"] = copy if isinstance(copy, dict) else {"value": copy}
+            before = self.options.before_breadcrumb
+            if before is not None:
+                try:
+                    changed = before(crumb, hint or {})
+                except Exception as failure:
+                    self.logger.error(f"before_breadcrumb failed: {failure}")
+                    changed = crumb
+                if changed is None:
+                    return
+                crumb = changed
+            writable_scope().add_breadcrumb(crumb)
+        except Exception as failure:
+            self.logger.error(f"add_breadcrumb failed: {failure}")
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Sends the queued events now. Returns False when the time is over."""
+        try:
+            return True if self._worker is None else self._worker.flush(timeout)
+        except Exception as failure:
+            self.logger.error(f"flush failed: {failure}")
+            return False
+
+    def close(self, timeout: float | None = None) -> bool:
+        """Sends the queued events, then stops the client."""
+        try:
+            if self._worker is None:
+                return True
+            wait = self.options.shutdown_timeout if timeout is None else timeout
+            return self._worker.close(wait)
+        except Exception as failure:
+            self.logger.error(f"close failed: {failure}")
+            return False
+
+    def _blocked(self) -> bool:
+        state = self.state
+        if state is None:
+            return False
+        if state.disabled_reason() is not None or state.is_blocked("event"):
+            state.count_dropped("event")
+            return True
+        return False
+
+    def _ignored(self, error: BaseException) -> bool:
+        names: set[str] | None = None
+        for rule in self.options.ignore_exceptions:
+            if isinstance(rule, type):
+                if isinstance(error, rule):
+                    return True
+                continue
+            if names is None:
+                names = set()
+                for cls in type(error).__mro__:
+                    names.add(cls.__name__)
+                    names.add(f"{cls.__module__}.{cls.__qualname__}")
+            if rule in names:
+                return True
+        return False
+
+    def _prepare(self, event: Event, hint: Hint) -> tuple[Event, int] | None:
+        event = self._apply_scopes(event, get_global_scope(), get_current_scope())
+        for processor in self._processors:
+            try:
+                changed = processor(event, hint)
+            except Exception as failure:
+                self.logger.error(f"An event processor failed: {failure}")
+                continue
+            if changed is None:
+                return None
+            event = changed
+        event = self._filter_user(event)
+        event = self._apply_budget(event)
+        if self.options.scrub:
+            event = self._scrub(event)
+        before = self.options.before_send
+        if before is not None:
+            try:
+                changed = before(event, hint)
+            except Exception as failure:
+                self.logger.error(f"before_send failed: {failure}")
+                changed = event
+            if changed is None:
+                return None
+            event = self._apply_budget(changed)
+        return self._fit_size(event)
+
+    def _apply_scopes(self, event: Event, base: Scope, current: Scope) -> Event:
+        user = current.user if current.user is not None else base.user
+        if user is not None and "user" not in event:
+            event["user"] = dict(user)
+        for name in ("tags", "extra"):
+            merged = {**getattr(base, name), **getattr(current, name)}
+            own = event.get(name)
+            if isinstance(own, dict):
+                merged.update(own)
+            if merged:
+                event[name] = merged
+        own_contexts = event.get("contexts")
+        contexts = {
+            **(own_contexts if isinstance(own_contexts, dict) else {}),
+            **base.contexts,
+            **current.contexts,
+        }
+        if contexts:
+            event["contexts"] = contexts
+        fingerprint = current.fingerprint or base.fingerprint
+        if fingerprint and "fingerprint" not in event:
+            event["fingerprint"] = list(fingerprint)
+        level = current.level or base.level
+        if level:
+            event["level"] = normalize_level(level, str(event.get("level", "error")))
+        transaction = current.transaction or base.transaction
+        if transaction and "transaction" not in event:
+            event["transaction"] = transaction
+        crumbs = [*base.breadcrumbs, *current.breadcrumbs]
+        if crumbs and self.options.max_breadcrumbs > 0:
+            own_crumbs = event.get("breadcrumbs")
+            existing = own_crumbs if isinstance(own_crumbs, list) else []
+            event["breadcrumbs"] = [*crumbs, *existing][-self.options.max_breadcrumbs :]
+        factory = current.request_factory or base.request_factory
+        if factory is not None and "request" not in event:
+            self._add_request(event, factory)
+        return event
+
+    def _add_request(self, event: Event, factory: Callable[[], RequestInfo | None]) -> None:
+        try:
+            info = factory()
+        except Exception as failure:
+            self.logger.error(f"The SDK failed to read the request: {failure}")
+            return
+        if info is None:
+            return
+        event["request"] = info.request
+        if info.user and not isinstance(event.get("user"), dict):
+            event["user"] = dict(info.user)
+        if info.ip and self.options.send_user_ip:
+            user = event.get("user")
+            event["user"] = {**(user if isinstance(user, dict) else {}), "ip_address": info.ip}
+        trace = trace_from(info.traceparent)
+        if trace and "trace" not in event:
+            event["trace"] = trace
+
+    def _filter_user(self, event: Event) -> Event:
+        """Keeps only the user fields that the options allow."""
+        user = event.get("user")
+        if not isinstance(user, dict):
+            event.pop("user", None)
+            return event
+        out: dict[str, Any] = {}
+        user_id = user.get("id")
+        if isinstance(user_id, str) and user_id:
+            out["id"] = cut(user_id, 128)
+        elif isinstance(user_id, int) and not isinstance(user_id, bool):
+            out["id"] = user_id if -(2**63) <= user_id < 2**63 else str(user_id)[:128]
+        options = self.options
+        if options.send_user_email and isinstance(user.get("email"), str):
+            out["email"] = cut(user["email"], 256)
+        if options.send_user_name:
+            if isinstance(user.get("username"), str):
+                out["username"] = cut(user["username"], 128)
+            if isinstance(user.get("name"), str):
+                out["name"] = cut(user["name"], 256)
+        if options.send_user_ip and isinstance(user.get("ip_address"), str):
+            out["ip_address"] = cut(user["ip_address"], 45)
+        if isinstance(user.get("data"), dict):
+            out["data"] = user["data"]
+        if out:
+            event["user"] = out
+        else:
+            event.pop("user", None)
+        return event
+
+    def _apply_budget(self, event: Event) -> Event:
+        """Cuts each free-form value to the budget of PROTOCOL.md, section 9."""
+        if "extra" in event:
+            value = serialize(event["extra"])
+            event["extra"] = value if isinstance(value, dict) else {"value": value}
+        contexts = event.get("contexts")
+        if isinstance(contexts, dict):
+            out: dict[str, Any] = {}
+            for name, context in list(contexts.items())[:MAX_KEYS]:
+                if isinstance(context, dict):
+                    value = serialize(context, max_depth=MAX_DEPTH - 1)
+                    out[cut(str(name), 200)] = value if isinstance(value, dict) else {}
+            event["contexts"] = out
+        elif "contexts" in event:
+            del event["contexts"]
+        tags = event.get("tags")
+        if isinstance(tags, dict):
+            clean: dict[str, str] = {}
+            for key, tag in list(tags.items())[:200]:
+                name = str(key)
+                if not name or len(name) > 64:
+                    continue
+                if isinstance(tag, bool):
+                    clean[name] = "true" if tag else "false"
+                elif isinstance(tag, (str, int, float)):
+                    clean[name] = cut(str(tag), 200)
+            event["tags"] = clean
+        fingerprint = event.get("fingerprint")
+        if isinstance(fingerprint, list):
+            parts = [
+                cut(str(part), 200) for part in fingerprint if isinstance(part, (str, int, float))
+            ]
+            if parts:
+                event["fingerprint"] = parts
+            else:
+                del event["fingerprint"]
+        crumbs = event.get("breadcrumbs")
+        if isinstance(crumbs, list):
+            kept = []
+            for crumb in crumbs[-MAX_BREADCRUMBS:]:
+                if isinstance(crumb, dict) and "timestamp" in crumb:
+                    crumb = dict(crumb)
+                    if "data" in crumb:
+                        data = serialize(crumb["data"], max_depth=3)
+                        crumb["data"] = data if isinstance(data, dict) else {"value": data}
+                    kept.append(crumb)
+            event["breadcrumbs"] = kept
+        request = event.get("request")
+        if isinstance(request, dict) and "body" in request:
+            event["request"] = {**request, "body": serialize(request["body"])}
+        user = event.get("user")
+        if isinstance(user, dict) and "data" in user:
+            data = serialize(user["data"], max_depth=3)
+            event["user"] = {**user, "data": data if isinstance(data, dict) else {"value": data}}
+        limits = {
+            "transaction": 200,
+            "logger": 64,
+            "environment": 64,
+            "release": 200,
+            "dist": 64,
+            "server_name": 256,
+        }
+        for name, limit in limits.items():
+            if isinstance(event.get(name), str):
+                event[name] = cut(event[name], limit)
+        return event
+
+    def _scrub(self, event: Event) -> Event:
+        scrubber = self.scrubber
+        request = event.get("request")
+        if isinstance(request, dict):
+            event["request"] = self._scrub_request(dict(request))
+        for name in ("extra", "contexts"):
+            if name in event:
+                event[name] = scrubber.scrub(event[name])
+        tags = event.get("tags")
+        if isinstance(tags, dict):
+            event["tags"] = {
+                key: FILTERED
+                if scrubber.is_sensitive(str(key))
+                else (scrubber.scrub_text(value) if isinstance(value, str) else value)
+                for key, value in tags.items()
+            }
+        if isinstance(event.get("transaction"), str):
+            event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))
+        user = event.get("user")
+        if isinstance(user, dict) and "data" in user:
+            event["user"] = {**user, "data": scrubber.scrub(user["data"])}
+        crumbs = event.get("breadcrumbs")
+        if isinstance(crumbs, list):
+            event["breadcrumbs"] = [self._scrub_breadcrumb(crumb) for crumb in crumbs]
+        message = event.get("message")
+        if isinstance(message, dict):
+            message = dict(message)
+            if isinstance(message.get("formatted"), str):
+                message["formatted"] = scrubber.scrub_text(message["formatted"])
+            if "params" in message:
+                message["params"] = scrubber.scrub_deep(message["params"])
+            event["message"] = message
+        exceptions = event.get("exceptions")
+        if isinstance(exceptions, list):
+            event["exceptions"] = [self._scrub_exception(item) for item in exceptions]
+        stacktrace = event.get("stacktrace")
+        if isinstance(stacktrace, dict) and isinstance(stacktrace.get("frames"), list):
+            frames = [self._scrub_frame(frame) for frame in stacktrace["frames"]]
+            event["stacktrace"] = {**stacktrace, "frames": frames}
+        return event
+
+    def _scrub_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        scrubber = self.scrubber
+        raw_headers = request.get("headers")
+        headers = raw_headers if isinstance(raw_headers, dict) else {}
+        content_type = next(
+            (str(value) for name, value in headers.items() if str(name).lower() == "content-type"),
+            "",
+        )
+        form = content_type.strip().lower().startswith("application/x-www-form-urlencoded")
+        for name in ("query", "body", "headers", "env", "cookies"):
+            if name not in request:
+                continue
+            value = request[name]
+            if name == "query" and isinstance(value, str):
+                request[name] = scrubber.scrub_query_string(value)
+            elif name == "query" and isinstance(value, dict):
+                request[name] = {
+                    key: FILTERED
+                    if scrubber.is_sensitive(str(key))
+                    else _scrub_query_value(scrubber, item)
+                    for key, item in value.items()
+                }
+            elif name == "body" and isinstance(value, str):
+                request[name] = scrubber.scrub_body(value, form)
+            else:
+                request[name] = scrubber.scrub(value)
+        if isinstance(request.get("headers"), dict):
+            request["headers"] = {
+                name: scrubber.scrub_url(value)
+                if isinstance(value, str) and str(name).lower() in ("referer", "origin")
+                else value
+                for name, value in request["headers"].items()
+            }
+        if isinstance(request.get("url"), str):
+            request["url"] = scrubber.scrub_url(request["url"])
+        return request
+
+    def _scrub_breadcrumb(self, crumb: Any) -> Any:
+        if not isinstance(crumb, dict):
+            return crumb
+        crumb = dict(crumb)
+        scrubber = self.scrubber
+        if "data" in crumb:
+            data = scrubber.scrub(crumb["data"])
+            if isinstance(data, dict) and isinstance(data.get("url"), str):
+                data["url"] = scrubber.scrub_url(data["url"])
+            crumb["data"] = data
+        if isinstance(crumb.get("message"), str):
+            crumb["message"] = scrubber.scrub_text(crumb["message"])
+        return crumb
+
+    def _scrub_exception(self, item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        item = dict(item)
+        if isinstance(item.get("message"), str):
+            item["message"] = self.scrubber.scrub_text(item["message"])
+        mechanism = item.get("mechanism")
+        if isinstance(mechanism, dict) and "data" in mechanism:
+            item["mechanism"] = {**mechanism, "data": self.scrubber.scrub(mechanism["data"])}
+        if isinstance(item.get("frames"), list):
+            item["frames"] = [self._scrub_frame(frame) for frame in item["frames"]]
+        return item
+
+    def _scrub_frame(self, frame: Any) -> Any:
+        if not isinstance(frame, dict):
+            return frame
+        frame = dict(frame)
+        scrubber = self.scrubber
+        if "vars" in frame:
+            frame["vars"] = scrubber.scrub(frame["vars"])
+        context = frame.get("context")
+        if isinstance(context, dict):
+            context = dict(context)
+            for side in ("pre", "post"):
+                if isinstance(context.get(side), list):
+                    context[side] = [
+                        scrubber.scrub_text(line) if isinstance(line, str) else line
+                        for line in context[side]
+                    ]
+            if isinstance(context.get("line"), str):
+                context["line"] = scrubber.scrub_text(context["line"])
+            frame["context"] = context
+        return frame
+
+    def _fit_size(self, event: Event) -> tuple[Event, int] | None:
+        """Makes sure that the JSON of the event is 1 MiB or less.
+
+        It removes the least useful data first.
+        """
+        size = _size(event)
+        if size <= MAX_EVENT_BYTES:
+            return event, size
+        steps: list[Callable[[Event], Event]] = [
+            lambda value: _map_frames(value, lambda frame: _without(frame, "vars")),
+            _drop_body,
+            _last_breadcrumbs,
+            _drop_extra,
+            lambda value: _map_frames(value, lambda frame: _without(frame, "context")),
+        ]
+        for step in steps:
+            event = step(event)
+            size = _size(event)
+            if size <= MAX_EVENT_BYTES:
+                return event, size
+        self.logger.error(
+            "The SDK dropped an event that was larger than 1 MiB after it removed optional data."
+        )
+        return None
+
+    def _make_transport(self) -> Transport | None:
+        options = self.options
+        if options.transport is not None:
+            state = getattr(options.transport, "state", None)
+            self.state = state if isinstance(state, SendState) else None
+            return options.transport
+        if not options.enabled:
+            return None
+        if not options.url or not options.key:
+            self.logger.error(
+                "The SDK has no URL or no key, so it sends nothing. "
+                "Set MOTHTRAP_URL and MOTHTRAP_KEY."
+            )
+            return None
+        problem = url_problem(options.url)
+        if problem is not None:
+            self.logger.error(problem + " The SDK is off.")
+            return None
+        warning = key_problem(options.key)
+        if warning is not None:
+            self.logger.error(warning)
+        self.state = SendState()
+        return HttpTransport(
+            options.url,
+            options.key,
+            self.logger,
+            timeout=options.timeout,
+            max_retries=options.max_retries,
+            max_retry_wait=options.max_retry_wait,
+            compress=options.compress,
+            state=self.state,
+        )
+
+
+def _scrub_query_value(scrubber: Scrubber, value: Any) -> Any:
+    if isinstance(value, str):
+        return FILTERED if scrubber.scrub_text(value) != value else value
+    if isinstance(value, list):
+        return [_scrub_query_value(scrubber, item) for item in value]
+    return value
+
+
+def _size(event: Event) -> int:
+    text = json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str)
+    return len(text.encode("utf-8", "replace"))
+
+
+def _without(frame: Any, key: str) -> Any:
+    if isinstance(frame, dict) and key in frame:
+        frame = dict(frame)
+        del frame[key]
+    return frame
+
+
+def _map_frames(event: Event, change: Callable[[Any], Any]) -> Event:
+    exceptions = event.get("exceptions")
+    if isinstance(exceptions, list):
+        event = {
+            **event,
+            "exceptions": [
+                {**item, "frames": [change(frame) for frame in item.get("frames", [])]}
+                if isinstance(item, dict)
+                else item
+                for item in exceptions
+            ],
+        }
+    stacktrace = event.get("stacktrace")
+    if isinstance(stacktrace, dict) and isinstance(stacktrace.get("frames"), list):
+        frames = [change(frame) for frame in stacktrace["frames"]]
+        event = {**event, "stacktrace": {"frames": frames}}
+    return event
+
+
+def _drop_body(event: Event) -> Event:
+    request = event.get("request")
+    if isinstance(request, dict) and "body" in request:
+        request = {key: value for key, value in request.items() if key != "body"}
+        request["body_omitted"] = "too_large"
+        return {**event, "request": request}
+    return event
+
+
+def _last_breadcrumbs(event: Event) -> Event:
+    crumbs = event.get("breadcrumbs")
+    if isinstance(crumbs, list):
+        return {**event, "breadcrumbs": crumbs[-10:]}
+    return event
+
+
+def _drop_extra(event: Event) -> Event:
+    if "extra" in event:
+        note = "The SDK removed extra because the event was larger than 1 MiB."
+        return {**event, "extra": {"_mothtrap": note}}
+    return event

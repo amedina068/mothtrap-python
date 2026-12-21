@@ -1,0 +1,213 @@
+"""Builds the frames of an exception or of the current stack, newest first.
+
+PROTOCOL.md, section 10: each frame has the function that holds its line.
+A Python traceback already names each frame that way.
+"""
+
+from __future__ import annotations
+
+import linecache
+import os
+import sys
+import sysconfig
+import traceback
+from types import FrameType, TracebackType
+from typing import Any
+
+from mothtrap.options import Options
+from mothtrap.serializer import cut, serialize
+
+MAX_FRAMES = 250
+MAX_VARS = 50
+_SDK_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _library_paths() -> tuple[str, ...]:
+    paths: set[str] = set()
+    for name in ("stdlib", "platstdlib"):
+        try:
+            value = sysconfig.get_paths().get(name)
+        except Exception:
+            value = None
+        if value:
+            paths.add(os.path.normpath(value) + os.sep)
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for prefix in (sys.base_prefix, sys.base_exec_prefix):
+        if prefix:
+            paths.add(os.path.join(os.path.normpath(prefix), "lib", version) + os.sep)
+    return tuple(sorted(paths))
+
+
+_LIBRARY_PATHS = _library_paths()
+
+
+def is_library_path(path: str) -> bool:
+    """True for a frame of the standard library or of an installed package."""
+    if not path or path.startswith("<"):
+        return True
+    normal = os.path.normpath(path)
+    parts = normal.split(os.sep)
+    if "site-packages" in parts or "dist-packages" in parts:
+        return True
+    return normal.startswith(_LIBRARY_PATHS)
+
+
+class StacktraceBuilder:
+    def __init__(self, options: Options) -> None:
+        self.options = options
+        self._sys_paths = sorted(
+            {os.path.normpath(os.path.abspath(path)) + os.sep for path in sys.path if path},
+            key=len,
+            reverse=True,
+        )
+        root = options.project_root
+        self._root = os.path.normpath(root) + os.sep if root else None
+
+    def from_traceback(self, tb: TracebackType | None) -> list[dict[str, Any]]:
+        frames = [self.frame(frame, lineno) for frame, lineno in traceback.walk_tb(tb)]
+        frames.reverse()
+        return self._limit(frames)
+
+    def from_current_stack(self) -> list[dict[str, Any]]:
+        """The frames of the current call stack, with no frame of the SDK."""
+        frame: FrameType | None = sys._getframe(1)
+        while frame is not None and _is_sdk_frame(frame):
+            frame = frame.f_back
+        if frame is None:
+            return []
+        frames = [self.frame(item, lineno) for item, lineno in traceback.walk_stack(frame)]
+        return self._limit(frames)
+
+    def frame(self, frame: FrameType, lineno: int | None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        function = function_name(frame)
+        if function:
+            out["function"] = cut(function, 1024)
+        module = frame.f_globals.get("__name__")
+        module = module if isinstance(module, str) else ""
+        if module:
+            out["module"] = cut(module, 256)
+        filename = frame.f_code.co_filename or "<unknown>"
+        abs_path = filename if filename.startswith("<") else os.path.abspath(filename)
+        out["file"] = cut(self.relative_path(abs_path), 1024)
+        out["abs_path"] = cut(abs_path, 1024)
+        if lineno is not None and lineno >= 1:
+            out["line"] = lineno
+            context = self.context(abs_path, lineno, frame.f_globals)
+            if context:
+                out["context"] = context
+        in_app = self.in_app(module, abs_path)
+        if in_app is not None:
+            out["in_app"] = in_app
+        if self.options.include_frame_vars:
+            variables = self.variables(frame)
+            if variables:
+                out["vars"] = variables
+        return out
+
+    def relative_path(self, path: str) -> str:
+        """The path relative to the project root, or to its folder in sys.path."""
+        if path.startswith("<"):
+            return path
+        normal = os.path.normpath(path)
+        if self._root and normal.startswith(self._root) and not is_library_path(normal):
+            return normal[len(self._root) :]
+        for prefix in self._sys_paths:
+            if normal.startswith(prefix):
+                return normal[len(prefix) :]
+        return normal
+
+    def context(self, path: str, lineno: int, module_globals: dict[str, Any]) -> dict[str, Any]:
+        count = self.options.context_lines
+        if count <= 0 or path.startswith("<"):
+            return {}
+        try:
+            lines = linecache.getlines(path, module_globals)
+        except Exception:
+            return {}
+        if not lines or lineno > len(lines):
+            return {}
+        index = lineno - 1
+        context: dict[str, Any] = {"line": _clean(lines[index])}
+        pre = [_clean(line) for line in lines[max(0, index - count) : index]]
+        post = [_clean(line) for line in lines[index + 1 : index + 1 + count]]
+        if pre:
+            context["pre"] = pre
+        if post:
+            context["post"] = post
+        return context
+
+    def in_app(self, module: str, path: str) -> bool | None:
+        """The in-app hint.
+
+        The SDK sends ``in_app`` only when the app set an explicit rule
+        (PROTOCOL.md, section 10). Else the server rule applies. With a
+        rule, a frame that matches no rule is in-app unless it is in the
+        standard library or in an installed package.
+        """
+        include = self.options.in_app_include
+        exclude = self.options.in_app_exclude
+        if not include and not exclude:
+            return None
+        if any(_matches(module, path, rule) for rule in exclude):
+            return False
+        if any(_matches(module, path, rule) for rule in include):
+            return True
+        return not is_library_path(path)
+
+    def variables(self, frame: FrameType) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        try:
+            items = list(frame.f_locals.items())
+        except Exception:
+            return out
+        for count, (name, value) in enumerate(items):
+            if count >= MAX_VARS:
+                out["..."] = "[more variables]"
+                break
+            out[cut(str(name), 200)] = serialize(value, max_depth=3)
+        return out
+
+    @staticmethod
+    def _limit(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(frames) <= MAX_FRAMES:
+            return frames
+        # Keep the newest 200 and the oldest 50, as the server does.
+        return frames[:200] + frames[-50:]
+
+
+def function_name(frame: FrameType) -> str:
+    """The qualified name of the function of a frame, for example ``Cart.total``.
+
+    Python 3.11 and later give ``co_qualname``. On Python 3.10, the SDK adds
+    the class of ``self`` or ``cls`` when the frame has one.
+    """
+    code = frame.f_code
+    qualname = getattr(code, "co_qualname", None)
+    if isinstance(qualname, str):
+        return qualname
+    name = code.co_name
+    try:
+        if code.co_argcount > 0 and code.co_varnames[0] in ("self", "cls"):
+            owner = frame.f_locals.get(code.co_varnames[0])
+            if owner is not None:
+                cls = owner if isinstance(owner, type) else type(owner)
+                return f"{cls.__name__}.{name}"
+    except Exception:
+        pass
+    return name
+
+
+def _clean(text: str) -> str:
+    return cut(text.rstrip("\r\n"), 1024)
+
+
+def _matches(module: str, path: str, rule: str) -> bool:
+    if os.sep in rule or rule.startswith("."):
+        return path.startswith(os.path.abspath(rule))
+    return module == rule or module.startswith(rule + ".")
+
+
+def _is_sdk_frame(frame: FrameType) -> bool:
+    filename = frame.f_code.co_filename
+    return bool(filename) and os.path.abspath(filename).startswith(_SDK_DIR + os.sep)
