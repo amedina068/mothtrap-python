@@ -1,0 +1,55 @@
+name: Contract
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: Contract suite (python-plain)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.4"
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Set up Node for the reference server
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+
+      # Clones the tag of .protocol-ref: the reference server, the runner and
+      # the scenarios.
+      - name: Get the pinned mothtrap-protocol tag
+        run: scripts/fetch-protocol.sh
+
+      # The runner reads the drivers of this repo (contract/drivers) and runs
+      # their setup commands.
+      - name: Run the contract suite
+        run: node .mothtrap-protocol/contract/runner/run.mjs --root . --json contract/results/results.json
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-results
+          path: contract/results/
+          if-no-files-found: ignore
