@@ -1,0 +1,169 @@
+"""Tests of the Django integration: the middleware, the app config and the signal."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+pytest.importorskip("django")
+
+import django
+from django.conf import settings
+from django.http import HttpRequest, HttpResponse
+from django.urls import path
+
+import mothtrap
+
+from .conftest import events, only_event
+
+
+class FakeUser:
+    is_authenticated = True
+    pk = 7
+    email = "ana@example.com"
+
+    def get_username(self) -> str:
+        return "ana"
+
+
+def fake_auth(get_response: Callable[[HttpRequest], HttpResponse]) -> Callable[..., HttpResponse]:
+    def middleware(request: HttpRequest) -> HttpResponse:
+        request.user = FakeUser()
+        return get_response(request)
+
+    return middleware
+
+
+def order_view(request: HttpRequest, order_id: int) -> HttpResponse:
+    mothtrap.add_breadcrumb("in the view")
+    raise RuntimeError(f"order {order_id} failed")
+
+
+def ok_view(request: HttpRequest) -> HttpResponse:
+    mothtrap.set_tag("leak", "yes")
+    return HttpResponse("ok")
+
+
+urlpatterns = [
+    path("orders/<int:order_id>/", order_view),
+    path("ok/", ok_view),
+]
+
+if not settings.configured:
+    settings.configure(
+        DEBUG=False,
+        SECRET_KEY="tests-only",
+        ALLOWED_HOSTS=["testserver"],
+        ROOT_URLCONF=__name__,
+        INSTALLED_APPS=["mothtrap.integrations.django"],
+        MIDDLEWARE=[
+            "mothtrap.integrations.django.MothtrapMiddleware",
+            f"{__name__}.fake_auth",
+        ],
+        DATABASES={},
+        LOGGING_CONFIG=None,
+    )
+    django.setup()
+
+
+def client() -> Any:
+    from django.test import Client
+
+    return Client(raise_request_exception=False)
+
+
+def test_a_view_error_has_the_route_the_user_and_the_request(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    mothtrap.init(transport=memory, request_body="always", register_error_handlers=False)
+    browser = client()
+    assert browser.get("/ok/").status_code == 200
+    response = browser.post(
+        "/orders/9/?page=2",
+        data='{"password": "hunter2", "name": "Ana"}',
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer secret",
+    )
+    assert response.status_code == 500
+    event = only_event(memory)
+    assert event["transaction"] == "POST /orders/<int:order_id>/"
+    assert event["exceptions"][0]["mechanism"] == {"type": "django", "handled": False}
+    assert event["user"] == {"id": "7"}
+    assert event["request"]["url"] == "http://testserver/orders/9/"
+    assert event["request"]["query"] == {"page": "2"}
+    assert event["request"]["body"] == {"password": "[Filtered]", "name": "Ana"}
+    assert "Authorization" not in event["request"]["headers"]
+    assert "tags" not in event
+    assert [crumb["message"] for crumb in event["breadcrumbs"]] == ["in the view"]
+
+
+def test_the_user_options_add_the_email(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(
+        transport=memory,
+        send_user_email=True,
+        send_user_name=True,
+        register_error_handlers=False,
+    )
+    client().get("/orders/1/")
+    assert only_event(memory)["user"] == {"id": "7", "email": "ana@example.com", "username": "ana"}
+
+
+def test_the_app_config_starts_the_sdk_from_the_settings(
+    memory: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from django.apps import apps
+
+    options = {"transport": memory, "register_error_handlers": False, "environment": "django-test"}
+    monkeypatch.setattr(settings, "MOTHTRAP", options, raising=False)
+    apps.get_app_config("mothtrap").ready()
+    active = mothtrap.get_client()
+    assert active is not None
+    assert active.options.environment == "django-test"
+    assert "django" in active.sdk()["integrations"]
+    client().get("/orders/2/")
+    assert len(events(memory)) == 1
+
+
+def test_the_signal_captures_an_error_outside_the_middleware(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    from mothtrap.integrations.django import on_request_exception
+
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    try:
+        raise ValueError("in another middleware")
+    except ValueError:
+        on_request_exception(sender=None, request=None)
+    on_request_exception()
+    assert events(memory)[0]["exceptions"][0]["mechanism"]["type"] == "django"
+
+
+def test_the_helpers_survive_odd_requests() -> None:
+    from mothtrap.integrations.django import _body, _transaction, _url, _user
+
+    class Match:
+        route = ""
+        view_name = "orders:detail"
+
+    class Broken:
+        path = "/x"
+        method = "GET"
+        resolver_match: Match | None = None
+
+        def build_absolute_uri(self, value: str) -> str:
+            raise ValueError("DisallowedHost")
+
+        @property
+        def body(self) -> bytes:
+            raise ValueError("RawPostDataException")
+
+    request = Broken()
+    meta = {"SERVER_NAME": "internal", "wsgi.url_scheme": "https"}
+    assert _url(request, meta) == "https://internal/x"
+    assert _body(request, 10) is None
+    assert _user(request) is None
+    assert _transaction(request) is None
+    request.resolver_match = Match()
+    assert _transaction(request) == "GET orders:detail"
