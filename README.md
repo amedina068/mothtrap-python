@@ -8,9 +8,9 @@ The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, 
 
 | SDK | Protocol | Oldest Mothtrap | Python |
 |---|---|---|---|
-| 0.1.x | 1.2 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
+| 0.1.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
 
-The SDK sends the header `Mothtrap-Protocol: 1.2`. It sends only `event` items, so a server of protocol 1.0 or 1.1 accepts them.
+The SDK sends the header `Mothtrap-Protocol: 1.3`. It sends only `event` items, so a server of protocol 1.0, 1.1 or 1.2 accepts them. Such a server drops the exception tree fields of protocol 1.3 and reads the exceptions as a chain.
 
 ## Install
 
@@ -219,7 +219,7 @@ Each request gets its own scope and its request data. The middleware captures th
 | `send_user_email` | `False` | Sends `user.email`. |
 | `send_user_name` | `False` | Sends `user.username` and `user.name`. |
 | `send_user_ip` | `False` | Sends `user.ip_address` (the client address of a request) and the header `X-Forwarded-For`. |
-| `in_app_include`, `in_app_exclude` | `()` | Module prefixes such as `"myapp"`, or path prefixes. With a rule, each frame gets `in_app`. With no rule, the server decides. |
+| `in_app_include`, `in_app_exclude` | `()` | Module prefixes such as `"myapp"`, or path prefixes. A frame that matches an entry gets `in_app`. An exclude entry wins. A frame that matches no entry has no `in_app`, and the server decides. |
 | `project_root` | the current folder | Frame paths are relative to this folder. |
 | `context_lines` | `5` | The source lines before and after each frame line (0 to 5). |
 | `include_frame_vars` | `False` | Sends the local variables of each frame. |
@@ -289,10 +289,13 @@ The scrubber has the same rules as mothtrap-php, in addition to the default PII 
 
 ## What the SDK sends
 
-- Frames are newest first. A frame has the function that holds its line, the module, the file relative to the project root, the absolute path, the line and 5 source lines before and after it.
+- Frames are newest first. A frame has the function that holds its line, the module, the file relative to the project root, the absolute path and the line. An in-app frame also has 5 source lines before and after its line.
 - The function is the qualified name, for example `Cart.total`. Python 3.11 and later give it. On Python 3.10, the SDK adds the class of `self` or `cls`.
-- A frame has `in_app` only when you set `in_app_include` or `in_app_exclude`. With a rule, a frame in `site-packages`, `dist-packages` or the standard library is not in-app. With no rule, the server applies its own rule, so the fingerprints of the server stay the same.
-- An exception chain follows `__cause__` first, then `__context__` unless `__suppress_context__` is true. The list is newest first, with at most 10 exceptions. Each cause has `mechanism.type` `chained` and `mechanism.data.relation` `__cause__` or `__context__`.
+- A frame has `in_app` only when it matches an entry of `in_app_include` or `in_app_exclude`. A frame that matches an exclude entry gets `in_app` false, also when it matches an include entry. A frame that matches an include entry gets `in_app` true. A frame that matches no entry has no `in_app`. The server applies its own rule to it, so the fingerprints of the server stay the same.
+- The SDK reads the source lines only for an in-app frame. When a frame matches no entry, the SDK decides locally: a frame in `site-packages`, `dist-packages` or the standard library is not in-app. The SDK does not send this local decision as `in_app`.
+- The SDK sends the linked exceptions with the rules of protocol 1.3. It walks the tree depth first: an exception, then each member of its group in order, then its cause. It follows `__cause__` first, then `__context__` unless `__suppress_context__` is true. The list has at most 10 exceptions, and each exception goes in one time only.
+- With more than one exception, the first exception has `mechanism.exception_id` 0. Each other exception has `mechanism.type` `chained`, `exception_id` (its position in the list), `parent_id` and `source`. `source` is `__cause__`, `__context__` or `exceptions[<index>]` for a member of a group. With one exception, the SDK sends none of these fields.
+- An `ExceptionGroup` or a `BaseExceptionGroup` gets `mechanism.is_exception_group` true, also with no member. Python 3.10 has no exception groups, so the SDK finds them only on Python 3.11 and later.
 - The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
 - A breadcrumb keeps a serialized copy of its data, not the live objects.
 - A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse.

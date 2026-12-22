@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import datetime
 import logging
 import platform
@@ -121,20 +122,17 @@ class EventFactory:
         return event
 
     def exceptions(self, error: BaseException, mechanism: dict[str, Any]) -> list[dict[str, Any]]:
-        """The exception and its causes, newest first (PROTOCOL.md, section 10).
+        """The exception and its linked exceptions (PROTOCOL.md, section 10).
 
-        The chain follows ``__cause__`` first. With no cause, it follows
-        ``__context__``, unless ``__suppress_context__`` is true. The protocol
-        has no field for the kind of link, so each cause has it in
-        ``mechanism.data.relation``.
+        The list obeys the rules of protocol 1.3. With more than one
+        exception, each item has ``exception_id``, and each linked item has
+        ``parent_id`` and ``source``. With one exception, the item has none
+        of these fields.
         """
-        out: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        current: BaseException | None = error
-        relation: str | None = None
+        links = exception_tree(error)
         handled = bool(mechanism.get("handled", True))
-        while current is not None and len(out) < MAX_EXCEPTIONS and id(current) not in seen:
-            seen.add(id(current))
+        out: list[dict[str, Any]] = []
+        for index, (current, source, parent_id) in enumerate(links):
             item: dict[str, Any] = {"type": cut(type(current).__name__, 256)}
             module = type(current).__module__
             if module and module != "builtins":
@@ -142,22 +140,27 @@ class EventFactory:
             message = _exception_message(current)
             if message:
                 item["message"] = cut(message, 8192)
-            if relation is None:
-                item["mechanism"] = dict(mechanism)
+            if source is None or parent_id is None:
+                found = {
+                    key: value
+                    for key, value in mechanism.items()
+                    if key not in ("source", "exception_id", "parent_id", "is_exception_group")
+                }
+                if len(links) > 1:
+                    found["exception_id"] = 0
             else:
-                item["mechanism"] = {
+                found = {
                     "type": "chained",
                     "handled": handled,
-                    "data": {"relation": relation},
+                    "source": source,
+                    "exception_id": index,
+                    "parent_id": parent_id,
                 }
+            if is_exception_group(current):
+                found["is_exception_group"] = True
+            item["mechanism"] = found
             item["frames"] = self.stacktrace.from_traceback(current.__traceback__)
             out.append(item)
-            if current.__cause__ is not None:
-                current, relation = current.__cause__, "__cause__"
-            elif current.__context__ is not None and not current.__suppress_context__:
-                current, relation = current.__context__, "__context__"
-            else:
-                current = None
         return out
 
     def from_message(
@@ -198,6 +201,50 @@ class EventFactory:
             if frames:
                 event["stacktrace"] = {"frames": frames}
         return event
+
+
+_BASE_EXCEPTION_GROUP: type[BaseException] | None = getattr(builtins, "BaseExceptionGroup", None)
+
+
+def is_exception_group(error: BaseException) -> bool:
+    """True for a ``BaseExceptionGroup``. Python 3.10 has no such class."""
+    return _BASE_EXCEPTION_GROUP is not None and isinstance(error, _BASE_EXCEPTION_GROUP)
+
+
+def exception_tree(
+    error: BaseException,
+) -> list[tuple[BaseException, str | None, int | None]]:
+    """Walks the linked exceptions depth first (PROTOCOL.md, section 10).
+
+    The walk adds an exception, then each member of its group in order,
+    then its cause. It follows ``__cause__`` first. With no cause, it
+    follows ``__context__``, unless ``__suppress_context__`` is true. Each
+    item is the exception, its ``source`` and the index of its parent. The
+    walk keeps the first 10 exceptions and adds no exception two times.
+    """
+    out: list[tuple[BaseException, str | None, int | None]] = []
+    seen: set[int] = set()
+
+    def visit(current: BaseException, source: str | None, parent_id: int | None) -> None:
+        if len(out) >= MAX_EXCEPTIONS or id(current) in seen:
+            return
+        seen.add(id(current))
+        index = len(out)
+        out.append((current, source, parent_id))
+        if is_exception_group(current):
+            members = getattr(current, "exceptions", ())
+            for position, member in enumerate(members):
+                if len(out) >= MAX_EXCEPTIONS:
+                    break
+                if isinstance(member, BaseException):
+                    visit(member, f"exceptions[{position}]", index)
+        if current.__cause__ is not None:
+            visit(current.__cause__, "__cause__", index)
+        elif current.__context__ is not None and not current.__suppress_context__:
+            visit(current.__context__, "__context__", index)
+
+    visit(error, None, None)
+    return out
 
 
 def _exception_message(error: BaseException) -> str:

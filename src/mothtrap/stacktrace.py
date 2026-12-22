@@ -91,14 +91,19 @@ class StacktraceBuilder:
         abs_path = filename if filename.startswith("<") else os.path.abspath(filename)
         out["file"] = cut(self.relative_path(abs_path), 1024)
         out["abs_path"] = cut(abs_path, 1024)
+        explicit = self.in_app(module, abs_path)
         if lineno is not None and lineno >= 1:
             out["line"] = lineno
-            context = self.context(abs_path, lineno, frame.f_globals)
-            if context:
-                out["context"] = context
-        in_app = self.in_app(module, abs_path)
-        if in_app is not None:
-            out["in_app"] = in_app
+            # Only an in-app frame gets source lines. With no explicit rule,
+            # the SDK decides locally that a library frame is not in-app. It
+            # does not send this local decision as in_app.
+            local_in_app = explicit if explicit is not None else not is_library_path(abs_path)
+            if local_in_app:
+                context = self.context(abs_path, lineno, frame.f_globals)
+                if context:
+                    out["context"] = context
+        if explicit is not None:
+            out["in_app"] = explicit
         if self.options.include_frame_vars:
             variables = self.variables(frame)
             if variables:
@@ -138,22 +143,20 @@ class StacktraceBuilder:
         return context
 
     def in_app(self, module: str, path: str) -> bool | None:
-        """The in-app hint.
+        """The ``in_app`` value of the explicit rule of the app, or None.
 
         The SDK sends ``in_app`` only when the app set an explicit rule
-        (PROTOCOL.md, section 10). Else the server rule applies. With a
-        rule, a frame that matches no rule is in-app unless it is in the
-        standard library or in an installed package.
+        (PROTOCOL.md, section 10). An exclude entry wins over an include
+        entry. A frame that matches no entry gets None, and the server
+        applies its own rule.
         """
         include = self.options.in_app_include
         exclude = self.options.in_app_exclude
-        if not include and not exclude:
-            return None
         if any(_matches(module, path, rule) for rule in exclude):
             return False
         if any(_matches(module, path, rule) for rule in include):
             return True
-        return not is_library_path(path)
+        return None
 
     def variables(self, frame: FrameType) -> dict[str, Any]:
         out: dict[str, Any] = {}

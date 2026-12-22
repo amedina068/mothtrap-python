@@ -117,7 +117,7 @@ def test_a_batch_has_the_protocol_headers_and_body() -> None:
     url, headers, _ = http.requests[0]
     assert url == "https://errors.example.com/api/ingest/v1/batch"
     assert headers["Authorization"] == "Bearer " + SERVER_KEY
-    assert headers["Mothtrap-Protocol"] == "1.2"
+    assert headers["Mothtrap-Protocol"] == "1.3"
     assert headers["User-Agent"] == "mothtrap.python/0.1.0"
     assert "Content-Encoding" not in headers
     batch = http.batch(0)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import builtins
+import itertools
 import json
 import os
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -28,6 +31,18 @@ class Order:
 
 class Boring(Exception):
     pass
+
+
+needs_exception_groups = pytest.mark.skipif(
+    not hasattr(builtins, "ExceptionGroup"), reason="Python 3.10 has no ExceptionGroup."
+)
+
+
+def exception_group(message: str, members: Sequence[BaseException]) -> BaseException:
+    """Makes an ExceptionGroup. Python 3.10 has no such class."""
+    group_class: Any = builtins.__dict__["ExceptionGroup"]
+    group: BaseException = group_class(message, members)
+    return group
 
 
 def test_the_functions_do_nothing_before_init() -> None:
@@ -103,13 +118,42 @@ def test_a_chain_with_a_cause_and_a_context(sdk: mothtrap.MemoryTransport) -> No
         mothtrap.capture_exception(error)
     chain = only_event(sdk)["exceptions"]
     assert [item["type"] for item in chain] == ["ValueError", "LookupError", "KeyError"]
+    assert chain[0]["mechanism"] == {"type": "generic", "handled": True, "exception_id": 0}
     assert chain[1]["mechanism"] == {
         "type": "chained",
         "handled": True,
-        "data": {"relation": "__context__"},
+        "source": "__context__",
+        "exception_id": 1,
+        "parent_id": 0,
     }
-    assert chain[2]["mechanism"]["data"] == {"relation": "__cause__"}
+    assert chain[2]["mechanism"] == {
+        "type": "chained",
+        "handled": True,
+        "source": "__cause__",
+        "exception_id": 2,
+        "parent_id": 1,
+    }
     assert chain[2]["message"] == "'second'"
+    assert all("data" not in item["mechanism"] for item in chain)
+
+
+def test_the_first_exception_drops_the_tree_fields_of_the_app(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    mechanism = {"type": "queue", "handled": False, "parent_id": 3, "source": "x"}
+    mothtrap.capture_exception(ValueError("alone"), mechanism={**mechanism, "exception_id": 5})
+    try:
+        raise LookupError("outer") from KeyError("inner")
+    except LookupError as error:
+        mothtrap.capture_exception(error, mechanism=mechanism)
+    alone, chained = events(sdk)
+    assert alone["exceptions"][0]["mechanism"] == {"type": "queue", "handled": False}
+    assert chained["exceptions"][0]["mechanism"] == {
+        "type": "queue",
+        "handled": False,
+        "exception_id": 0,
+    }
+    assert chained["exceptions"][1]["mechanism"]["handled"] is False
 
 
 def test_a_chain_loop_stops(sdk: mothtrap.MemoryTransport) -> None:
@@ -118,7 +162,125 @@ def test_a_chain_loop_stops(sdk: mothtrap.MemoryTransport) -> None:
     first.__cause__ = second
     second.__cause__ = first
     mothtrap.capture_exception(first)
-    assert len(only_event(sdk)["exceptions"]) == 2
+    chain = only_event(sdk)["exceptions"]
+    assert [item["mechanism"]["exception_id"] for item in chain] == [0, 1]
+    assert chain[1]["mechanism"]["parent_id"] == 0
+
+
+def test_a_long_chain_keeps_the_first_10_exceptions(sdk: mothtrap.MemoryTransport) -> None:
+    errors = [ValueError(f"error {number}") for number in range(15)]
+    for newer, older in itertools.pairwise(errors):
+        newer.__cause__ = older
+    mothtrap.capture_exception(errors[0])
+    chain = only_event(sdk)["exceptions"]
+    assert [item["message"] for item in chain] == [f"error {number}" for number in range(10)]
+    assert [item["mechanism"].get("parent_id") for item in chain] == [None, *range(9)]
+
+
+def test_a_suppressed_context_gives_one_exception(sdk: mothtrap.MemoryTransport) -> None:
+    try:
+        try:
+            raise KeyError("hidden")
+        except KeyError:
+            raise ValueError("shown") from None
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    [exception] = only_event(sdk)["exceptions"]
+    assert exception["mechanism"] == {"type": "generic", "handled": True}
+
+
+@needs_exception_groups
+def test_an_exception_group_with_a_cause(sdk: mothtrap.MemoryTransport) -> None:
+    group = exception_group("checkout failed", [ValueError("bad card"), TimeoutError("bank")])
+    try:
+        raise group from ConnectionError("bank down")
+    except BaseException as error:
+        mothtrap.capture_exception(error, mechanism={"type": "excepthook", "handled": False})
+    tree = only_event(sdk)["exceptions"]
+    assert [item["type"] for item in tree] == [
+        "ExceptionGroup",
+        "ValueError",
+        "TimeoutError",
+        "ConnectionError",
+    ]
+    assert tree[0]["message"] == "checkout failed (2 sub-exceptions)"
+    assert tree[0]["mechanism"] == {
+        "type": "excepthook",
+        "handled": False,
+        "exception_id": 0,
+        "is_exception_group": True,
+    }
+    assert [item["mechanism"] for item in tree[1:]] == [
+        {
+            "type": "chained",
+            "handled": False,
+            "source": f"exceptions[{index}]",
+            "exception_id": index + 1,
+            "parent_id": 0,
+        }
+        for index in range(2)
+    ] + [
+        {
+            "type": "chained",
+            "handled": False,
+            "source": "__cause__",
+            "exception_id": 3,
+            "parent_id": 0,
+        }
+    ]
+
+
+@needs_exception_groups
+def test_a_nested_group_is_walked_depth_first(sdk: mothtrap.MemoryTransport) -> None:
+    member = ValueError("member")
+    member.__cause__ = KeyError("member cause")
+    inner = exception_group("inner", [member])
+    outer = exception_group("outer", [inner, TypeError("last")])
+    mothtrap.capture_exception(outer)
+    tree = only_event(sdk)["exceptions"]
+    found = [
+        (
+            item["message"],
+            item["mechanism"].get("source"),
+            item["mechanism"].get("parent_id"),
+            item["mechanism"].get("is_exception_group", False),
+        )
+        for item in tree
+    ]
+    assert found == [
+        ("outer (2 sub-exceptions)", None, None, True),
+        ("inner (1 sub-exception)", "exceptions[0]", 0, True),
+        ("member", "exceptions[0]", 1, False),
+        ("'member cause'", "__cause__", 2, False),
+        ("last", "exceptions[1]", 0, False),
+    ]
+
+
+@needs_exception_groups
+def test_a_group_adds_each_exception_one_time(sdk: mothtrap.MemoryTransport) -> None:
+    same = ValueError("same")
+    members: list[BaseException] = [same, same, *(KeyError(n) for n in range(20))]
+    mothtrap.capture_exception(exception_group("big", members))
+    tree = only_event(sdk)["exceptions"]
+    assert len(tree) == 10
+    assert [item["mechanism"].get("source") for item in tree[:3]] == [
+        None,
+        "exceptions[0]",
+        "exceptions[2]",
+    ]
+
+
+@needs_exception_groups
+def test_a_group_with_no_member_is_still_a_group(sdk: mothtrap.MemoryTransport) -> None:
+    group_class = type(exception_group("x", [ValueError("x")]))
+    empty_class = type("EmptyGroup", (group_class,), {"exceptions": property(lambda self: ())})
+    mothtrap.capture_exception(empty_class("empty", [ValueError("hidden")]))
+    [exception] = only_event(sdk)["exceptions"]
+    assert exception["mechanism"] == {
+        "type": "generic",
+        "handled": True,
+        "is_exception_group": True,
+    }
 
 
 def test_the_same_exception_object_goes_one_time(sdk: mothtrap.MemoryTransport) -> None:
@@ -417,6 +579,10 @@ def test_include_frame_vars_and_their_scrub(memory: mothtrap.MemoryTransport) ->
     assert frame["vars"] == {"amount": 5, "password": FILTERED}
 
 
+def raise_json_error() -> None:
+    json.loads("{")
+
+
 def test_in_app_rules(memory: mothtrap.MemoryTransport) -> None:
     mothtrap.init(
         transport=memory,
@@ -425,13 +591,49 @@ def test_in_app_rules(memory: mothtrap.MemoryTransport) -> None:
         register_error_handlers=False,
     )
     try:
-        json.loads("{")
+        raise_json_error()
     except ValueError as error:
         mothtrap.capture_exception(error)
     frames = only_event(memory)["exceptions"][0]["frames"]
-    by_module = {frame["module"]: frame["in_app"] for frame in frames}
-    assert by_module["tests.test_client"] is True
-    assert by_module["json.decoder"] is False
+    by_module = {frame["module"]: frame for frame in frames}
+    assert by_module["tests.test_client"]["in_app"] is True
+    assert "context" in by_module["tests.test_client"]
+    # A frame that matches no entry has no in_app: the server rule applies.
+    assert "in_app" not in by_module["json.decoder"]
+    assert "context" not in by_module["json.decoder"]
+
+
+def test_an_exclude_entry_wins(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(
+        transport=memory,
+        in_app_include=["tests", os.path.join(os.getcwd(), "tests") + os.sep],
+        in_app_exclude=["tests.test_client"],
+        register_error_handlers=False,
+    )
+    try:
+        fail("excluded")
+    except RuntimeError as error:
+        mothtrap.capture_exception(error)
+    newest = only_event(memory)["exceptions"][0]["frames"][0]
+    assert newest["function"] == "fail"
+    assert newest["in_app"] is False
+    assert "context" not in newest
+
+
+def test_no_rule_gives_no_in_app_and_context_only_for_app_frames(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    try:
+        raise_json_error()
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    frames = only_event(sdk)["exceptions"][0]["frames"]
+    assert all("in_app" not in frame for frame in frames)
+    app = next(frame for frame in frames if frame["module"] == "tests.test_client")
+    assert app["function"] == "raise_json_error"
+    assert app["context"]["line"].strip() == 'json.loads("{")'
+    library = next(frame for frame in frames if frame["module"] == "json.decoder")
+    assert "context" not in library
 
 
 def test_no_context_lines(memory: mothtrap.MemoryTransport) -> None:
@@ -621,8 +823,12 @@ def test_the_events_match_the_schema(memory: mothtrap.MemoryTransport) -> None:
     except ValueError as error:
         mothtrap.capture_exception(error)
     mothtrap.capture_message("Order {order} failed", "fatal", {"order": 42})
+    expected = 2
+    if hasattr(builtins, "ExceptionGroup"):
+        mothtrap.capture_exception(exception_group("group", [ValueError("a"), KeyError("b")]))
+        expected = 3
     mothtrap.flush()
-    assert len(memory.events) == 2
+    assert len(memory.events) == expected
     for items, info in memory.batches:
         batch = {"sent_at": "2026-12-21T10:00:00.000Z", "sdk": info, "items": items}
         jsonschema.validate(batch, found)
