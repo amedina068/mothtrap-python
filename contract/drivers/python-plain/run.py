@@ -7,6 +7,7 @@ mothtrap-protocol describes what each scenario does.
 
 from __future__ import annotations
 
+import builtins
 import inspect
 import json
 import logging
@@ -20,6 +21,8 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, make_server
+
+from in_app_helper import in_app_helper_fail
 
 import mothtrap
 from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
@@ -134,6 +137,92 @@ def exception_chain() -> None:
     except LookupError as error:
         mothtrap.capture_exception(error)
     mothtrap.flush(FLUSH)
+
+
+def chain_cause() -> None:
+    try:
+        raise ValueError("chain cause inner")
+    except ValueError as cause:
+        raise LookupError("chain cause outer") from cause
+
+
+def chain_context() -> None:
+    try:
+        raise ValueError("chain context inner")
+    except ValueError:
+        raise LookupError("chain context outer")  # noqa: B904 - the scenario needs __context__
+
+
+def chain_mixed() -> None:
+    try:
+        try:
+            raise KeyError("chain mixed first")
+        except KeyError as cause:
+            raise ValueError("chain mixed second") from cause
+    except ValueError:
+        raise LookupError("chain mixed third")  # noqa: B904 - the scenario needs __context__
+
+
+def chain_suppressed() -> None:
+    try:
+        raise ValueError("chain suppressed inner")
+    except ValueError:
+        raise LookupError("chain suppressed outer") from None
+
+
+def exception_chain_source() -> None:
+    client()
+    cases: list[tuple[Callable[[], None], str, list[str]]] = [
+        (chain_cause, "chain cause outer", ["__cause__"]),
+        (chain_context, "chain context outer", ["__context__"]),
+        (chain_mixed, "chain mixed third", ["__context__", "__cause__"]),
+        (chain_suppressed, "chain suppressed outer", []),
+    ]
+    for run, _, _ in cases:
+        try:
+            run()
+        except LookupError as error:
+            mothtrap.capture_exception(error)
+    mothtrap.flush(FLUSH)
+    output["expect"] = {
+        "chains": [{"message": message, "sources": sources} for _, message, sources in cases]
+    }
+
+
+def exception_group() -> None:
+    # Python 3.10 has no ExceptionGroup. The contract job runs Python 3.13.
+    group_class = getattr(builtins, "ExceptionGroup", None)
+    if group_class is None:
+        print("This scenario needs Python 3.11 or later.", file=sys.stderr)
+        sys.exit(1)
+    client()
+    group = group_class("group", [ValueError("first"), TypeError("second")])
+    try:
+        raise group
+    except BaseException as error:
+        mothtrap.capture_exception(error)
+    mothtrap.flush(FLUSH)
+
+
+def in_app_rule_caller() -> None:
+    in_app_helper_fail()
+
+
+def in_app_rule() -> None:
+    # The driver folder is a path entry. The helper is a module entry.
+    client(in_app_include=[HERE + os.sep], in_app_exclude=["in_app_helper"])
+    try:
+        in_app_rule_caller()
+    except RuntimeError as error:
+        mothtrap.capture_exception(error)
+    mothtrap.flush(FLUSH)
+    output["expect"] = {
+        "frames": [
+            {"function": "in_app_helper_fail", "in_app": False},
+            {"function": "in_app_rule_caller", "in_app": True},
+            {"function": "in_app_rule", "in_app": True},
+        ]
+    }
 
 
 def message_template() -> None:
@@ -331,6 +420,9 @@ SCENARIOS: dict[str, Callable[[], None]] = {
     "handled_exception": handled_exception,
     "frame_names": frame_names,
     "exception_chain": exception_chain,
+    "exception_chain_source": exception_chain_source,
+    "exception_group": exception_group,
+    "in_app_rule": in_app_rule,
     "message_template": message_template,
     "log_levels": log_levels,
     "release_environment": lambda: simple_message("Release check"),

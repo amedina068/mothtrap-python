@@ -3,4 +3,4 @@
 VERSION = "0.1.0"
 SDK_NAME = "mothtrap.python"
 PACKAGE_NAME = "pypi:mothtrap"
-PROTOCOL = "1.2"
+PROTOCOL = "1.3"
