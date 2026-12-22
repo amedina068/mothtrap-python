@@ -14,7 +14,7 @@ The SDK sends the header `Mothtrap-Protocol: 1.3`. It sends only `event` items, 
 
 ## Install
 
-Version 0.1.0 is not on PyPI yet. After the first release, install it with pip or uv:
+Install the package with pip or uv:
 
 ```sh
 pip install mothtrap

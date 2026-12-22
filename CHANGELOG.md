@@ -4,6 +4,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-22
+
 The first version of the Python SDK. It speaks protocol 1.3 and sends `event` items, so it works with Mothtrap server v0.4.0 and later. Python 3.10 to 3.14.
 
 ### Added
