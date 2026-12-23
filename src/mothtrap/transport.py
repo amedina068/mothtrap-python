@@ -2,28 +2,29 @@
 
 The HTTP transport obeys the answers of PROTOCOL.md, sections 6 and 7: the
 retry rules, ``Retry-After``, ``Mothtrap-Rate-Limits``, the split on 413 and
-the turn-off state. The background worker collects the items in a bounded
-queue and sends them in batches from its own thread, so the app never waits
-for the network.
+the turn-off state. After a send that fails, an outage pause starts: the SDK
+drops the events and opens no connection until the pause ends. The background
+worker collects the items in a bounded queue and sends them in batches from
+its own thread, so the app never waits for the network.
 """
 
 from __future__ import annotations
 
 import email.utils
 import gzip
-import http.client
 import json
 import os
 import queue
 import random
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from mothtrap import _fork
+from mothtrap._http import HttpClient, HttpResponse, NetworkError, UrllibClient
 from mothtrap._logger import SdkLogger
 from mothtrap._version import PROTOCOL, SDK_NAME, VERSION
 from mothtrap.event import format_time
@@ -33,16 +34,21 @@ Item = dict[str, Any]
 MAX_ITEMS = 100
 MAX_BATCH_BYTES = 5 * 1024 * 1024
 GZIP_OVER = 1024
-MAX_RESPONSE_BYTES = 64 * 1024
 # The total time of the requests and the waits of one batch.
 MAX_RETRY_SECONDS = 15.0
 TURN_OFF_SECONDS = 600.0
 # The longest block of a rate limit or of Retry-After.
-MAX_BLOCK_SECONDS = 300.0
+# The limit of a Retry-After when the answer has no Mothtrap error code.
+MAX_FOREIGN_WAIT_SECONDS = 3600.0
+# The limit of one request, with the body of the answer.
+MAX_REQUEST_SECONDS = 10.0
+# The length of the outage pause.
+OUTAGE_PAUSE_SECONDS = 60.0
 
 WORKER_MAX_ITEMS = 50
 WORKER_MAX_BYTES = 1024 * 1024
 WORKER_MAX_SECONDS = 5.0
+MAX_QUEUE_BYTES = 10 * 1024 * 1024
 
 _TURN_OFF_STATUSES = frozenset((401, 403, 404, 405))
 _RETRY_STATUSES = frozenset((408, 500, 502, 503, 504))
@@ -70,14 +76,47 @@ class Transport(Protocol):
 
 
 class SendState:
-    """The turn-off state and the rate limits of PROTOCOL.md, sections 6 and 7."""
+    """The turn-off state, the rate limits and the outage pause.
+
+    PROTOCOL.md, sections 6 and 7. After the end of an outage pause, the state
+    stays in the probe phase until the server answers: the next send is one
+    request with no retry.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._disabled_until = 0.0
         self._disabled_reason: str | None = None
         self._blocks: dict[str, float] = {}
+        self._pause_until: float | None = None
         self.dropped: dict[str, int] = {}
+        _fork.track(self)
+
+    def after_fork(self) -> None:
+        self._lock = threading.Lock()
+
+    def pause(self, seconds: float) -> None:
+        """Starts an outage pause: the SDK drops the items and opens no connection.
+
+        It never makes an active pause shorter.
+        """
+        until = time.monotonic() + seconds
+        with self._lock:
+            self._pause_until = max(self._pause_until or until, until)
+
+    def resume(self) -> None:
+        """Ends the outage pause and its probe phase. The server is back."""
+        with self._lock:
+            self._pause_until = None
+
+    def is_paused(self) -> bool:
+        until = self._pause_until
+        return until is not None and time.monotonic() < until
+
+    def needs_probe(self) -> bool:
+        """True after a pause, until the server answers."""
+        until = self._pause_until
+        return until is not None and time.monotonic() >= until
 
     def disabled_reason(self) -> str | None:
         with self._lock:
@@ -92,7 +131,6 @@ class SendState:
 
     def block(self, types: list[str], seconds: float) -> None:
         """Blocks item types for a time. An empty list blocks all types."""
-        seconds = max(0.0, min(seconds, MAX_BLOCK_SECONDS))
         until = time.monotonic() + seconds
         with self._lock:
             for item_type in types or ["*"]:
@@ -116,89 +154,35 @@ class SendState:
             parts = entry.strip().split(":")
             if len(parts) < 3:
                 continue
-            try:
-                seconds = float(parts[0])
-            except ValueError:
+            seconds = _whole_seconds(parts[0])
+            if seconds is None:
                 continue
             self.block([part for part in parts[1].split(";") if part], seconds)
             applied = True
         return applied
 
 
-def retry_after(value: str | None) -> float | None:
-    """Reads Retry-After: whole seconds, or an HTTP date. At most 300 seconds."""
-    if value is None or not value.strip():
-        return None
+def _whole_seconds(value: str) -> float | None:
     value = value.strip()
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            moment = email.utils.parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError):
-            return None
-        seconds = moment.timestamp() - time.time()
-    return max(0.0, min(seconds, MAX_BLOCK_SECONDS))
+    return float(value) if value.isascii() and value.isdigit() else None
 
 
-class NetworkError(Exception):
-    """The request did not get an answer."""
+def retry_after(value: str | None, code: str | None = None) -> float | None:
+    """Reads Retry-After: whole seconds, or an HTTP date. None for another value.
 
-
-@dataclass
-class HttpResponse:
-    status: int
-    headers: dict[str, str]
-    body: bytes
-
-    def header(self, name: str) -> str | None:
-        return self.headers.get(name.lower())
-
-    def json(self) -> dict[str, Any] | None:
-        try:
-            value = json.loads(self.body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return None
-        return value if isinstance(value, dict) else None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follows a redirect, so the key never goes to another host."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    With no Mothtrap error code, the answer is from a proxy or from another
+    server. Then the wait is 1 hour at most.
+    """
+    if value is None:
         return None
-
-
-class UrllibClient:
-    """The HTTP client of the standard library."""
-
-    def __init__(self) -> None:
-        self._opener = urllib.request.build_opener(_NoRedirect())
-
-    def post(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> HttpResponse:
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
+    seconds = _whole_seconds(value)
+    if seconds is None:
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                return HttpResponse(
-                    response.status,
-                    {name.lower(): value for name, value in response.headers.items()},
-                    response.read(MAX_RESPONSE_BYTES),
-                )
-        except urllib.error.HTTPError as error:
-            try:
-                data = error.read(MAX_RESPONSE_BYTES)
-            except Exception:
-                data = b""
-            headers = {name.lower(): value for name, value in (error.headers or {}).items()}
-            return HttpResponse(error.code, headers, data)
-        except (OSError, http.client.HTTPException, ValueError) as error:
-            raise NetworkError(str(error) or type(error).__name__) from error
-
-
-class HttpClient(Protocol):
-    def post(
-        self, url: str, headers: dict[str, str], body: bytes, timeout: float
-    ) -> HttpResponse: ...
+            moment = email.utils.parsedate_to_datetime(value.strip())
+            seconds = max(0.0, moment.timestamp() - time.time())
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+    return seconds if code else min(seconds, MAX_FOREIGN_WAIT_SECONDS)
 
 
 class HttpTransport:
@@ -214,6 +198,7 @@ class HttpTransport:
         max_retries: int = 3,
         max_retry_wait: float = 10.0,
         compress: bool = True,
+        outage_pause: float = OUTAGE_PAUSE_SECONDS,
         state: SendState | None = None,
         http: HttpClient | None = None,
         sleep: Callable[[float], None] | None = None,
@@ -221,14 +206,22 @@ class HttpTransport:
         self._endpoint = url.rstrip("/") + "/api/ingest/v1/batch"
         self._key = key
         self._logger = logger
-        self._timeout = timeout
+        self._timeout = min(timeout, MAX_REQUEST_SECONDS)
         self._max_retries = max_retries
         self._max_retry_wait = max_retry_wait
         self._compress = compress
+        self._outage_pause = outage_pause
         self.state = state or SendState()
         self._http: HttpClient = http or UrllibClient()
         self._stopped = threading.Event()
         self._sleep = sleep or self._wait
+        _fork.track(self)
+
+    def after_fork(self) -> None:
+        stopped = self._stopped.is_set()
+        self._stopped = threading.Event()
+        if stopped:
+            self._stopped.set()
 
     def __repr__(self) -> str:
         return f"HttpTransport({self._endpoint!r})"
@@ -247,110 +240,114 @@ class HttpTransport:
 
     def send(self, items: list[Item], sdk: dict[str, Any]) -> list[SendResult]:
         try:
-            if self.state.disabled_reason() is not None:
-                return []
             ready = []
             for item in items:
                 if self.state.is_blocked(item["type"]):
                     self.state.count_dropped(item["type"])
-                    continue
-                ready.append(item)
+                else:
+                    ready.append(item)
             results: list[SendResult] = []
             for chunk in _chunks(ready):
-                if self.state.disabled_reason() is not None:
-                    break
                 results.extend(self._send_batch(chunk, sdk, can_split=True))
             return results
         except Exception as error:
-            self._logger.error(f"The transport failed: {error}")
+            self._logger.failure("The transport", error)
             return []
 
     def _send_batch(
         self, items: list[Item], sdk: dict[str, Any], can_split: bool
     ) -> list[SendResult]:
+        if self.state.disabled_reason() is not None or self.state.is_paused():
+            for item in items:
+                self.state.count_dropped(item["type"])
+            return []
+        # The first send after an outage pause is the probe. It has no retry.
+        max_retries = 0 if self.state.needs_probe() else self._max_retries
         ids = [str(item.get("id")) for item in items]
         attempt = 0
         spent = 0.0
 
-        def can_wait(wait: float) -> bool:
-            return not self._stopped.is_set() and spent + wait <= MAX_RETRY_SECONDS
+        def can_retry(wait: float) -> bool:
+            return (
+                attempt <= max_retries
+                and not self._stopped.is_set()
+                and spent + wait <= MAX_RETRY_SECONDS
+            )
 
         while True:
             attempt += 1
-            body = _encode({"sent_at": format_time(), "sdk": sdk, "items": items})
-            name = sdk.get("name")
-            version = sdk.get("version")
-            headers = {
-                "Authorization": "Bearer " + self._key,
-                "Content-Type": "application/json",
-                "Mothtrap-Protocol": PROTOCOL,
-                "User-Agent": (
-                    f"{name if isinstance(name, str) else SDK_NAME}/"
-                    f"{version if isinstance(version, str) else VERSION}"
-                ),
-            }
-            if self._compress and len(body) > GZIP_OVER:
-                body = gzip.compress(body, compresslevel=6)
-                headers["Content-Encoding"] = "gzip"
-
+            headers, body = self._request(items, sdk)
             started = time.monotonic()
             try:
                 response = self._http.post(self._endpoint, headers, body, self._timeout)
             except NetworkError as error:
                 spent += time.monotonic() - started
                 wait = _backoff(attempt)
-                if attempt <= self._max_retries and can_wait(wait):
+                if can_retry(wait):
                     spent += wait
                     self._sleep(wait)
                     continue
-                self._logger.error(f"The batch did not reach the server: {error}")
+                self._start_pause(
+                    items, "a timeout" if error.timed_out else f"a network error ({error})"
+                )
                 return [SendResult(None, "network_error", str(error), ids=ids, attempts=attempt)]
 
             spent += time.monotonic() - started
             data = response.json()
             code, message = _error_fields(data)
             status = response.status
+            result = SendResult(status, code, message, ids=ids, attempts=attempt)
 
-            if status in (202, 422):
+            if status == 408 or status >= 500:
+                header_wait = retry_after(response.header("retry-after"), code)
+                wait = _backoff(attempt) if header_wait is None else header_wait
+                # The backoff is 4 seconds at most, so this limit is for the header.
+                if (
+                    status in _RETRY_STATUSES
+                    and (header_wait is None or header_wait <= self._max_retry_wait)
+                    and can_retry(wait)
+                ):
+                    spent += wait
+                    self._sleep(wait)
+                    continue
+                self.state.apply_rate_limit_header(_rate_limit_header(response))
+                self._start_pause(items, f"the answer {_status(status, code)}", header_wait)
+                return [result]
+
+            if not _is_from_mothtrap(status, code, data):
+                self._start_pause(
+                    items,
+                    _foreign_answer(status, response.header("location")),
+                    retry_after(response.header("retry-after")),
+                )
+                return [result]
+
+            # Mothtrap answered, so an outage is over.
+            self.state.resume()
+
+            if status < 300 or status == 422:
                 self.state.apply_rate_limit_header(_rate_limit_header(response))
                 return [_result(response, data, code, message, ids, attempt)]
 
             if status == 429:
-                header_value = retry_after(response.header("retry-after"))
+                header_value = retry_after(response.header("retry-after"), code)
                 wait = 60.0 if header_value is None else header_value
                 if not self.state.apply_rate_limit_header(_rate_limit_header(response)):
                     self.state.block([], wait)
-                if attempt <= self._max_retries and wait <= self._max_retry_wait and can_wait(wait):
+                if wait <= self._max_retry_wait and can_retry(wait):
                     spent += wait
                     self._sleep(wait)
                     continue
                 self._logger.debug(
-                    f"The server answered 429 {code or ''}. The SDK dropped the batch."
+                    f"The server answered {_status(429, code)}. The SDK dropped the batch."
                 )
-                return [
-                    SendResult(status, code or "rate_limited", message, ids=ids, attempts=attempt)
-                ]
-
-            if status in _RETRY_STATUSES:
-                header_wait = retry_after(response.header("retry-after"))
-                if header_wait is None:
-                    wait = _backoff(attempt)
-                else:
-                    wait = min(header_wait, self._max_retry_wait)
-                if attempt <= self._max_retries and can_wait(wait):
-                    spent += wait
-                    self._sleep(wait)
-                    continue
-                self._logger.error(
-                    f"The server answered {status} {code or ''}. The SDK dropped the batch."
-                )
-                return [SendResult(status, code, message, ids=ids, attempts=attempt)]
+                result.code = code or "rate_limited"
+                return [result]
 
             if (status == 413 or code == "too_many_items") and can_split and len(items) > 1:
                 half = len(items) // 2
-                first = SendResult(status, code, message, ids=ids, attempts=attempt)
                 return [
-                    first,
+                    result,
                     *self._send_batch(items[:half], sdk, can_split=False),
                     *self._send_batch(items[half:], sdk, can_split=False),
                 ]
@@ -358,14 +355,43 @@ class HttpTransport:
             if status in _TURN_OFF_STATUSES:
                 self.state.disable(code or str(status))
                 self._logger.error(_turn_off_message(status, code, message))
-                return [SendResult(status, code, message, ids=ids, attempts=attempt)]
+                return [result]
 
-            if code:
-                detail = f" {code}"
-            else:
-                detail = " with a body that is not JSON" if data is None else ""
-            self._logger.error(f"The server answered {status}{detail}. The SDK dropped the batch.")
-            return [SendResult(status, code, message, ids=ids, attempts=attempt)]
+            detail = "" if code or data is not None else " with a body that is not JSON"
+            self._logger.error(
+                f"The server answered {_status(status, code)}{detail}. The SDK dropped the batch."
+            )
+            return [result]
+
+    def _request(self, items: list[Item], sdk: dict[str, Any]) -> tuple[dict[str, str], bytes]:
+        body = _encode({"sent_at": format_time(), "sdk": sdk, "items": items})
+        name = sdk.get("name")
+        version = sdk.get("version")
+        headers = {
+            "Authorization": "Bearer " + self._key,
+            "Content-Type": "application/json",
+            "Mothtrap-Protocol": PROTOCOL,
+            "User-Agent": (
+                f"{name if isinstance(name, str) else SDK_NAME}/"
+                f"{version if isinstance(version, str) else VERSION}"
+            ),
+        }
+        if self._compress and len(body) > GZIP_OVER:
+            body = gzip.compress(body, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+        return headers, body
+
+    def _start_pause(self, items: list[Item], cause: str, header_wait: float | None = None) -> None:
+        """Drops the items of the failed send, starts a pause and logs one line."""
+        for item in items:
+            self.state.count_dropped(item["type"])
+        seconds = max(self._outage_pause, header_wait or 0.0)
+        self.state.pause(seconds)
+        self._logger.error(
+            f"The send to {_host(self._endpoint)} failed. The cause is {cause}. "
+            f"The SDK drops all events for {seconds:.0f} seconds.",
+            repeat=True,
+        )
 
 
 class MemoryTransport:
@@ -400,8 +426,11 @@ class BackgroundWorker:
     """Collects items in a bounded queue and sends them from one thread.
 
     It sends a batch at 50 items, at 1 MiB of JSON, 5 seconds after the first
-    item, or at a flush (PROTOCOL.md, section 2, "Batching"). When the queue
-    is full, it drops the new item and writes a debug log.
+    item, or at a flush (PROTOCOL.md, section 2, "Batching"). The queue has a
+    limit by count and by bytes. The limits include the batch that the thread
+    sends now, with its retries. When the queue is full, the worker drops the
+    new item and writes a debug log. When an outage pause starts, the worker
+    drops the items that wait.
     """
 
     def __init__(
@@ -410,53 +439,94 @@ class BackgroundWorker:
         sdk: Callable[[], dict[str, Any]],
         logger: SdkLogger,
         max_queue_size: int = 500,
+        max_queue_bytes: int = MAX_QUEUE_BYTES,
+        state: SendState | None = None,
     ) -> None:
         self._transport = transport
         self._sdk = sdk
         self._logger = logger
         self._max = max_queue_size
+        self._max_bytes = max_queue_bytes
+        self._state = state
         self._closed = False
+        self._reset()
+        _fork.track(self)
+
+    def after_fork(self) -> None:
+        # The thread and the queue of the parent are gone in the child.
         self._reset()
 
     def _reset(self) -> None:
-        self._pid = os.getpid()
         self._lock = threading.Lock()
         self._queue: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
         self._pending = 0
+        self._pending_bytes = 0
         self._thread: threading.Thread | None = None
+        # The last line: another thread that sees the new pid also sees the new lock.
+        self._pid = os.getpid()
 
     @property
     def pending(self) -> int:
         return self._pending
 
+    def is_full(self) -> bool:
+        """True when the queue takes no more items. It never waits for a lock."""
+        return self._pid == os.getpid() and (
+            self._pending >= self._max or self._pending_bytes >= self._max_bytes
+        )
+
+    def refuse(self, item_type: str) -> None:
+        """Counts an item that the full queue did not take."""
+        if self._state is not None:
+            self._state.count_dropped(item_type)
+        self._logger.debug("The queue of the SDK is full. The SDK dropped the event.")
+
     def submit(self, item: Item, size: int) -> bool:
         if self._closed:
             return False
         if self._pid != os.getpid():
-            # The process forked. The thread and the queue of the parent are gone.
+            # A fork that did not call the fork hooks of Python.
             self._reset()
         with self._lock:
-            if self._pending >= self._max:
-                self._logger.debug("The queue of the SDK is full. The SDK dropped the event.")
-                return False
-            self._pending += 1
+            # An empty queue takes an item of each size.
+            full = self._pending >= self._max or (
+                self._pending > 0 and self._pending_bytes + size > self._max_bytes
+            )
+            if not full:
+                self._pending += 1
+                self._pending_bytes += size
+        if full:
+            self.refuse(str(item.get("type")))
+            return False
         if not self._ensure_thread():
-            with self._lock:
-                self._pending -= 1
+            self._release(1, size)
             return False
         self._queue.put(("item", item, size))
         return True
 
+    def _release(self, count: int, size: int) -> None:
+        with self._lock:
+            self._pending = max(0, self._pending - count)
+            self._pending_bytes = max(0, self._pending_bytes - size)
+
     def flush(self, timeout: float) -> bool:
         """Sends the queued items now. Returns False when the time is over."""
         thread = self._thread
+        if self._pending == 0:
+            return True
         if self._pid != os.getpid() or thread is None or not thread.is_alive():
-            return self._pending == 0
+            return False
         done = threading.Event()
         self._queue.put(("flush", done))
         return done.wait(max(0.0, timeout))
 
     def close(self, timeout: float) -> bool:
+        """Sends the queued items, then stops the thread.
+
+        During an outage pause it does not wait, because the SDK sends nothing.
+        """
+        if self._state is not None and self._state.is_paused():
+            timeout = 0.0
         flushed = self.flush(timeout)
         self._closed = True
         if self._thread is not None:
@@ -468,6 +538,14 @@ class BackgroundWorker:
             except Exception:
                 pass
         return flushed
+
+    def join(self, timeout: float) -> bool:
+        """Waits for the end of the thread of a closed worker."""
+        thread = self._thread
+        if thread is None or self._pid != os.getpid():
+            return True
+        thread.join(max(0.0, timeout))
+        return not thread.is_alive()
 
     def _ensure_thread(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
@@ -494,36 +572,41 @@ class BackgroundWorker:
             try:
                 message = self._queue.get(timeout=timeout)
             except queue.Empty:
-                self._send(batch)
+                self._send(batch, size)
                 batch, size = [], 0
                 continue
             kind = message[0]
             if kind == "item":
+                if self._state is not None and self._state.is_paused():
+                    # The item waited while a send failed. The SDK drops it, so it
+                    # never sends old items after the pause.
+                    self._state.count_dropped(str(message[1].get("type")))
+                    self._release(1, message[2])
+                    continue
                 if not batch:
                     first = time.monotonic()
                 batch.append(message[1])
                 size += message[2]
                 if len(batch) >= WORKER_MAX_ITEMS or size >= WORKER_MAX_BYTES:
-                    self._send(batch)
+                    self._send(batch, size)
                     batch, size = [], 0
             elif kind == "flush":
-                self._send(batch)
+                self._send(batch, size)
                 batch, size = [], 0
                 message[1].set()
             else:
-                self._send(batch)
+                self._send(batch, size)
                 return
 
-    def _send(self, batch: list[Item]) -> None:
+    def _send(self, batch: list[Item], size: int) -> None:
         if not batch:
             return
         try:
             self._transport.send(batch, self._sdk())
         except Exception as error:
-            self._logger.error(f"The transport failed: {error}")
+            self._logger.failure("The transport", error)
         finally:
-            with self._lock:
-                self._pending = max(0, self._pending - len(batch))
+            self._release(len(batch), size)
 
 
 def _chunks(items: list[Item]) -> list[list[Item]]:
@@ -563,6 +646,47 @@ def _error_fields(data: dict[str, Any] | None) -> tuple[str | None, str | None]:
         code if isinstance(code, str) else None,
         message if isinstance(message, str) else None,
     )
+
+
+def _status(status: int, code: str | None) -> str:
+    return f"{status} {code}" if code else str(status)
+
+
+def _is_from_mothtrap(status: int, code: str | None, data: dict[str, Any] | None) -> bool:
+    """Tells an answer of Mothtrap from an answer of a proxy or of another server.
+
+    PROTOCOL.md, section 7. A 2xx needs the result of the batch in its body. A
+    3xx never comes from Mothtrap. A refusal needs an error code: with no code,
+    it can be a proxy that fails for a short time, so it must not turn the
+    client off.
+    """
+    if status < 300:
+        return isinstance((data or {}).get("items"), list)
+    if status < 400:
+        return False
+    return status not in _TURN_OFF_STATUSES or code is not None
+
+
+def _foreign_answer(status: int, location: str | None) -> str:
+    """Tells the cause of a pause for an answer that is not from Mothtrap."""
+    if 300 <= status < 400:
+        target = _host(location or "") if location else "no address"
+        return f"the answer {status}, a redirect to {target}. The SDK does not follow a redirect"
+    text = f"the answer {status}, which is not from Mothtrap"
+    if status == 404:
+        text += ". The server is older than v0.4.0, or the URL is wrong"
+    return text
+
+
+def _host(url: str) -> str:
+    """The host of a URL for a log line, with no user info and no control characters."""
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return "the same host" if url.startswith("/") else "an unknown host"
+    return "".join(letter for letter in host[:255] if letter.isprintable())
 
 
 def _rate_limit_header(response: HttpResponse) -> str | None:
@@ -615,14 +739,9 @@ _FIXES = {
 
 
 def _turn_off_message(status: int, code: str | None, message: str | None) -> str:
-    if code in _FIXES:
-        fix = _FIXES[code]
-    elif code is None and status == 404:
-        fix = "The server is older than v0.4.0, or the URL is wrong."
-    else:
-        fix = "Read the answer of the server."
+    fix = _FIXES.get(code or "", "Read the answer of the server.")
     detail = f" ({message})" if message else ""
     return (
-        f"The server refused the batch with {status} {code or ''}{detail}. "
+        f"The server refused the batch with {_status(status, code)}{detail}. "
         f"The SDK sends nothing more for 10 minutes. {fix}"
     )

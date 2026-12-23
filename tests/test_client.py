@@ -784,6 +784,8 @@ def test_init_twice_replaces_the_client(memory: mothtrap.MemoryTransport) -> Non
     first.capture_message("Old")
     second = mothtrap.init(transport=memory, register_error_handlers=False)
     assert mothtrap.get_client() is second
+    # init() does not wait. The thread of the old client sends the event.
+    assert first.join(10)
     assert [event["message"]["formatted"] for event in memory.events] == ["Old"]
 
 

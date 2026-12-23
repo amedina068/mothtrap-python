@@ -45,8 +45,15 @@ def client(**options: Any) -> mothtrap.Client:
         "register_error_handlers": False,
         "logging_breadcrumb_level": None,
     }
+    if env("OUTAGE_PAUSE_MS"):
+        values["outage_pause"] = outage_pause()
     values.update(options)
     return mothtrap.init(**values)
+
+
+def outage_pause() -> float:
+    """The length of the outage pause in seconds. The runner makes it short."""
+    return float(env("OUTAGE_PAUSE_MS") or 60_000) / 1000
 
 
 def line_after_this() -> int:
@@ -415,6 +422,65 @@ def sdk_never_throws() -> None:
     output["cases"] = cases
 
 
+def send(*texts: str) -> None:
+    """Sends each message with one capture and one flush."""
+    for text in texts:
+        mothtrap.capture_message(text)
+        mothtrap.flush(FLUSH)
+
+
+def wait_for_the_pause() -> None:
+    time.sleep(outage_pause() + 0.5)
+
+
+def outage_client() -> None:
+    client(logger=lambda message: None)
+
+
+def outage_paused() -> None:
+    outage_client()
+    send("outage first")
+    started = time.monotonic()
+    send("outage paused 1", "outage paused 2", "outage paused 3")
+    output["paused_ms"] = round((time.monotonic() - started) * 1000)
+
+
+def outage_probe() -> None:
+    outage_client()
+    send("outage first")
+    wait_for_the_pause()
+    send("outage probe", "outage paused 1", "outage paused 2")
+
+
+def outage_recovery() -> None:
+    outage_client()
+    send("outage first", "outage paused 1")
+    wait_for_the_pause()
+    send("outage back 1", "outage back 2", "outage back 3")
+
+
+def outage_foreign_refusal() -> None:
+    outage_client()
+    send("outage first", "outage paused 1")
+    wait_for_the_pause()
+    send("outage probe", "outage paused 2")
+    wait_for_the_pause()
+    send("outage back")
+
+
+def outage_queue() -> None:
+    outage_client()
+    mothtrap.capture_message("outage first")
+    first = threading.Thread(target=mothtrap.flush, args=(FLUSH,))
+    first.start()
+    time.sleep(0.2)
+    for number in (1, 2, 3):
+        mothtrap.capture_message(f"outage waiting {number}")
+    first.join()
+    wait_for_the_pause()
+    send("outage back")
+
+
 SCENARIOS: dict[str, Callable[[], None]] = {
     "exception_basic": exception_basic,
     "handled_exception": handled_exception,
@@ -449,6 +515,17 @@ SCENARIOS: dict[str, Callable[[], None]] = {
     "queue_job": queue_job,
     "log_no_double": log_no_double,
     "sdk_never_throws": sdk_never_throws,
+    "outage_pause": outage_paused,
+    "outage_proxy_error": outage_paused,
+    "outage_probe": outage_probe,
+    "outage_recovery": outage_recovery,
+    "outage_html_answer": outage_recovery,
+    "outage_redirect": outage_recovery,
+    "outage_large_answer": outage_recovery,
+    "outage_retry_after": outage_recovery,
+    "outage_key_refused": outage_recovery,
+    "outage_foreign_refusal": outage_foreign_refusal,
+    "outage_queue": outage_queue,
 }
 
 

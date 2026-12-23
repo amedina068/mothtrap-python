@@ -11,10 +11,19 @@ rules are the same as the rules of mothtrap-php:
   Token, a Mothtrap key, a bcrypt or Argon2 hash, the password of a URL, and
   key=value with a sensitive key.
 - A part of a URL path that looks like a token.
+
+Each text rule takes a time that grows in proportion to the length of the
+text. Python runs a regular expression with the global lock, so a slow rule
+stops all the threads and the event loop of the app. A rule with a variable
+part before its fixed part ("://" of a URL, "@" of an email address, ".eyJ" of
+a JSON Web Token) looks for the fixed part first, and then reads back from it. Such a
+rule, written as one regular expression, reads the same run of characters
+again from each character.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Iterable
@@ -59,15 +68,13 @@ PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
 KEY_WORDS = frozenset(("code", "key"))
 
 _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # The password in the user info of a URL: scheme://user:password@host.
-    (
-        re.compile(r"\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", re.IGNORECASE),
-        r"\1:" + FILTERED + "@",
-    ),
     # A Mothtrap key: mts_ and mtp_, or rbs_ and rbp_ from before the rename.
     (re.compile(r"\b(?:mt|rb)[sp]_[0-9a-f]{32}\b"), FILTERED),
-    # A JSON Web Token: two base64url parts that start with {" and a signature.
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*"), FILTERED),
+)
+
+# These rules run after the rule of the JSON Web Tokens. The order is important:
+# a rule that hides a part of a token can stop the match of the next rule.
+_LATER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # A bearer token of 8 or more characters with a digit or a symbol.
     (
         re.compile(
@@ -82,7 +89,21 @@ _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\$argon2(?:id|i|d)\$[A-Za-z0-9=,$./+]+"), FILTERED),
 )
 
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+# The password in the user info of a URL: scheme://user:password@host. The last
+# four characters are letters for re.IGNORECASE, so a scheme can have them.
+_SCHEME = (
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-\u0130\u0131\u017f\u212a"
+)
+_SCHEME_START = re.compile(r"\b[a-z]", re.IGNORECASE)
+_USER_INFO = re.compile(r"(://[^\s/:@]*:)[^\s/@]+@")
+
+_EMAIL_LOCAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
+_EMAIL_DOMAIN = re.compile(r"@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+
+# A JSON Web Token: two base64url parts that start with {" and a signature.
+_JWT_PART = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+_JWT_START = re.compile(r"\beyJ[A-Za-z0-9_\-]")
+_JWT_END = re.compile(r"\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 
 # key=value with no space, key = 'value' with a quoted value, and
 # "key": value with a quoted key.
@@ -109,6 +130,8 @@ class Scrubber:
     def __init__(self, extra_words: Iterable[str] = ()) -> None:
         extra = (normalize_key(word) for word in extra_words if word)
         self._words = tuple(dict.fromkeys([*DEFAULT_WORDS, *SDK_WORDS, *extra]))
+        # The frames of one app have the same source lines in many events.
+        self.scrub_line = functools.lru_cache(maxsize=4096)(self.scrub_text)
 
     def is_sensitive(self, key: str) -> bool:
         normal = normalize_key(key)
@@ -198,7 +221,7 @@ class Scrubber:
         if body.lstrip().startswith(("{", "[")):
             try:
                 decoded = json.loads(body)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return self.scrub_text(self.filter_json_keys(body))
             if isinstance(decoded, (dict, list)):
                 scrubbed = self.scrub_deep(decoded)
@@ -248,10 +271,14 @@ class Scrubber:
             mark in lower for mark in ("eyj", "rb", "mt", "bearer")
         ):
             return text
+        text = _filter_url_passwords(text)
         for pattern, replacement in _VALUE_PATTERNS:
             text = pattern.sub(replacement, text)
+        text = _filter_web_tokens(text)
+        for pattern, replacement in _LATER_PATTERNS:
+            text = pattern.sub(replacement, text)
         text = _KEY_VALUE.sub(self._key_value_replacement, text)
-        return _EMAIL.sub(FILTERED, text)
+        return _filter_emails(text)
 
     def _key_value_replacement(self, match: re.Match[str]) -> str:
         quote = match.group(1) or ""
@@ -265,6 +292,59 @@ class Scrubber:
             return quote + key + quote + "=" + FILTERED
         value_quote = (match.group(4) or "")[:1]
         return quote + key + quote + separator + value_quote + FILTERED + value_quote
+
+
+def _filter_url_passwords(text: str) -> str:
+    """Replaces each URL password. It reads each character a fixed number of times."""
+    out: list[str] = []
+    done = 0
+    searched = 0
+    while (at := text.find("://", searched)) != -1:
+        match = _USER_INFO.match(text, at)
+        first = searched + len(text[searched:at].rstrip(_SCHEME))
+        if match is None or _SCHEME_START.search(text, first, at) is None:
+            searched = at + 3
+            continue
+        out.append(text[done : match.end(1)] + FILTERED + "@")
+        done = searched = match.end()
+    return "".join(out) + text[done:] if out else text
+
+
+def _filter_emails(text: str) -> str:
+    """Replaces each email address. It reads each character a fixed number of times."""
+    out: list[str] = []
+    done = 0
+    searched = 0
+    while (at := text.find("@", searched)) != -1:
+        # A local part has no "@", so it starts after the "@" before it.
+        before = text[searched:at]
+        start = searched + len(before.rstrip(_EMAIL_LOCAL))
+        match = _EMAIL_DOMAIN.match(text, at) if start < at else None
+        if match is None:
+            searched = at + 1
+            continue
+        out.append(text[done:start] + FILTERED)
+        done = searched = match.end()
+    return "".join(out) + text[done:] if out else text
+
+
+def _filter_web_tokens(text: str) -> str:
+    """Replaces each JSON Web Token. It reads each character a fixed number of times."""
+    out: list[str] = []
+    done = 0
+    searched = 0
+    while (dot := text.find(".eyJ", searched)) != -1:
+        # The first part has no ".", so it starts after the "." before it.
+        begin = max(done, text.rfind(".", searched, dot) + 1, searched)
+        first = begin + len(text[begin:dot].rstrip(_JWT_PART))
+        head = _JWT_START.search(text, first, dot)
+        end = _JWT_END.match(text, dot) if head is not None else None
+        if head is None or end is None:
+            searched = dot + 1
+            continue
+        out.append(text[done : head.start()] + FILTERED)
+        done = searched = end.end()
+    return "".join(out) + text[done:] if out else text
 
 
 def _card_replacement(match: re.Match[str]) -> str:

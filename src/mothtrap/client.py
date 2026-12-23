@@ -10,10 +10,9 @@ import random
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextvars import ContextVar
 from typing import Any
 
-from mothtrap._logger import SdkLogger
+from mothtrap._logger import SdkLogger, busy
 from mothtrap._request import RequestInfo, trace_from
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
 from mothtrap.event import EventFactory, format_time, normalize_level
@@ -26,7 +25,7 @@ from mothtrap.scope import (
     writable_scope,
 )
 from mothtrap.scrubber import FILTERED, Scrubber
-from mothtrap.serializer import MAX_DEPTH, MAX_KEYS, cut, serialize
+from mothtrap.serializer import MAX_DEPTH, MAX_KEYS, cut, repr_budget, safe_str, serialize
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
@@ -40,7 +39,7 @@ EventProcessor = Callable[[Event, Hint], "Event | None"]
 # True while the client prepares an event in this thread or task. A capture
 # inside before_send, an event processor or a log handler is dropped, so the
 # capture does not recurse.
-_busy: ContextVar[bool] = ContextVar("mothtrap_busy", default=False)
+_busy = busy
 
 
 class Client:
@@ -62,7 +61,12 @@ class Client:
         self._worker: BackgroundWorker | None = None
         if self.transport is not None:
             self._worker = BackgroundWorker(
-                self.transport, self.sdk, self.logger, options.max_queue_size
+                self.transport,
+                self.sdk,
+                self.logger,
+                options.max_queue_size,
+                options.max_queue_bytes,
+                self.state,
             )
 
     def __repr__(self) -> str:
@@ -109,29 +113,25 @@ class Client:
         object does nothing.
         """
         try:
-            if not self.options.enabled:
-                return None
             if error is None:
                 error = sys.exc_info()[1]
                 if error is None:
                     return None
-            if getattr(error, CAPTURED_MARKER, False):
+            if not self.options.enabled or getattr(error, CAPTURED_MARKER, False):
                 return None
+            # The mark comes before the sample rate, so that each later capture
+            # of this object does not get one more chance.
             try:
                 setattr(error, CAPTURED_MARKER, True)
             except Exception:
                 pass
-            if self._ignored(error):
-                return None
-            found = dict(mechanism or {})
-            found.setdefault("type", "generic")
-            found.setdefault("handled", True)
-            event = self.events.from_exception(error, found, normalize_level(level, "error"))
-            if fields:
-                event.update(fields)
-            return self.capture_event(event, {"exception": error})
+            return self._capture(self._exception_event, error, level, mechanism, fields)
         except Exception as failure:
-            self.logger.error(f"capture_exception failed: {failure}")
+            # Near the recursion limit, also the logger can fail.
+            try:
+                self.logger.failure("capture_exception", failure)
+            except Exception:
+                pass
             return None
 
     def was_captured(self, error: BaseException) -> bool:
@@ -153,46 +153,87 @@ class Client:
         and the event keeps the template for the grouping.
         """
         try:
-            if not self.options.enabled:
-                return None
-            event = self.events.from_message(
-                str(message), normalize_level(level, "info"), params, formatted
-            )
-            if fields:
-                event.update(fields)
-            return self.capture_event(event, {})
+            return self._capture(self._message_event, message, level, params, formatted, fields)
         except Exception as failure:
-            self.logger.error(f"capture_message failed: {failure}")
+            try:
+                self.logger.failure("capture_message", failure)
+            except Exception:
+                pass
             return None
 
     def capture_event(self, event: Event, hint: Hint | None = None) -> str | None:
         """Captures an event in the shape of PROTOCOL.md, section 10."""
+        try:
+            return self._capture(lambda: (dict(event), hint or {}))
+        except Exception as failure:
+            try:
+                self.logger.failure("capture_event", failure)
+            except Exception:
+                pass
+            return None
+
+    def _capture(self, build: Callable[..., tuple[Event, Hint] | None], *args: Any) -> str | None:
+        """Builds an event and gives it to the worker.
+
+        The cheap checks come first. When the SDK drops the event in any case
+        (an outage pause, a rate limit, a full queue, the sample rate), the
+        app does not pay for the frames and the scrub.
+        """
         if _busy.get():
             return None
         token = _busy.set(True)
         try:
-            if not self.is_enabled() or self._blocked():
+            worker = self._worker
+            if worker is None or not self.options.enabled or self._blocked():
+                return None
+            if worker.is_full():
+                worker.refuse("event")
                 return None
             rate = self.options.sample_rate
             if rate < 1.0 and random.random() >= rate:
                 return None
-            prepared = self._prepare(dict(event), hint or {})
+            with repr_budget():
+                built = build(*args)
+                prepared = self._prepare(*built) if built is not None else None
             if prepared is None:
                 return None
             data, size = prepared
             event_id = str(uuid.uuid4())
-            worker = self._worker
-            if worker is not None and worker.submit(
-                {"type": "event", "id": event_id, "data": data}, size
-            ):
-                self._last_event_id = event_id
-                return event_id
-            return None
-        except Exception as failure:
-            self.logger.error(f"capture_event failed: {failure}")
-            return None
+            if not worker.submit({"type": "event", "id": event_id, "data": data}, size):
+                return None
+            self._last_event_id = event_id
+            return event_id
         finally:
             _busy.reset(token)
+
+    def _exception_event(
+        self,
+        error: BaseException,
+        level: str | int | None,
+        mechanism: Mapping[str, Any] | None,
+        fields: Mapping[str, Any] | None,
+    ) -> tuple[Event, Hint] | None:
+        if self._ignored(error):
+            return None
+        found = dict(mechanism or {})
+        found.setdefault("type", "generic")
+        found.setdefault("handled", True)
+        event = self.events.from_exception(error, found, normalize_level(level, "error"))
+        event.update(fields or {})
+        return event, {"exception": error}
+
+    def _message_event(
+        self,
+        message: str,
+        level: str | int,
+        params: Mapping[str, Any] | Sequence[Any] | None,
+        formatted: str | None,
+        fields: Mapping[str, Any] | None,
+    ) -> tuple[Event, Hint]:
+        text = message if isinstance(message, str) else safe_str(message, MAX_EVENT_BYTES)
+        event = self.events.from_message(text, normalize_level(level, "info"), params, formatted)
+        event.update(fields or {})
+        return event, {}
 
     def add_breadcrumb(
         self,
@@ -227,21 +268,27 @@ class Client:
                 try:
                     changed = before(crumb, hint or {})
                 except Exception as failure:
-                    self.logger.error(f"before_breadcrumb failed: {failure}")
+                    self.logger.failure("before_breadcrumb", failure)
                     changed = crumb
                 if changed is None:
                     return
                 crumb = changed
             writable_scope().add_breadcrumb(crumb)
         except Exception as failure:
-            self.logger.error(f"add_breadcrumb failed: {failure}")
+            try:
+                self.logger.failure("add_breadcrumb", failure)
+            except Exception:
+                pass
 
     def flush(self, timeout: float = 2.0) -> bool:
         """Sends the queued events now. Returns False when the time is over."""
         try:
             return True if self._worker is None else self._worker.flush(timeout)
         except Exception as failure:
-            self.logger.error(f"flush failed: {failure}")
+            try:
+                self.logger.failure("flush", failure)
+            except Exception:
+                pass
             return False
 
     def close(self, timeout: float | None = None) -> bool:
@@ -252,14 +299,21 @@ class Client:
             wait = self.options.shutdown_timeout if timeout is None else timeout
             return self._worker.close(wait)
         except Exception as failure:
-            self.logger.error(f"close failed: {failure}")
+            try:
+                self.logger.failure("close", failure)
+            except Exception:
+                pass
             return False
+
+    def join(self, timeout: float) -> bool:
+        """Waits for the last sends of a closed client."""
+        return True if self._worker is None else self._worker.join(timeout)
 
     def _blocked(self) -> bool:
         state = self.state
         if state is None:
             return False
-        if state.disabled_reason() is not None or state.is_blocked("event"):
+        if state.is_paused() or state.disabled_reason() is not None or state.is_blocked("event"):
             state.count_dropped("event")
             return True
         return False
@@ -286,7 +340,7 @@ class Client:
             try:
                 changed = processor(event, hint)
             except Exception as failure:
-                self.logger.error(f"An event processor failed: {failure}")
+                self.logger.failure("An event processor", failure)
                 continue
             if changed is None:
                 return None
@@ -300,7 +354,7 @@ class Client:
             try:
                 changed = before(event, hint)
             except Exception as failure:
-                self.logger.error(f"before_send failed: {failure}")
+                self.logger.failure("before_send", failure)
                 changed = event
             if changed is None:
                 return None
@@ -349,7 +403,7 @@ class Client:
         try:
             info = factory()
         except Exception as failure:
-            self.logger.error(f"The SDK failed to read the request: {failure}")
+            self.logger.failure("The read of the request", failure)
             return
         if info is None:
             return
@@ -578,11 +632,11 @@ class Client:
             for side in ("pre", "post"):
                 if isinstance(context.get(side), list):
                     context[side] = [
-                        scrubber.scrub_text(line) if isinstance(line, str) else line
+                        scrubber.scrub_line(line) if isinstance(line, str) else line
                         for line in context[side]
                     ]
             if isinstance(context.get("line"), str):
-                context["line"] = scrubber.scrub_text(context["line"])
+                context["line"] = scrubber.scrub_line(context["line"])
             frame["context"] = context
         return frame
 
@@ -641,6 +695,7 @@ class Client:
             max_retries=options.max_retries,
             max_retry_wait=options.max_retry_wait,
             compress=options.compress,
+            outage_pause=options.outage_pause,
             state=self.state,
         )
 

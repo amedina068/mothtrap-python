@@ -9,9 +9,11 @@ from __future__ import annotations
 import atexit
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
+from mothtrap import _fork
 from mothtrap.client import Client
 from mothtrap.options import BeforeBreadcrumb, BeforeSend, RequestBodyPolicy, build_options
 from mothtrap.scope import Scope, writable_scope
@@ -20,6 +22,21 @@ from mothtrap.transport import Transport
 _client: Client | None = None
 _lock = threading.Lock()
 _atexit_registered = False
+# The clients that a later init() replaced. Their threads can still send.
+_replaced: list[Client] = []
+
+
+class _LockRepair:
+    """Gives the module a new lock in a child process."""
+
+    def after_fork(self) -> None:
+        global _lock
+        _lock = threading.Lock()
+        _replaced.clear()
+
+
+_lock_repair = _LockRepair()
+_fork.track(_lock_repair)
 
 
 def init(
@@ -54,6 +71,8 @@ def init(
     max_retry_wait: float = 10.0,
     compress: bool = True,
     max_queue_size: int = 500,
+    max_queue_bytes: int = 10 * 1024 * 1024,
+    outage_pause: float = 60.0,
     shutdown_timeout: float = 2.0,
     register_error_handlers: bool = True,
     logging_breadcrumb_level: int | None = logging.INFO,
@@ -65,8 +84,8 @@ def init(
     """Makes the global client. README.md lists each option.
 
     ``url`` and ``key`` read ``MOTHTRAP_URL`` and ``MOTHTRAP_KEY`` when they
-    are not given. A second call replaces the client: the SDK sends the
-    events of the old client first.
+    are not given. A second call replaces the client. The thread of the old
+    client sends its queued events, and ``init()`` does not wait for it.
     """
     global _client, _atexit_registered
     options = build_options(
@@ -100,6 +119,8 @@ def init(
         max_retry_wait=max_retry_wait,
         compress=compress,
         max_queue_size=max_queue_size,
+        max_queue_bytes=max_queue_bytes,
+        outage_pause=outage_pause,
         shutdown_timeout=shutdown_timeout,
         register_error_handlers=register_error_handlers,
         logging_breadcrumb_level=logging_breadcrumb_level,
@@ -115,7 +136,10 @@ def init(
             atexit.register(_shutdown)
             _atexit_registered = True
     if old is not None:
-        old.close(options.shutdown_timeout)
+        old.close(0.0)
+        _replaced[:] = [item for item in _replaced if not item.join(0.0)]
+        if not old.join(0.0):
+            _replaced.append(old)
 
     # The integrations import this module, so the imports are here.
     from mothtrap.integrations import excepthook
@@ -138,9 +162,16 @@ def get_client() -> Client | None:
 
 
 def _shutdown() -> None:
+    """Sends the queued events at exit. All the clients share one time limit."""
     client = _client
+    newest = client or (_replaced[-1] if _replaced else None)
+    if newest is None:
+        return
+    deadline = time.monotonic() + newest.options.shutdown_timeout
     if client is not None:
         client.close()
+    for old in _replaced:
+        old.join(max(0.0, deadline - time.monotonic()))
 
 
 def capture_exception(
@@ -157,7 +188,10 @@ def capture_exception(
     client = _client
     if client is None:
         return None
-    return client.capture_exception(error, level=level, mechanism=mechanism)
+    try:
+        return client.capture_exception(error, level=level, mechanism=mechanism)
+    except Exception:  # The app is near the recursion limit.
+        return None
 
 
 def capture_message(
@@ -169,7 +203,10 @@ def capture_message(
     client = _client
     if client is None:
         return None
-    return client.capture_message(message, level, params)
+    try:
+        return client.capture_message(message, level, params)
+    except Exception:
+        return None
 
 
 def capture_event(event: dict[str, Any]) -> str | None:
@@ -177,7 +214,10 @@ def capture_event(event: dict[str, Any]) -> str | None:
     client = _client
     if client is None:
         return None
-    return client.capture_event(event)
+    try:
+        return client.capture_event(event)
+    except Exception:
+        return None
 
 
 def add_breadcrumb(
@@ -190,8 +230,12 @@ def add_breadcrumb(
 ) -> None:
     """Adds a breadcrumb to the scope of the current thread, task or request."""
     client = _client
-    if client is not None:
+    if client is None:
+        return
+    try:
         client.add_breadcrumb(message, category, type=type, level=level, data=data)
+    except Exception:
+        pass
 
 
 def _change_scope(change: Callable[[Scope], None]) -> None:
@@ -201,7 +245,10 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
     try:
         change(writable_scope())
     except Exception as failure:
-        client.logger.error(f"The SDK failed to change the scope: {failure}")
+        try:
+            client.logger.failure("The change of the scope", failure)
+        except Exception:
+            pass
 
 
 def set_user(user: Mapping[str, Any] | None) -> None:
@@ -259,6 +306,9 @@ def flush(timeout: float = 2.0) -> bool:
 def close(timeout: float | None = None) -> bool:
     """Sends the queued events, then stops the global client."""
     global _client
+    from mothtrap.integrations import logging as logging_integration
+
     with _lock:
         client, _client = _client, None
+        logging_integration.uninstall()
     return True if client is None else client.close(timeout)

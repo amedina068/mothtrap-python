@@ -75,6 +75,8 @@ class Options:
     max_retry_wait: float = 10.0
     compress: bool = True
     max_queue_size: int = 500
+    max_queue_bytes: int = 10 * 1024 * 1024
+    outage_pause: float = 60.0
     shutdown_timeout: float = 2.0
     register_error_handlers: bool = True
     logging_breadcrumb_level: int | None = logging.INFO
@@ -149,6 +151,8 @@ def build_options(**values: Any) -> Options:
         context_lines=max(0, min(5, int(values.get("context_lines", 5)))),
         max_retries=max(0, int(values.get("max_retries", 3))),
         max_queue_size=max(1, int(values.get("max_queue_size", 500))),
+        max_queue_bytes=max(1, int(values.get("max_queue_bytes", 10 * 1024 * 1024))),
+        outage_pause=max(1.0, float(values.get("outage_pause", 60.0))),
         ignore_exceptions=tuple(values.get("ignore_exceptions") or ()),
         in_app_include=_strings(values.get("in_app_include")),
         in_app_exclude=_strings(values.get("in_app_exclude")),

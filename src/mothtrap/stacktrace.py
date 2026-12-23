@@ -64,9 +64,9 @@ class StacktraceBuilder:
         self._root = os.path.normpath(root) + os.sep if root else None
 
     def from_traceback(self, tb: TracebackType | None) -> list[dict[str, Any]]:
-        frames = [self.frame(frame, lineno) for frame, lineno in traceback.walk_tb(tb)]
-        frames.reverse()
-        return self._limit(frames)
+        found = list(traceback.walk_tb(tb))
+        found.reverse()
+        return self._frames(found)
 
     def from_current_stack(self) -> list[dict[str, Any]]:
         """The frames of the current call stack, with no frame of the SDK."""
@@ -75,8 +75,14 @@ class StacktraceBuilder:
             frame = frame.f_back
         if frame is None:
             return []
-        frames = [self.frame(item, lineno) for item, lineno in traceback.walk_stack(frame)]
-        return self._limit(frames)
+        return self._frames(list(traceback.walk_stack(frame)))
+
+    def _frames(self, found: list[tuple[FrameType, int]]) -> list[dict[str, Any]]:
+        """Builds the frames. It cuts the list first, because a frame costs time."""
+        if len(found) > MAX_FRAMES:
+            # Keep the newest 200 and the oldest 50, as the server does.
+            found = found[:200] + found[-50:]
+        return [self.frame(frame, lineno) for frame, lineno in found]
 
     def frame(self, frame: FrameType, lineno: int | None) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -170,13 +176,6 @@ class StacktraceBuilder:
                 break
             out[cut(str(name), 200)] = serialize(value, max_depth=3)
         return out
-
-    @staticmethod
-    def _limit(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if len(frames) <= MAX_FRAMES:
-            return frames
-        # Keep the newest 200 and the oldest 50, as the server does.
-        return frames[:200] + frames[-50:]
 
 
 def function_name(frame: FrameType) -> str:

@@ -4,6 +4,43 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+The SDK does not slow down, stop or change the app, also when Mothtrap is down.
+
+### Added
+
+- The outage pause. When a send fails and no retry remains, the SDK drops the events and opens no connection for 60 seconds. Then one request with no retry tests the server. The SDK logs one line for each pause.
+- The option `outage_pause`: the length of the pause in seconds.
+- The option `max_queue_bytes`: the size limit of the queue. The default is 10 MiB. Before, 500 large events used more than 500 MB of memory.
+- `SendState.dropped` also counts the events that a full queue or an outage pause dropped.
+
+### Changed
+
+- **Breaking:** The Django integration does not send `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`.
+- **Breaking:** The Django integration never starts a database query to find the user. An event has a user only when the app read `request.user` before the error.
+- **Breaking:** `init()` adds no handler to the root logger. It wraps `logging.Logger.callHandlers`.
+- **Breaking:** `timeout` is the limit of the full request, not of each read. The maximum is 10 seconds.
+- `401`, `403`, `404` and `405` turn off the client only when the answer has a Mothtrap error code. Else an outage pause starts.
+- A `2xx` with no valid Mothtrap body, a redirect, and a `5xx` such as `522` start an outage pause.
+- An answer with a body over 64 KiB is not from Mothtrap. If an answer has no Mothtrap error code, the SDK uses at most 1 hour of its `Retry-After`.
+- If a `5xx` has a `Retry-After` over `max_retry_wait`, the SDK does not retry early. It starts an outage pause for that time.
+- The exception hooks call the hook of the app first, then they capture the exception. Thus the traceback appears at once.
+- A second `init()` does not wait for the events of the old client.
+- All the `repr()` calls of one event share 0.1 seconds. After that, each other object becomes `[Truncated]`.
+- When the SDK drops an event because of a pause, a rate limit, a full queue or the sample rate, it does not build the event first.
+- The SDK caches the scrubbed source lines, and it builds only the 250 frames that it sends.
+
+### Fixed
+
+- `logging.basicConfig()` after `init()` had no effect. An app with no logging setup lost its warnings, and Flask lost its tracebacks.
+- The scrubber took a time that grew with the square of the text length for some texts, for example a long hexadecimal string. It stopped all the threads of the app in that time. The new rules remove the same values in a linear time.
+- A child process waited forever when another thread of the parent held a lock of the SDK during `os.fork()`.
+- The process waited up to 4 seconds at exit after an uncaught exception. It now waits up to 2 seconds in total, and not at all during a pause.
+- A server that sent its answer one byte at a time held the background thread with no limit.
+- `Mothtrap-Rate-Limits` entries over 300 seconds were cut to 300 seconds.
+- A `Retry-After` that is not a whole number or a date is ignored.
+- A log line of the SDK never becomes an event, also when `logger` is a logger of the app.
+- An exception with a `__str__` that fails, a `__repr__` that calls `sys.exit()`, a very deep JSON body and a capture near the recursion limit made the SDK throw into the app.
+
 ## [0.1.0] - 2026-12-22
 
 The first version of the Python SDK. It speaks protocol 1.3 and sends `event` items, so it works with Mothtrap server v0.4.0 and later. Python 3.10 to 3.14.

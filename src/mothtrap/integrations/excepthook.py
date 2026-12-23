@@ -2,7 +2,9 @@
 
 ``sys.excepthook`` gets the exceptions of the main thread, and
 ``threading.excepthook`` gets the exceptions of the other threads. Each hook
-keeps the hook that the app had before, and calls it after the capture.
+keeps the hook that the app had before and calls it first. Thus the traceback
+appears at once, also when the SDK is slow. The hooks do not wait for the
+send: the exit handler of the SDK does that, with one time limit.
 """
 
 from __future__ import annotations
@@ -23,35 +25,36 @@ def _client() -> Any:
     return get_client()
 
 
+def _capture(error: BaseException, mechanism: str) -> None:
+    try:
+        client = _client()
+        if client is not None:
+            client.capture_exception(
+                error, level="error", mechanism={"type": mechanism, "handled": False}
+            )
+    except Exception:
+        pass
+
+
 def _sys_hook(
     error_type: type[BaseException], error: BaseException, tb: TracebackType | None
 ) -> None:
-    try:
-        client = _client()
-        if client is not None and not issubclass(error_type, KeyboardInterrupt):
-            client.capture_exception(
-                error, level="error", mechanism={"type": "excepthook", "handled": False}
-            )
-            # The process ends after this hook, so send the event now.
-            client.flush(client.options.shutdown_timeout)
-    except Exception:
-        pass
     previous = _previous_sys or sys.__excepthook__
-    previous(error_type, error, tb)
+    try:
+        previous(error_type, error, tb)
+    finally:
+        if not issubclass(error_type, KeyboardInterrupt):
+            _capture(error, "excepthook")
 
 
 def _threading_hook(args: threading.ExceptHookArgs) -> None:
-    try:
-        client = _client()
-        error = args.exc_value
-        if client is not None and error is not None and not isinstance(error, SystemExit):
-            client.capture_exception(
-                error, level="error", mechanism={"type": "threading", "handled": False}
-            )
-    except Exception:
-        pass
+    error = args.exc_value
     previous = _previous_threading or threading.__excepthook__
-    previous(args)
+    try:
+        previous(args)
+    finally:
+        if error is not None and not isinstance(error, SystemExit):
+            _capture(error, "threading")
 
 
 def install() -> None:
