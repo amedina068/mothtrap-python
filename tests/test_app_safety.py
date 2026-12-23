@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 import logging
 import os
 import random
@@ -11,9 +12,10 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
-from types import FrameType
+from types import FrameType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +31,7 @@ from mothtrap.serializer import MAX_REPR_SECONDS, repr_budget, serialize
 from mothtrap.stacktrace import MAX_FRAMES, StacktraceBuilder
 from mothtrap.transport import BackgroundWorker, SendState
 
-from .conftest import events, only_event
+from .conftest import SERVER_KEY, events, only_event
 from .test_integrations import run_script
 from .test_transport import SDK, FakeHttp, Recorder, transport
 
@@ -190,7 +192,7 @@ def test_other_code_that_wraps_the_function_later_still_works(
 # The hooks and the exit.
 
 
-def test_the_traceback_comes_before_the_capture(tmp_path: Path) -> None:
+def test_the_capture_comes_before_the_hook_of_the_app(tmp_path: Path) -> None:
     result = run_script(
         tmp_path,
         "import sys\n"
@@ -203,7 +205,57 @@ def test_the_traceback_comes_before_the_capture(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     lines = result.stdout.splitlines()
-    assert [line.split()[0] for line in lines] == ["TRACEBACK", "CAPTURE", "SENT"]
+    assert [line.split()[0] for line in lines] == ["CAPTURE", "TRACEBACK", "SENT"]
+
+
+LOGGING_HOOKS = (
+    "import logging, sys, threading\n"
+    "from mothtrap.integrations import excepthook\n"
+    "excepthook.uninstall()\n"
+    "log = logging.getLogger('shop')\n"
+    "sys.excepthook = lambda *args: log.error('crash', exc_info=args)\n"
+    "threading.excepthook = lambda args: log.error('crash', exc_info=args[:3])\n"
+    "mothtrap.init(transport=Print(), logging_event_level=logging.ERROR)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "mechanism"),
+    [
+        ("raise RuntimeError('boom')\n", "excepthook"),
+        ("t = threading.Thread(target=lambda: 1 / 0)\nt.start()\nt.join()\n", "threading"),
+    ],
+)
+def test_a_hook_that_logs_the_crash_does_not_make_it_handled(
+    tmp_path: Path, body: str, mechanism: str
+) -> None:
+    result = run_script(tmp_path, LOGGING_HOOKS + body)
+    assert result.stdout.splitlines() == [f"SENT {{'type': '{mechanism}', 'handled': False}}"]
+    assert result.stderr.count("Traceback") == 1
+
+
+def test_a_hook_that_ends_the_process_can_flush_the_crash(tmp_path: Path) -> None:
+    result = run_script(
+        tmp_path,
+        "import os, sys\n"
+        "from mothtrap.integrations import excepthook\n"
+        "excepthook.uninstall()\n"
+        "sys.excepthook = lambda *args: (mothtrap.flush(), sys.stdout.flush(), os._exit(3))\n"
+        "mothtrap.init(transport=Print())\n"
+        "raise RuntimeError('boom')\n",
+    )
+    assert result.returncode == 3
+    assert "SENT {'type': 'excepthook', 'handled': False}" in result.stdout
+
+
+def test_a_before_send_that_exits_does_not_hide_the_traceback(tmp_path: Path) -> None:
+    result = run_script(
+        tmp_path,
+        "import sys\n"
+        "mothtrap.init(transport=Print(), before_send=lambda event, hint: sys.exit(4))\n"
+        "raise RuntimeError('boom')\n",
+    )
+    assert "RuntimeError: boom" in result.stderr
 
 
 def test_an_uncaught_exception_waits_one_time(tmp_path: Path) -> None:
@@ -219,6 +271,157 @@ def test_an_uncaught_exception_waits_one_time(tmp_path: Path) -> None:
     )
     assert result.stdout.count("WAIT") == 1
     assert "SENT" in result.stdout
+
+
+# The logging integration.
+
+
+class Intercept(logging.Handler):
+    """The ``InterceptHandler`` of the documentation of loguru."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sources: list[str] = []
+        self.callers: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        frame, depth = inspect.currentframe(), 0
+        while frame and (depth == 0 or frame.f_code.co_filename == logging.__file__):
+            frame = frame.f_back
+            depth += 1
+        assert frame is not None
+        self.sources.append(f"{frame.f_globals['__name__']}:{frame.f_code.co_name}")
+        self.callers.append(logging.getLogger("shop").findCaller()[2])
+
+
+def test_the_wrapper_is_not_the_source_of_a_log_line(log_sdk: mothtrap.MemoryTransport) -> None:
+    handler = Intercept()
+    logger = logging.getLogger("shop")
+    logger.addHandler(handler)
+    try:
+        logger.error("low stock")
+    finally:
+        logger.removeHandler(handler)
+    name = "test_the_wrapper_is_not_the_source_of_a_log_line"
+    assert handler.sources == [f"{__name__}:{name}"]
+    # Python 3.10 skips three frames first, so it finds the function of the app.
+    assert handler.callers == ["emit" if sys.version_info >= (3, 11) else name]
+
+
+def test_the_stack_of_a_log_event_has_no_frame_of_the_sdk(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    mothtrap.init(
+        transport=memory,
+        register_error_handlers=False,
+        logging_event_level=logging.ERROR,
+        attach_stacktrace=True,
+    )
+    logging.getLogger("shop").error("low stock")
+    frames = only_event(memory)["stacktrace"]["frames"]
+    assert not [frame for frame in frames if "_wrapper" in str(frame.get("function"))]
+
+
+def test_a_logger_that_never_reaches_the_root_stays_out(
+    log_sdk: mothtrap.MemoryTransport,
+) -> None:
+    alone = logging.Logger("audit")
+    alone.addHandler(logging.NullHandler())
+    alone.error("private")
+    logging.getLogger("shop").error("public")
+    logging.error("root")
+    assert messages(log_sdk) == ["public", "root"]
+
+
+class Counted:
+    """Counts the calls that turn it into text."""
+
+    calls = 0
+
+    def __str__(self) -> str:
+        Counted.calls += 1
+        return "counted"
+
+    __repr__ = __str__
+
+
+@pytest.mark.parametrize("with_error", [False, True])
+def test_a_log_call_in_a_pause_formats_nothing(with_error: bool) -> None:
+    client = mothtrap.init(
+        "http://127.0.0.1:9",
+        SERVER_KEY,
+        logger=lambda line: None,
+        register_error_handlers=False,
+        logging_breadcrumb_level=None,
+        logging_event_level=logging.ERROR,
+    )
+    assert client.state is not None
+    client.state.pause(60)
+    # The handler gets the records directly, because pytest formats each record.
+    handler = MothtrapHandler()
+    Counted.calls = 0
+    error = RuntimeError("boom") if with_error else None
+    info = (type(error), error, None) if error is not None else None
+    handler.handle(logging.LogRecord("shop", logging.ERROR, "", 1, "%s", (Counted(),), info))
+    handler.handle(logging.LogRecord("shop", logging.ERROR, "", 1, Counted(), None, info))
+    assert Counted.calls == 0
+    assert client.state.dropped == {"event": 1 if with_error else 2}
+
+
+def test_a_log_event_shares_the_repr_budget(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(serializer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class Slow:
+        def __repr__(self) -> str:
+            now[0] += 1
+            return "slow"
+
+    args = (Slow(), Slow())
+    MothtrapHandler().handle(logging.LogRecord("shop", logging.ERROR, "", 1, "%r %r", args, None))
+    message = only_event(sdk)["message"]
+    # Python formats the record in one call. Then no time is left for the params.
+    assert message["formatted"] == "slow slow"
+    assert message["params"] == ["[Truncated]", "[Truncated]"]
+    assert now == [2.0]
+
+
+def test_a_thread_never_waits_for_the_handler(memory: mothtrap.MemoryTransport) -> None:
+    """A second thread logs while the first one is inside ``before_send``."""
+    inside = threading.Event()
+    done = threading.Event()
+
+    def before_send(event: Any, hint: Any) -> Any:
+        if event["message"]["formatted"] == "first":
+            inside.set()
+            assert done.wait(30)
+        return event
+
+    mothtrap.init(
+        transport=memory,
+        register_error_handlers=False,
+        logging_breadcrumb_level=None,
+        before_send=before_send,
+    )
+    handler = MothtrapHandler()
+
+    def handle(text: str) -> None:
+        handler.handle(logging.LogRecord("shop", logging.ERROR, __file__, 1, text, None, None))
+
+    first = threading.Thread(target=handle, args=("first",))
+    second = threading.Thread(target=handle, args=("second",))
+    first.start()
+    assert inside.wait(30)
+    second.start()
+    second.join(10)
+    waited = second.is_alive()
+    done.set()
+    first.join(30)
+    second.join(30)
+    assert not waited
+    assert sorted(messages(memory)) == ["first", "second"]
 
 
 class Stuck:
@@ -542,3 +745,60 @@ def test_the_state_counts_a_full_queue() -> None:
     worker._pending = 1
     assert not worker.submit({"type": "event", "id": "1", "data": {}}, 1)
     assert state.dropped == {"event": 1}
+
+
+class SlowText:
+    def __str__(self) -> str:
+        return "card"
+
+    __repr__ = __str__
+
+
+class NoText:
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+
+def test_a_key_with_no_name_does_not_send_its_value(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget is over from the start. The names of the simple keys stay known."""
+    monkeypatch.setattr(serializer, "MAX_REPR_SECONDS", 0.0)
+    values: Any = {
+        b"password": "secret-1",
+        ("password", 1): "secret-2",
+        SlowText(): "secret-3",
+        NoText(): "secret-4",
+        b"order": "A-1",
+        7: "seven",
+        None: "none",
+        2.5: "float",
+        True: "true",
+    }
+    mothtrap.set_extra("values", values)
+    mothtrap.set_context("values", values)
+    mothtrap.add_breadcrumb("values", data={"values": values})
+    mothtrap.capture_message("Values {values}", params={"values": 1})
+    event = only_event(sdk)
+    assert "secret-" not in str(event)
+    assert event["extra"]["values"] == {
+        "b'password'": FILTERED,
+        "[Truncated]": "[Truncated]",
+        "b'order'": "A-1",
+        "7": "seven",
+        "None": "none",
+        "2.5": "float",
+        "True": "true",
+    }
+
+
+def test_a_key_that_fails_to_become_text_does_not_send_its_value() -> None:
+    assert serialize({NoText(): "secret", "a": 1}) == {"[Truncated]": "[Truncated]", "a": 1}
+
+
+@pytest.mark.parametrize(
+    "key", [b"password", b"api_key", b"pin", b"code", ("token", 2), 5, None, uuid.UUID(int=5)]
+)
+def test_the_name_of_a_key_stays_the_same(key: Any) -> None:
+    """The scrubber sees the text that it saw in v0.1.0."""
+    assert list(serialize({key: 1})) == [str(key)]

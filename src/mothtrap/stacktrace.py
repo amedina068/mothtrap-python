@@ -211,5 +211,8 @@ def _matches(module: str, path: str, rule: str) -> bool:
 
 
 def _is_sdk_frame(frame: FrameType) -> bool:
+    # The wrapper of the logging integration has the file name of the module logging.
+    if str(frame.f_globals.get("__name__", "")).split(".", 1)[0] == "mothtrap":
+        return True
     filename = frame.f_code.co_filename
     return bool(filename) and os.path.abspath(filename).startswith(_SDK_DIR + os.sep)

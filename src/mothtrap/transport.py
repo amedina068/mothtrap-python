@@ -6,10 +6,14 @@ the turn-off state. After a send that fails, an outage pause starts: the SDK
 drops the events and opens no connection until the pause ends. The background
 worker collects the items in a bounded queue and sends them in batches from
 its own thread, so the app never waits for the network.
+
+No loss is silent. A pause and a rate limit write one line when they start.
+When the process ends, each worker that has unsent events writes one line.
 """
 
 from __future__ import annotations
 
+import atexit
 import email.utils
 import gzip
 import json
@@ -19,6 +23,7 @@ import random
 import threading
 import time
 import urllib.parse
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -28,6 +33,22 @@ from mothtrap._http import HttpClient, HttpResponse, NetworkError, UrllibClient
 from mothtrap._logger import SdkLogger
 from mothtrap._version import PROTOCOL, SDK_NAME, VERSION
 from mothtrap.event import format_time
+from mothtrap.options import MAX_QUEUE_BYTES, OUTAGE_PAUSE_SECONDS
+
+# mypy needs this list to accept an import of the HTTP client names from here.
+__all__ = [
+    "BackgroundWorker",
+    "HttpClient",
+    "HttpResponse",
+    "HttpTransport",
+    "MemoryTransport",
+    "NetworkError",
+    "SendResult",
+    "SendState",
+    "Transport",
+    "UrllibClient",
+    "retry_after",
+]
 
 Item = dict[str, Any]
 
@@ -37,18 +58,14 @@ GZIP_OVER = 1024
 # The total time of the requests and the waits of one batch.
 MAX_RETRY_SECONDS = 15.0
 TURN_OFF_SECONDS = 600.0
-# The longest block of a rate limit or of Retry-After.
 # The limit of a Retry-After when the answer has no Mothtrap error code.
 MAX_FOREIGN_WAIT_SECONDS = 3600.0
 # The limit of one request, with the body of the answer.
 MAX_REQUEST_SECONDS = 10.0
-# The length of the outage pause.
-OUTAGE_PAUSE_SECONDS = 60.0
 
 WORKER_MAX_ITEMS = 50
 WORKER_MAX_BYTES = 1024 * 1024
 WORKER_MAX_SECONDS = 5.0
-MAX_QUEUE_BYTES = 10 * 1024 * 1024
 
 _TURN_OFF_STATUSES = frozenset((401, 403, 404, 405))
 _RETRY_STATUSES = frozenset((408, 500, 502, 503, 504))
@@ -66,6 +83,8 @@ class SendResult:
     ids: list[str] = field(default_factory=list)
     attempts: int = 1
     protocol: str | None = None
+    # True when Mothtrap answered with the result of each item.
+    is_final: bool = False
 
 
 @runtime_checkable
@@ -90,6 +109,11 @@ class SendState:
         self._blocks: dict[str, float] = {}
         self._pause_until: float | None = None
         self.dropped: dict[str, int] = {}
+        # Why the last send failed, for the log line at the exit.
+        self.cause: str | None = None
+        # True after the start of a close. Then the worker writes one line at its
+        # end, in place of the lines of a pause and of a rate limit.
+        self.is_closing = False
         _fork.track(self)
 
     def after_fork(self) -> None:
@@ -137,9 +161,13 @@ class SendState:
                 self._blocks[item_type] = max(self._blocks.get(item_type, 0.0), until)
 
     def is_blocked(self, item_type: str) -> bool:
-        now = time.monotonic()
+        return self.blocked_for(item_type) > 0
+
+    def blocked_for(self, item_type: str) -> float:
+        """The seconds until the end of the block of an item type, or 0."""
         with self._lock:
-            return self._blocks.get("*", 0.0) > now or self._blocks.get(item_type, 0.0) > now
+            until = max(self._blocks.get("*", 0.0), self._blocks.get(item_type, 0.0))
+        return max(0.0, until - time.monotonic())
 
     def count_dropped(self, item_type: str, count: int = 1) -> None:
         with self._lock:
@@ -206,6 +234,7 @@ class HttpTransport:
         self._endpoint = url.rstrip("/") + "/api/ingest/v1/batch"
         self._key = key
         self._logger = logger
+        logger.hide(key)
         self._timeout = min(timeout, MAX_REQUEST_SECONDS)
         self._max_retries = max_retries
         self._max_retry_wait = max_retry_wait
@@ -266,6 +295,7 @@ class HttpTransport:
         ids = [str(item.get("id")) for item in items]
         attempt = 0
         spent = 0.0
+        told = False
 
         def can_retry(wait: float) -> bool:
             return (
@@ -282,14 +312,14 @@ class HttpTransport:
                 response = self._http.post(self._endpoint, headers, body, self._timeout)
             except NetworkError as error:
                 spent += time.monotonic() - started
+                cause = "a timeout" if error.timed_out else f"a network error ({error})"
+                self.state.cause = cause
                 wait = _backoff(attempt)
                 if can_retry(wait):
                     spent += wait
                     self._sleep(wait)
                     continue
-                self._start_pause(
-                    items, "a timeout" if error.timed_out else f"a network error ({error})"
-                )
+                self._start_pause(items, cause)
                 return [SendResult(None, "network_error", str(error), ids=ids, attempts=attempt)]
 
             spent += time.monotonic() - started
@@ -298,10 +328,13 @@ class HttpTransport:
             status = response.status
             result = SendResult(status, code, message, ids=ids, attempts=attempt)
 
+            answer = f"the answer {_status(status, code)}"
+
             if status == 408 or status >= 500:
+                self.state.cause = answer
                 header_wait = retry_after(response.header("retry-after"), code)
                 wait = _backoff(attempt) if header_wait is None else header_wait
-                # The backoff is 4 seconds at most, so this limit is for the header.
+                # max_retry_wait is a limit for the header only, not for the backoff.
                 if (
                     status in _RETRY_STATUSES
                     and (header_wait is None or header_wait <= self._max_retry_wait)
@@ -311,7 +344,7 @@ class HttpTransport:
                     self._sleep(wait)
                     continue
                 self.state.apply_rate_limit_header(_rate_limit_header(response))
-                self._start_pause(items, f"the answer {_status(status, code)}", header_wait)
+                self._start_pause(items, answer, header_wait)
                 return [result]
 
             if not _is_from_mothtrap(status, code, data):
@@ -326,21 +359,26 @@ class HttpTransport:
             self.state.resume()
 
             if status < 300 or status == 422:
-                self.state.apply_rate_limit_header(_rate_limit_header(response))
+                self.state.cause = None
+                if self.state.apply_rate_limit_header(_rate_limit_header(response)):
+                    self._tell_wait("a rate limit of the server")
                 return [_result(response, data, code, message, ids, attempt)]
 
+            self.state.cause = answer
             if status == 429:
                 header_value = retry_after(response.header("retry-after"), code)
                 wait = 60.0 if header_value is None else header_value
                 if not self.state.apply_rate_limit_header(_rate_limit_header(response)):
                     self.state.block([], wait)
-                if wait <= self._max_retry_wait and can_retry(wait):
+                retries = wait <= self._max_retry_wait and can_retry(wait)
+                # One line for the retries of a batch, and one line for its loss.
+                if not (retries and told):
+                    self._tell_wait(answer, dropped=0 if retries else len(items))
+                    told = True
+                if retries:
                     spent += wait
                     self._sleep(wait)
                     continue
-                self._logger.debug(
-                    f"The server answered {_status(429, code)}. The SDK dropped the batch."
-                )
                 result.code = code or "rate_limited"
                 return [result]
 
@@ -386,12 +424,29 @@ class HttpTransport:
         for item in items:
             self.state.count_dropped(item["type"])
         seconds = max(self._outage_pause, header_wait or 0.0)
+        self.state.cause = cause
         self.state.pause(seconds)
+        if self.state.is_closing:
+            return
         self._logger.error(
             f"The send to {_host(self._endpoint)} failed. The cause is {cause}. "
             f"The SDK drops all events for {seconds:.0f} seconds.",
             repeat=True,
         )
+
+    def _tell_wait(self, cause: str, dropped: int = 0) -> None:
+        """Logs one line when the SDK drops events because of a rate limit."""
+        seconds = self.state.blocked_for("event")
+        if seconds > 0:
+            self.state.cause = cause
+        if self.state.is_closing or (seconds == 0 and dropped == 0):
+            return
+        text = f"The server {_host(self._endpoint)} limits the events. The cause is {cause}."
+        if dropped:
+            text += f" The SDK dropped {_events(dropped)}."
+        if seconds > 0:
+            text += f" The SDK drops all events for {max(1, round(seconds))} seconds."
+        self._logger.error(text, repeat=True)
 
 
 class MemoryTransport:
@@ -449,8 +504,10 @@ class BackgroundWorker:
         self._max_bytes = max_queue_bytes
         self._state = state
         self._closed = False
+        self._failure: str | None = None
         self._reset()
         _fork.track(self)
+        _workers.add(self)
 
     def after_fork(self) -> None:
         # The thread and the queue of the parent are gone in the child.
@@ -461,6 +518,10 @@ class BackgroundWorker:
         self._queue: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
         self._pending = 0
         self._pending_bytes = 0
+        # The events that the app captured since the last batch that Mothtrap took.
+        # It includes the pending events and the events that the SDK dropped.
+        self._unsent = 0
+        self._report_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         # The last line: another thread that sees the new pid also sees the new lock.
         self._pid = os.getpid()
@@ -477,12 +538,19 @@ class BackgroundWorker:
 
     def refuse(self, item_type: str) -> None:
         """Counts an item that the full queue did not take."""
+        self.count_unsent()
         if self._state is not None:
             self._state.count_dropped(item_type)
         self._logger.debug("The queue of the SDK is full. The SDK dropped the event.")
 
+    def count_unsent(self) -> None:
+        """Counts an event that the SDK dropped before the queue."""
+        with self._lock:
+            self._unsent += 1
+
     def submit(self, item: Item, size: int) -> bool:
         if self._closed:
+            self.count_unsent()
             return False
         if self._pid != os.getpid():
             # A fork that did not call the fork hooks of Python.
@@ -495,6 +563,7 @@ class BackgroundWorker:
             if not full:
                 self._pending += 1
                 self._pending_bytes += size
+                self._unsent += 1
         if full:
             self.refuse(str(item.get("type")))
             return False
@@ -504,10 +573,13 @@ class BackgroundWorker:
         self._queue.put(("item", item, size))
         return True
 
-    def _release(self, count: int, size: int) -> None:
+    def _release(self, count: int, size: int, taken: int = 0) -> None:
         with self._lock:
             self._pending = max(0, self._pending - count)
             self._pending_bytes = max(0, self._pending_bytes - size)
+            if taken:
+                # Mothtrap is back. The log already has a line for each older loss.
+                self._unsent = self._pending + count - taken
 
     def flush(self, timeout: float) -> bool:
         """Sends the queued items now. Returns False when the time is over."""
@@ -524,13 +596,19 @@ class BackgroundWorker:
         """Sends the queued items, then stops the thread.
 
         During an outage pause it does not wait, because the SDK sends nothing.
+        The unsent events give one log line: now, at the end of the thread, or at
+        the end of the process.
         """
-        if self._state is not None and self._state.is_paused():
-            timeout = 0.0
+        if self._state is not None:
+            self._state.is_closing = True
+            if self._state.is_paused():
+                timeout = 0.0
         flushed = self.flush(timeout)
         self._closed = True
         if self._thread is not None:
             self._queue.put(("stop",))
+        if flushed:
+            self.report_unsent()
         stop = getattr(self._transport, "stop", None)
         if callable(stop):
             try:
@@ -538,6 +616,32 @@ class BackgroundWorker:
             except Exception:
                 pass
         return flushed
+
+    def report_unsent(self) -> None:
+        """Logs one line with the number of the events that the SDK did not send."""
+        if self._pid != os.getpid():
+            return
+        # The exit waits here for a line that the background thread writes now.
+        if not self._report_lock.acquire(timeout=1.0):
+            return
+        try:
+            with self._lock:
+                count, self._unsent = self._unsent, 0
+            if count:
+                self._write_report(count)
+        finally:
+            self._report_lock.release()
+
+    def _write_report(self, count: int) -> None:
+        cause = self._failure or (self._state.cause if self._state is not None else None)
+        endpoint = getattr(self._transport, "endpoint", None)
+        target = f" to {_host(endpoint)}" if isinstance(endpoint, str) else ""
+        self._logger.error(
+            f"The SDK stopped before it sent {_events(count)}{target}. "
+            f"The cause is {cause or 'that the send did not end in time'}. "
+            "The SDK does not send them later.",
+            repeat=True,
+        )
 
     def join(self, timeout: float) -> bool:
         """Waits for the end of the thread of a closed worker."""
@@ -596,17 +700,45 @@ class BackgroundWorker:
                 message[1].set()
             else:
                 self._send(batch, size)
+                self.report_unsent()
                 return
 
     def _send(self, batch: list[Item], size: int) -> None:
         if not batch:
             return
+        taken = 0
         try:
-            self._transport.send(batch, self._sdk())
+            results = self._transport.send(batch, self._sdk())
+            taken = len(batch) if self._state is None else _taken(results)
+            self._failure = None
         except Exception as error:
+            self._failure = "an error of the transport"
             self._logger.failure("The transport", error)
         finally:
-            self._release(len(batch), size)
+            self._release(len(batch), size, taken)
+
+
+# All the workers of the process, for the log line at the exit.
+_workers: weakref.WeakSet[BackgroundWorker] = weakref.WeakSet()
+
+
+def _report_all() -> None:
+    for worker in list(_workers):
+        worker.report_unsent()
+
+
+# The exit handler of api.py is registered later, so Python calls it first. It waits
+# for the last sends. This one tells what is left.
+atexit.register(_report_all)
+
+
+def _taken(results: list[SendResult]) -> int:
+    """The number of the items that have a final answer of Mothtrap."""
+    return sum(len(result.ids) for result in results or () if result.is_final)
+
+
+def _events(count: int) -> str:
+    return "1 event" if count == 1 else f"{count} events"
 
 
 def _chunks(items: list[Item]) -> list[list[Item]]:
@@ -719,6 +851,7 @@ def _result(
         ids,
         attempt,
         protocol,
+        is_final=True,
     )
 
 

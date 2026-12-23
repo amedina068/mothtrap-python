@@ -60,11 +60,11 @@ class MothtrapMiddleware:
 
     def process_exception(self, request: Any, exception: BaseException) -> None:
         client = _client()
-        if client is not None and not _is_client_error(exception):
+        if client is not None and not is_client_error(exception):
             client.capture_exception(exception, mechanism=DJANGO_MECHANISM)
 
 
-def _is_client_error(exception: BaseException) -> bool:
+def is_client_error(exception: BaseException) -> bool:
     """True for an exception that Django turns into a 400, 403 or 404 answer."""
     try:
         from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation

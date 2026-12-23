@@ -2,9 +2,11 @@
 
 ``sys.excepthook`` gets the exceptions of the main thread, and
 ``threading.excepthook`` gets the exceptions of the other threads. Each hook
-keeps the hook that the app had before and calls it first. Thus the traceback
-appears at once, also when the SDK is slow. The hooks do not wait for the
-send: the exit handler of the SDK does that, with one time limit.
+captures the exception first, then it calls the hook that the app had before.
+Else a hook that logs the error makes the crash a handled event. The capture
+only puts the event in the queue, so the traceback is not late. The hooks do
+not wait for the send: the exit handler of the SDK does that, with one time
+limit.
 """
 
 from __future__ import annotations
@@ -41,20 +43,20 @@ def _sys_hook(
 ) -> None:
     previous = _previous_sys or sys.__excepthook__
     try:
-        previous(error_type, error, tb)
-    finally:
         if not issubclass(error_type, KeyboardInterrupt):
             _capture(error, "excepthook")
+    finally:
+        previous(error_type, error, tb)
 
 
 def _threading_hook(args: threading.ExceptHookArgs) -> None:
     error = args.exc_value
     previous = _previous_threading or threading.__excepthook__
     try:
-        previous(args)
-    finally:
         if error is not None and not isinstance(error, SystemExit):
             _capture(error, "threading")
+    finally:
+        previous(args)
 
 
 def install() -> None:

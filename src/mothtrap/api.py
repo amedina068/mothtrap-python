@@ -15,7 +15,14 @@ from typing import Any
 
 from mothtrap import _fork
 from mothtrap.client import Client
-from mothtrap.options import BeforeBreadcrumb, BeforeSend, RequestBodyPolicy, build_options
+from mothtrap.options import (
+    MAX_QUEUE_BYTES,
+    OUTAGE_PAUSE_SECONDS,
+    BeforeBreadcrumb,
+    BeforeSend,
+    RequestBodyPolicy,
+    build_options,
+)
 from mothtrap.scope import Scope, writable_scope
 from mothtrap.transport import Transport
 
@@ -71,8 +78,8 @@ def init(
     max_retry_wait: float = 10.0,
     compress: bool = True,
     max_queue_size: int = 500,
-    max_queue_bytes: int = 10 * 1024 * 1024,
-    outage_pause: float = 60.0,
+    max_queue_bytes: int = MAX_QUEUE_BYTES,
+    outage_pause: float = OUTAGE_PAUSE_SECONDS,
     shutdown_timeout: float = 2.0,
     register_error_handlers: bool = True,
     logging_breadcrumb_level: int | None = logging.INFO,

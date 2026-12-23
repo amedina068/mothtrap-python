@@ -19,11 +19,13 @@ the SDK, as for a handler on the root logger.
 
 from __future__ import annotations
 
+import functools
 import logging
+import sys
 from typing import Any
 
 from mothtrap._logger import LOGGER_NAME, is_busy
-from mothtrap.serializer import cut, safe_str, serialize
+from mothtrap.serializer import cut, in_budget, safe_str, serialize
 
 # The handler that init() connects to all the loggers.
 _handler: MothtrapHandler | None = None
@@ -74,7 +76,11 @@ class MothtrapHandler(logging.Handler):
             if is_busy() or record.name.split(".", 1)[0] == LOGGER_NAME:
                 return
             level = record.levelno
-            if self.event_level is not None and level >= self.event_level:
+            if (
+                self.event_level is not None
+                and level >= self.event_level
+                and not _is_django_client_error(record)
+            ):
                 result = _EVENT
             elif self.breadcrumb_level is not None and level >= self.breadcrumb_level:
                 result = _BREADCRUMB
@@ -103,28 +109,52 @@ class MothtrapHandler(logging.Handler):
             pass
 
     def _capture(self, client: Any, record: logging.LogRecord) -> None:
-        fields: dict[str, Any] = {"logger": cut(record.name, 64)}
-        template = record.msg if isinstance(record.msg, str) else safe_str(record.msg)
-        params = _params(record)
-        error = record.exc_info[1] if record.exc_info else None
-        if error is not None:
-            if client.was_captured(error):
-                return
-            message: dict[str, Any] = {"formatted": cut(_formatted(record), 8192)}
-            if params:
-                message["template"] = cut(template, 8192)
-                message["params"] = serialize(params, max_depth=3)
-            fields["message"] = message
+        """Gives the client a function that builds the message.
+
+        The client calls it only when it keeps the event. Thus a log call in an
+        outage pause does not format the record.
+        """
+        error = _error(record)
+        fields = functools.partial(_fields, record)
+        if error is None:
+            client.capture_message("", record.levelno, fields=fields)
+        elif not client.was_captured(error):
             client.capture_exception(
                 error,
                 level=record.levelno,
                 mechanism={"type": "logging", "handled": True},
                 fields=fields,
             )
-            return
-        client.capture_message(
-            template, record.levelno, params or None, formatted=_formatted(record), fields=fields
-        )
+
+
+def _error(record: logging.LogRecord) -> BaseException | None:
+    return record.exc_info[1] if record.exc_info else None
+
+
+def _is_django_client_error(record: logging.LogRecord) -> bool:
+    """True for a record of Django about an answer 400, 403 or 404.
+
+    Django logs each ``SuspiciousOperation`` as an error on ``django.security.*``.
+    The Django integration does not send these exceptions. A record of a logger
+    of the app is not from Django, so it stays an event.
+    """
+    error = _error(record)
+    if error is None or record.name.split(".", 1)[0] != "django":
+        return False
+    # The module is there only when the app uses the integration.
+    integration = sys.modules.get("mothtrap.integrations.django")
+    return integration is not None and bool(integration.is_client_error(error))
+
+
+def _fields(record: logging.LogRecord) -> dict[str, Any]:
+    """The fields that the event gets from the record. It runs in the repr() budget."""
+    message: dict[str, Any] = {"formatted": cut(in_budget(_formatted, record), 8192)}
+    params = _params(record)
+    if params:
+        template = record.msg if isinstance(record.msg, str) else in_budget(safe_str, record.msg)
+        message["template"] = cut(template, 8192)
+        message["params"] = serialize(params, max_depth=3)
+    return {"logger": cut(record.name, 64), "message": message}
 
 
 def _params(record: logging.LogRecord) -> list[Any]:
@@ -148,7 +178,8 @@ def _reaches_root(logger: Any) -> bool:
         if not logger.propagate:
             return False
         logger = logger.parent
-    return True
+    # A logger that the app made by hand has no parent and is not the root logger.
+    return logger is logging.root
 
 
 def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
@@ -163,6 +194,12 @@ def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
                     handler.handle(record)
             except Exception:
                 pass
+
+
+# An app can walk the stack to find the caller of a log line, as the recipe of
+# loguru does. It skips the frames of the module logging by their file name. With
+# its own file name, the wrapper is the source of each log line of the app.
+_wrapper.__code__ = _wrapper.__code__.replace(co_filename=logging.__file__)
 
 
 def install(breadcrumb_level: int | None, event_level: int | None) -> bool:

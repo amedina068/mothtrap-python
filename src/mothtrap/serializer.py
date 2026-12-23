@@ -8,6 +8,9 @@ large object graph costs little memory.
 The ``repr()`` of an object is code of the app, and it can be slow. Thus all
 the ``repr()`` calls of one event share a time budget. When the budget is
 over, the other objects become ``[Truncated]``.
+
+The scrubber filters a value by the name of its key. Thus, when the name of a
+key is not known, its value does not go into the event.
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ MAX_NODES = 2500
 TRUNCATED = "[Truncated]"
 # The total time of the repr() and str() calls of one event, in seconds.
 MAX_REPR_SECONDS = 0.1
+# The str() of these keys is code of Python and it is fast, so it needs no budget.
+_FAST_KEYS = (type(None), bool, int, float, uuid.UUID, datetime.datetime, datetime.date)
 
 
 class _Budget:
@@ -40,6 +45,16 @@ class _Budget:
 
     def __init__(self) -> None:
         self.seconds = 0.0
+
+    def call(self, convert: Callable[..., str], *args: Any) -> str | None:
+        """Calls a function that runs code of the app. None when the budget is over."""
+        if self.seconds >= MAX_REPR_SECONDS:
+            return None
+        started = time.monotonic()
+        try:
+            return convert(*args)
+        finally:
+            self.seconds += time.monotonic() - started
 
 
 # A weak reference, for the reason that _logger.Work gives.
@@ -61,6 +76,12 @@ def _budget() -> _Budget:
     """The budget of the current event, or a new one outside an event."""
     mark = _active.get()
     return (mark() if mark is not None else None) or _Budget()
+
+
+def in_budget(convert: Callable[..., str], *args: Any) -> str:
+    """Calls a function that runs code of the app, in the budget of the event."""
+    found = _budget().call(convert, *args)
+    return TRUNCATED if found is None else found
 
 
 def cut(text: str, max_length: int) -> str:
@@ -110,13 +131,8 @@ class _Serializer:
 
     def text(self, convert: Callable[..., str], value: Any, *args: Any) -> str:
         """Calls safe_repr() or safe_str(), when the time budget is not over."""
-        if self.budget.seconds >= MAX_REPR_SECONDS:
-            return TRUNCATED
-        started = time.monotonic()
-        try:
-            return convert(value, *args)
-        finally:
-            self.budget.seconds += time.monotonic() - started
+        found = self.budget.call(convert, value, *args)
+        return TRUNCATED if found is None else found
 
     def value(self, value: Any, depth: int) -> Any:
         self.nodes += 1
@@ -178,11 +194,25 @@ class _Serializer:
                 if count >= MAX_KEYS:
                     out["..."] = f"[{total - count} more keys]"
                     break
-                name = key if isinstance(key, str) else self.text(safe_str, key)
-                out[cut(name, 200)] = self.value(item, depth + 1)
+                name = key if isinstance(key, str) else self.key(key)
+                if name is None:
+                    out[TRUNCATED] = TRUNCATED
+                else:
+                    out[cut(name, 200)] = self.value(item, depth + 1)
         except Exception:
             out["..."] = TRUNCATED
         return out
+
+    def key(self, key: Any) -> str | None:
+        """The name of a key that is not a string, or None when it is not known."""
+        try:
+            if type(key) in _FAST_KEYS:
+                return str(key)
+            if type(key) is bytes:
+                return repr(key[:200])
+            return self.budget.call(str, key)
+        except (Exception, SystemExit):
+            return None
 
     def _sequence(self, value: Any, depth: int) -> list[Any]:
         out: list[Any] = []

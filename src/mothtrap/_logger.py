@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import threading
 import weakref
@@ -14,6 +15,9 @@ from mothtrap import _fork
 LOGGER_NAME = "mothtrap"
 
 _log = logging.getLogger(LOGGER_NAME)
+
+_FILTERED = "[Filtered]"
+_KEY_FORM = re.compile(r"\b(?:mt|rb)[sp]_[0-9A-Za-z]{8,}")
 
 
 class Work:
@@ -61,6 +65,7 @@ class SdkLogger:
         self._writer = writer
         self._debug = debug
         self._seen: set[str] = set()
+        self._secrets: tuple[str, ...] = ()
         self._lock = threading.Lock()
         _fork.track(self)
         if debug and writer is None:
@@ -69,6 +74,13 @@ class SdkLogger:
                 handler.setFormatter(logging.Formatter("%(message)s"))
                 _log.addHandler(handler)
             _log.setLevel(logging.DEBUG)
+
+    def hide(self, key: str) -> None:
+        """Removes the key from each line. An HTTP library can put it in an error text."""
+        if key:
+            # An error text often has the repr() of the header.
+            forms = {key, repr(key)[1:-1], repr(key.encode("utf-8", "replace"))[2:-1]}
+            self._secrets = tuple(sorted(forms, key=len, reverse=True))
 
     def after_fork(self) -> None:
         self._lock = threading.Lock()
@@ -99,7 +111,9 @@ class SdkLogger:
             self._write(logging.DEBUG, message)
 
     def _write(self, level: int, message: str) -> None:
-        text = "[mothtrap] " + message
+        for secret in self._secrets:
+            message = message.replace(secret, _FILTERED)
+        text = "[mothtrap] " + _KEY_FORM.sub(_FILTERED, message)
         work = Work()
         token = start_work(work)
         try:

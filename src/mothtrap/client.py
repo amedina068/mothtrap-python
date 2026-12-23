@@ -16,7 +16,7 @@ from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
 from mothtrap._request import RequestInfo, trace_from
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
 from mothtrap.event import EventFactory, format_time, normalize_level
-from mothtrap.options import Options, key_problem, url_problem
+from mothtrap.options import Options, is_header_safe, key_problem, url_problem
 from mothtrap.scope import (
     MAX_BREADCRUMBS,
     Scope,
@@ -35,6 +35,7 @@ BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "
 Event = dict[str, Any]
 Hint = dict[str, Any]
 EventProcessor = Callable[[Event, Hint], "Event | None"]
+Fields = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
 
 
 class Client:
@@ -99,13 +100,14 @@ class Client:
         *,
         level: str | int | None = None,
         mechanism: Mapping[str, Any] | None = None,
-        fields: Mapping[str, Any] | None = None,
+        fields: Fields | None = None,
     ) -> str | None:
         """Captures an exception. Returns the event id, or None.
 
         With no exception, it captures the exception that the current
         ``except`` block handles. A second capture of the same exception
-        object does nothing.
+        object does nothing. ``fields`` can be a function: the client calls it only
+        when it builds the event.
         """
         try:
             if error is None:
@@ -140,7 +142,7 @@ class Client:
         params: Mapping[str, Any] | Sequence[Any] | None = None,
         *,
         formatted: str | None = None,
-        fields: Mapping[str, Any] | None = None,
+        fields: Fields | None = None,
     ) -> str | None:
         """Captures a message.
 
@@ -180,13 +182,16 @@ class Client:
         token = start_work(work)
         try:
             worker = self._worker
-            if worker is None or not self.options.enabled or self._blocked():
-                return None
-            if worker.is_full():
-                worker.refuse("event")
+            if worker is None or not self.options.enabled:
                 return None
             rate = self.options.sample_rate
             if rate < 1.0 and random.random() >= rate:
+                return None
+            if self._blocked():
+                worker.count_unsent()
+                return None
+            if worker.is_full():
+                worker.refuse("event")
                 return None
             with repr_budget():
                 built = build(*args)
@@ -207,15 +212,16 @@ class Client:
         error: BaseException,
         level: str | int | None,
         mechanism: Mapping[str, Any] | None,
-        fields: Mapping[str, Any] | None,
+        fields: Fields | None,
     ) -> tuple[Event, Hint] | None:
         if self._ignored(error):
             return None
+        more = _read_fields(fields)
         found = dict(mechanism or {})
         found.setdefault("type", "generic")
         found.setdefault("handled", True)
         event = self.events.from_exception(error, found, normalize_level(level, "error"))
-        event.update(fields or {})
+        event.update(more)
         return event, {"exception": error}
 
     def _message_event(
@@ -224,11 +230,12 @@ class Client:
         level: str | int,
         params: Mapping[str, Any] | Sequence[Any] | None,
         formatted: str | None,
-        fields: Mapping[str, Any] | None,
+        fields: Fields | None,
     ) -> tuple[Event, Hint]:
+        more = _read_fields(fields)
         text = message if isinstance(message, str) else safe_str(message, MAX_EVENT_BYTES)
         event = self.events.from_message(text, normalize_level(level, "info"), params, formatted)
-        event.update(fields or {})
+        event.update(more)
         return event, {}
 
     def add_breadcrumb(
@@ -679,6 +686,12 @@ class Client:
         if problem is not None:
             self.logger.error(problem + " The SDK is off.")
             return None
+        if not is_header_safe(options.key):
+            self.logger.error(
+                "The key has a space, a control character or a non-ASCII character. "
+                "Copy the server key again and set MOTHTRAP_KEY. The SDK is off."
+            )
+            return None
         warning = key_problem(options.key)
         if warning is not None:
             self.logger.error(warning)
@@ -694,6 +707,10 @@ class Client:
             outage_pause=options.outage_pause,
             state=self.state,
         )
+
+
+def _read_fields(fields: Fields | None) -> Mapping[str, Any]:
+    return (fields() if callable(fields) else fields) or {}
 
 
 def _scrub_query_value(scrubber: Scrubber, value: Any) -> Any:

@@ -41,7 +41,9 @@ The extras `django`, `flask`, `fastapi` and `starlette` install a supported vers
    mothtrap.init(environment="production")
    ```
 
-`init()` installs `sys.excepthook` and `threading.excepthook`. Each hook calls the hook that the app had before, then it captures the exception. Thus the traceback appears at once. The SDK sends the events from a background thread. At exit, it sends the queued events for up to 2 seconds. During an outage pause, it does not wait (see [When Mothtrap is down](#when-mothtrap-is-down)).
+`init()` installs `sys.excepthook` and `threading.excepthook`. Each hook captures the exception first, then it calls the hook that the app had before. The capture does not wait for the network, so the traceback is not late. The SDK sends the events from a background thread. At exit, it sends the queued events for up to 2 seconds. During an outage pause, it does not wait (see [When Mothtrap is down](#when-mothtrap-is-down)).
+
+If a hook of your app ends the process with `os._exit()`, Python runs no exit handler. Call `mothtrap.flush()` in that hook first.
 
 ## Send events
 
@@ -62,7 +64,7 @@ mothtrap.set_context("order", {"id": order.id})
 
 with mothtrap.new_scope() as scope:
     scope.set_fingerprint(["payments", "{{ default }}"])
-    mothtrap.capture_exception(error)
+    mothtrap.capture_message("The payment provider is slow", "warning")
 ```
 
 A message with a placeholder, such as `{order}`, keeps its template. Mothtrap groups the events of one template in one issue.
@@ -132,10 +134,14 @@ The SDK does not change the log output of your app. It adds no handler to the ro
 The SDK does not see the records of a logger with `propagate = False`. For such a logger, or for other levels, add the handler of the SDK to the logger. A record that the SDK sees two times gives one event:
 
 ```python
+import logging
 from mothtrap.integrations.logging import MothtrapHandler
 
+logging.basicConfig()
 logging.getLogger("billing").addHandler(MothtrapHandler(event_level=logging.WARNING))
 ```
+
+The SDK handler prints nothing. When no other handler gets the records of a logger, they do not appear on the console. In the example, `logging.basicConfig()` adds the console handler to the root logger. A logger with `propagate = False` needs its own console handler, for example `logging.StreamHandler()`.
 
 ## Django
 
@@ -160,7 +166,7 @@ MOTHTRAP = {
 - The app config calls `mothtrap.init(**settings.MOTHTRAP)` when the SDK has no client. It listens to the signal `got_request_exception`.
 - The middleware gives each request its own scope. The transaction is the route, for example `POST /orders/<int:order_id>/`.
 - The user comes from `request.user` at capture time. The SDK never starts a database query, because the database can be the cause of the error. Thus an event has a user only when your app read `request.user` before the error. The SDK sends only the id, unless the options allow the email and the user name.
-- The SDK does not send the exceptions that Django turns into an answer `400`, `403` or `404`: `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`.
+- The SDK does not send the exceptions that Django turns into an answer `400`, `403` or `404`: `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`. With `logging_event_level`, the SDK also does not send them from the loggers of Django, for example `django.security.DisallowedHost`. To send one, call `mothtrap.capture_exception(error)` in your view or in your error handler.
 - The middleware is sync only. Django runs it in a thread for an async view.
 
 ## Flask
@@ -208,7 +214,7 @@ Each request gets its own scope and its request data. The middleware captures th
 | Option | Default | Effect |
 |---|---|---|
 | `url` | `MOTHTRAP_URL` | The base URL of the Mothtrap server. It must start with `https://`. The SDK accepts `http://` only for an internal host (see [HTTPS and internal hosts](#https-and-internal-hosts)). A URL with a user name or a password is not valid. If the URL is not valid, the SDK logs one error and sends nothing. |
-| `key` | `MOTHTRAP_KEY` | The server key of the project (`mts_...`). A key from before the rename starts with `rbs_` and stays valid. The `repr()` of the options does not show the key. |
+| `key` | `MOTHTRAP_KEY` | The server key of the project (`mts_...`). A key from before the rename starts with `rbs_` and stays valid. The `repr()` of the options does not show the key. If the key has a space, a control character or a non-ASCII character, the SDK logs one error and sends nothing. The key never goes into a log line. |
 | `enabled` | `True` | `False` turns off all sends. Use it in tests. |
 | `environment` | `MOTHTRAP_ENVIRONMENT`, else `production` | The environment of the events. |
 | `release` | `MOTHTRAP_RELEASE`, else the commit of `.git/HEAD` | The release of the events. The SDK reads the git files and runs no command. |
@@ -243,7 +249,7 @@ Each request gets its own scope and its request data. The middleware captures th
 | `logging_breadcrumb_level` | `logging.INFO` | The lowest level of a record that becomes a breadcrumb. `None` turns it off. |
 | `logging_event_level` | `None` | The lowest level of a record that becomes an event. `None` turns it off. |
 | `debug` | `False` | Logs the debug messages of the SDK, for example a full queue, to stderr. |
-| `logger` | the `mothtrap` logger | `fn(message: str) -> None`. The SDK logs its own problems here, one time for each message. An outage pause has one line each time that it starts. These lines never become events. |
+| `logger` | the `mothtrap` logger | `fn(message: str) -> None`. The SDK logs its own problems here, one time for each message. An outage pause and a rate limit have one line each time that they start. These lines never become events. |
 | `transport` | the HTTP transport | An object with `send(items, sdk)`. `MemoryTransport` keeps the events for the tests of an app. |
 
 An unknown option raises `TypeError`. A `request_body` value that is not valid raises `ValueError`. Both errors come from `init()` at startup, not from a capture.
@@ -315,8 +321,8 @@ The SDK sends the events from one background thread. It sends a batch at 50 even
 | A network error, a timeout, `408`, `500`, `502`, `503`, `504` | Retries 3 times with a random wait of up to 1, 2 and 4 seconds, or with the wait of `Retry-After`. If no retry works, an outage pause starts. |
 | Another `5xx`, for example `522` from a proxy | An outage pause starts, with no retry. |
 | A `2xx` that is not from Mothtrap, for example an HTML page, or a redirect | An outage pause starts, with no retry. |
-| `429` | Waits for `Retry-After` when it is 10 seconds or less. Until the time is over, the SDK drops new events. |
-| `Mothtrap-Rate-Limits` (or the old `Rustybar-Rate-Limits`) | Blocks the item types of the header for the time of the header. |
+| `429` | Waits for `Retry-After` when it is 10 seconds or less, then retries. For a longer wait, the SDK drops the batch. Until the time is over, the SDK drops new events. It logs one line with the length of the wait. |
+| `Mothtrap-Rate-Limits` (or the old `Rustybar-Rate-Limits`) | Blocks the item types of the header for the time of the header. If the block includes events, the SDK logs one line. |
 | `413` | Splits the batch in two halves one time. |
 | `400`, `415` | Drops the batch and logs one error. |
 | `401`, `403`, `404`, `405` with a Mothtrap error code | Turns off the client for 10 minutes and logs one error. |
@@ -341,12 +347,18 @@ The SDK logs one line when a pause starts, for example:
 [mothtrap] The send to errors.example.com failed. The cause is the answer 503 cannot_store. The SDK drops all events for 60 seconds.
 ```
 
-At exit, the process waits for `shutdown_timeout` (2 seconds) at most, one time. During a pause, it does not wait.
+At exit, the process waits for `shutdown_timeout` (2 seconds) at most, one time. During a pause, it does not wait. If events are left, the SDK logs one line with their number and the cause:
+
+```text
+[mothtrap] The SDK stopped before it sent 3 events to errors.example.com. The cause is a timeout. The SDK does not send them later.
+```
+
+The number includes the events that the SDK dropped since the last batch that Mothtrap took. A process that ends with `os._exit()` or a signal writes no line.
 
 These parts of the SDK run in the thread of your app:
 
 - The build of an event. The SDK reads the stack and the source lines, serializes the values and removes the secrets.
-- The `repr()` of your objects. All the `repr()` calls of one event share 0.1 seconds. After that, each other object becomes `[Truncated]`. The SDK cannot stop one slow `repr()` call.
+- The text of your objects: `repr()`, and `str()` for a dict key that is not a string. All the `repr()` calls of one event share 0.1 seconds. After that, each other object becomes `[Truncated]`. If the name of a dict key is not known, the SDK does not send its value. The SDK cannot stop one slow `repr()` call.
 - Your `before_send` and `before_breadcrumb` functions.
 
 ## Test your app
@@ -381,6 +393,9 @@ The SDK logs one line for each problem, with the prefix `[mothtrap]`, to the Pyt
 | `rate_limited` | The key is over its limit. | Raise the limit of the key, or lower `sample_rate`. |
 | "The SDK has no URL or no key" | `MOTHTRAP_URL` or `MOTHTRAP_KEY` is not set. | Set both, or give `url` and `key` to `init()`. |
 | "The URL must start with https://" | `MOTHTRAP_URL` uses `http://` for a host that is not internal. | Use `https://`, or an internal host name (see [HTTPS and internal hosts](#https-and-internal-hosts)). |
+| "The key has a space, a control character or a non-ASCII character" | A copy added a character inside the key, for example a line break. | Copy the server key again. |
+| "The server ... limits the events" | The key is over its limit, or the server sent `Mothtrap-Rate-Limits`. | Raise the limit of the key, or lower `sample_rate`. |
+| "The SDK stopped before it sent ..." | The process ended while Mothtrap did not answer, or during a pause. | Read the cause in the line. If the server is only slow, raise `shutdown_timeout`. |
 | "The key is a browser key" | The key starts with `mtp_` or `rbp_`. | Use the server key (`mts_`). |
 | "The queue of the SDK is full" (debug) | The app captures events faster than the server accepts them. | Lower `sample_rate`, or raise `max_queue_size` or `max_queue_bytes`. |
 | "The send to ... failed" | Mothtrap or the network is down, or a proxy answers in place of Mothtrap. An outage pause started. | Read the cause in the line. Look at the server and at `MOTHTRAP_URL`. The SDK tries again after the pause. |

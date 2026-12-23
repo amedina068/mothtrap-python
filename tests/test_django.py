@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -211,3 +212,45 @@ def test_a_client_error_is_not_an_event(
     assert events(memory) == []
     middleware.process_exception(HttpRequest(), ValueError("a real error"))
     assert len(events(memory)) == 1
+
+
+def denied_view(request: HttpRequest) -> HttpResponse:
+    raise PermissionDenied("no")
+
+
+def suspicious_view(request: HttpRequest) -> HttpResponse:
+    raise SuspiciousOperation("odd")
+
+
+def host_view(request: HttpRequest) -> HttpResponse:
+    return HttpResponse(request.get_host())
+
+
+urlpatterns += [path("denied/", denied_view), path("suspicious/", suspicious_view)]
+urlpatterns += [path("host/", host_view)]
+
+
+def test_a_client_error_that_django_logs_is_not_an_event(memory: mothtrap.MemoryTransport) -> None:
+    """Django logs these with ``exc_info``, on ``django.security`` at ERROR."""
+    mothtrap.init(
+        transport=memory, register_error_handlers=False, logging_event_level=logging.WARNING
+    )
+    browser = client()
+    assert browser.get("/suspicious/").status_code == 400
+    assert browser.get("/denied/").status_code == 403
+    assert browser.get("/host/", HTTP_HOST="evil.example.com").status_code == 400
+    assert [event for event in events(memory) if "exceptions" in event] == []
+    # An error of the server is still one event.
+    assert browser.get("/orders/9/").status_code == 500
+    [event] = [event for event in events(memory) if "exceptions" in event]
+    assert event["exceptions"][0]["type"] == "RuntimeError"
+
+
+def test_the_app_can_still_send_a_client_error(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(
+        transport=memory, register_error_handlers=False, logging_event_level=logging.ERROR
+    )
+    logging.getLogger("shop").error("denied", exc_info=PermissionDenied("log"))
+    mothtrap.capture_exception(PermissionDenied("call"))
+    found = [event["exceptions"][0]["message"] for event in events(memory)]
+    assert found == ["log", "call"]
