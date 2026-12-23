@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import weakref
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 
 from mothtrap import _fork
 
@@ -14,10 +15,38 @@ LOGGER_NAME = "mothtrap"
 
 _log = logging.getLogger(LOGGER_NAME)
 
-# True while the SDK works in this thread or task: it prepares an event, or it
-# writes its own log. A capture in that time is dropped. Thus a log line of the
-# SDK never becomes an event, and a capture never starts another capture.
-busy: ContextVar[bool] = ContextVar("mothtrap_busy", default=False)
+
+class Work:
+    """The mark "the SDK works now" of one thread or task.
+
+    The SDK works while it prepares an event or writes its own log. A capture in
+    that time is dropped. Thus a log line of the SDK never becomes an event, and
+    a capture never starts another capture.
+
+    Only the function that works holds the object, and the context holds a weak
+    reference. So the mark ends with the function in all cases. A flag can stay:
+    a RecursionError can stop the code that removes it, and a task that starts in
+    ``before_send`` gets a copy of it. Then the SDK is silent until the exit.
+    """
+
+    __slots__ = ("__weakref__",)
+
+
+_work: ContextVar[weakref.ref[Work] | None] = ContextVar("mothtrap_work", default=None)
+
+
+def is_busy() -> bool:
+    mark = _work.get()
+    return mark is not None and mark() is not None
+
+
+def start_work(work: Work) -> Token[weakref.ref[Work] | None]:
+    """Sets the mark. The caller keeps ``work`` in a local variable."""
+    return _work.set(weakref.ref(work))
+
+
+def end_work(token: Token[weakref.ref[Work] | None]) -> None:
+    _work.reset(token)
 
 
 class SdkLogger:
@@ -71,7 +100,8 @@ class SdkLogger:
 
     def _write(self, level: int, message: str) -> None:
         text = "[mothtrap] " + message
-        token = busy.set(True)
+        work = Work()
+        token = start_work(work)
         try:
             if self._writer is not None:
                 self._writer(text)
@@ -81,4 +111,4 @@ class SdkLogger:
             # The logger of the app failed. The SDK never throws into the app.
             pass
         finally:
-            busy.reset(token)
+            end_work(token)

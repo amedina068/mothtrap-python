@@ -11,6 +11,7 @@ The SDK does not slow down, stop or change the app, also when Mothtrap is down.
 - The outage pause. When a send fails and no retry remains, the SDK drops the events and opens no connection for 60 seconds. Then one request with no retry tests the server. The SDK logs one line for each pause.
 - The option `outage_pause`: the length of the pause in seconds.
 - The option `max_queue_bytes`: the size limit of the queue. The default is 10 MiB. Before, 500 large events used more than 500 MB of memory.
+- The contract driver runs the outage scenarios of the `mothtrap-protocol` tag `protocol-v1.3.2`. It declares the capabilities `outage_pause` and `background_queue`.
 - `SendState.dropped` also counts the events that a full queue or an outage pause dropped.
 
 ### Changed
@@ -38,6 +39,7 @@ The SDK does not slow down, stop or change the app, also when Mothtrap is down.
 - A server that sent its answer one byte at a time held the background thread with no limit.
 - `Mothtrap-Rate-Limits` entries over 300 seconds were cut to 300 seconds.
 - A `Retry-After` that is not a whole number or a date is ignored.
+- After a `RecursionError` in a capture, the SDK sometimes sent no more events from that thread. An asyncio task that `before_send` started never sent an event.
 - A log line of the SDK never becomes an event, also when `logger` is a logger of the app.
 - An exception with a `__str__` that fails, a `__repr__` that calls `sys.exit()`, a very deep JSON body and a capture near the recursion limit made the SDK throw into the app.
 

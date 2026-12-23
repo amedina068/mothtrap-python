@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from mothtrap._logger import LOGGER_NAME, busy
+from mothtrap._logger import LOGGER_NAME, is_busy
 from mothtrap.serializer import cut, safe_str, serialize
 
 # The handler that init() connects to all the loggers.
@@ -71,7 +71,7 @@ class MothtrapHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            if busy.get() or record.name.split(".", 1)[0] == LOGGER_NAME:
+            if is_busy() or record.name.split(".", 1)[0] == LOGGER_NAME:
                 return
             level = record.levelno
             if self.event_level is not None and level >= self.event_level:

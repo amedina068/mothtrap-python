@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import random
@@ -422,18 +423,73 @@ def test_a_capture_near_the_recursion_limit_does_not_throw(
     def nothing() -> None:
         pass
 
-    # The deepest call that the test itself can make. Some versions of Python
-    # also count the C functions, so the test measures it.
-    deepest = sys.getrecursionlimit()
-    while True:
+    problems: list[BaseException] = []
+
+    def run() -> None:
+        # The deepest call that the test itself can make. Some versions of Python
+        # also count the C functions, so the test measures it.
+        deepest = sys.getrecursionlimit()
+        while True:
+            try:
+                at_depth(deepest, nothing)
+                break
+            except RecursionError:
+                deepest -= 1
         try:
-            at_depth(deepest, nothing)
-            break
-        except RecursionError:
-            deepest -= 1
-    # Fewer than 4 free levels are not sufficient for the call itself.
-    for free in range(4, 60):
-        at_depth(deepest - free, capture)
+            # Fewer than 4 free levels are not sufficient for the call itself.
+            for free in range(4, 60):
+                at_depth(deepest - free, capture)
+        except BaseException as problem:
+            problems.append(problem)
+
+    # A thread, because Python 3.14.4 with coverage keeps a RecursionError as the
+    # current exception of the thread, also in a program with no SDK.
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    assert problems == []
+
+
+def test_a_context_from_inside_a_capture_is_not_silent_forever(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    """A task or a timer that ``before_send`` starts gets a copy of the context.
+
+    The mark "the SDK works now" is in this copy. The same occurs when an
+    exception, for example a RecursionError, stops the code that removes the
+    mark. The mark must end with the capture, not only with its removal.
+    """
+    copies: list[contextvars.Context] = []
+    inside: list[str | None] = []
+
+    def before_send(event: Any, hint: Any) -> Any:
+        if not copies:
+            copies.append(contextvars.copy_context())
+            inside.append(mothtrap.capture_message("inside the capture"))
+            inside.append(copies[0].run(mothtrap.capture_message, "inside the copy"))
+        return event
+
+    mothtrap.init(transport=memory, before_send=before_send, register_error_handlers=False)
+    mothtrap.capture_message("first")
+    assert inside == [None, None]
+    assert copies[0].run(mothtrap.capture_message, "later") is not None
+    assert messages(memory) == ["first", "later"]
+
+
+def test_a_used_repr_budget_ends_with_its_event() -> None:
+    copies: list[contextvars.Context] = []
+
+    class Slow:
+        def __repr__(self) -> str:
+            return "slow"
+
+    with repr_budget():
+        copies.append(contextvars.copy_context())
+        used = copies[0].run(serializer._budget)
+        used.seconds = MAX_REPR_SECONDS
+        assert copies[0].run(serialize, Slow()) == "[Truncated]"
+    del used
+    assert copies[0].run(serialize, Slow()) == "slow"
 
 
 # The scrubber. The reference is the set of rules of v0.1.0.

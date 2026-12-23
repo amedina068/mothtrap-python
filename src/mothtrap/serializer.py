@@ -18,6 +18,7 @@ import enum
 import math
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,18 +32,35 @@ TRUNCATED = "[Truncated]"
 # The total time of the repr() and str() calls of one event, in seconds.
 MAX_REPR_SECONDS = 0.1
 
-# The time that the repr() calls of the current event used. It has one number.
-_repr_time: ContextVar[list[float] | None] = ContextVar("mothtrap_repr_time", default=None)
+
+class _Budget:
+    """The time that the repr() calls of one event used."""
+
+    __slots__ = ("__weakref__", "seconds")
+
+    def __init__(self) -> None:
+        self.seconds = 0.0
+
+
+# A weak reference, for the reason that _logger.Work gives.
+_active: ContextVar[weakref.ref[_Budget] | None] = ContextVar("mothtrap_repr", default=None)
 
 
 @contextmanager
 def repr_budget() -> Iterator[None]:
     """All the serialize() calls in the block share one time budget."""
-    token = _repr_time.set([0.0])
+    budget = _Budget()
+    token = _active.set(weakref.ref(budget))
     try:
         yield
     finally:
-        _repr_time.reset(token)
+        _active.reset(token)
+
+
+def _budget() -> _Budget:
+    """The budget of the current event, or a new one outside an event."""
+    mark = _active.get()
+    return (mark() if mark is not None else None) or _Budget()
 
 
 def cut(text: str, max_length: int) -> str:
@@ -88,17 +106,17 @@ class _Serializer:
         self.max_string = max_string
         self.nodes = 0
         self.path: set[int] = set()
-        self.repr_time = _repr_time.get() or [0.0]
+        self.budget = _budget()
 
     def text(self, convert: Callable[..., str], value: Any, *args: Any) -> str:
         """Calls safe_repr() or safe_str(), when the time budget is not over."""
-        if self.repr_time[0] >= MAX_REPR_SECONDS:
+        if self.budget.seconds >= MAX_REPR_SECONDS:
             return TRUNCATED
         started = time.monotonic()
         try:
             return convert(value, *args)
         finally:
-            self.repr_time[0] += time.monotonic() - started
+            self.budget.seconds += time.monotonic() - started
 
     def value(self, value: Any, depth: int) -> Any:
         self.nodes += 1

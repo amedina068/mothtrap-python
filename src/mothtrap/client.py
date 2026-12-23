@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from mothtrap._logger import SdkLogger, busy
+from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
 from mothtrap._request import RequestInfo, trace_from
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
 from mothtrap.event import EventFactory, format_time, normalize_level
@@ -35,11 +35,6 @@ BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "
 Event = dict[str, Any]
 Hint = dict[str, Any]
 EventProcessor = Callable[[Event, Hint], "Event | None"]
-
-# True while the client prepares an event in this thread or task. A capture
-# inside before_send, an event processor or a log handler is dropped, so the
-# capture does not recurse.
-_busy = busy
 
 
 class Client:
@@ -179,9 +174,10 @@ class Client:
         (an outage pause, a rate limit, a full queue, the sample rate), the
         app does not pay for the frames and the scrub.
         """
-        if _busy.get():
+        if is_busy():
             return None
-        token = _busy.set(True)
+        work = Work()
+        token = start_work(work)
         try:
             worker = self._worker
             if worker is None or not self.options.enabled or self._blocked():
@@ -204,7 +200,7 @@ class Client:
             self._last_event_id = event_id
             return event_id
         finally:
-            _busy.reset(token)
+            end_work(token)
 
     def _exception_event(
         self,
