@@ -337,7 +337,7 @@ The integration works with Celery 5.3 and later, and with the pools prefork, thr
 - The events of a time limit and of a lost child process have the task name as their group. Celery tells about a killed child process 10 seconds later.
 - A child process sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` at most.
 - If your app sets a tag in its own receiver of `task_prerun`, connect the receiver after `init()`.
-- In the pools threads, solo and gevent, a task that calls `sys.exit()` makes no event, because Celery sends no signal for it.
+- A task that calls `sys.exit()` makes an event only in the pool prefork of Celery 5.7 and later. In the other cases, Celery sends no signal for it.
 
 ## Other WSGI and ASGI apps
 

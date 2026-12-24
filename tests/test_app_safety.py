@@ -9,6 +9,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -910,3 +911,43 @@ def test_a_log_event_from_another_thread_has_no_frame(log_sdk: mothtrap.MemoryTr
     record = logging.LogRecord("tests.queue", logging.ERROR, "/app/other.py", 5, "one", (), None)
     logging.getLogger("tests.queue").handle(record)
     assert "stacktrace" not in only_event(log_sdk)
+
+
+@pytest.mark.parametrize("level", [None, logging.ERROR])
+def test_a_log_line_about_a_full_stack_stops_nothing(level: int | None) -> None:
+    script = f"""
+import logging, sys
+import mothtrap
+
+mothtrap.init(
+    transport=mothtrap.MemoryTransport(),
+    logging_event_level={level},
+    ignore_messages=["never"],
+    include_frame_vars=True,
+)
+logging.basicConfig(level=logging.INFO, stream=open(sys.argv[1], "w"))
+logging.raiseExceptions = False
+raised = 0
+
+def deep(number):
+    global raised
+    try:
+        return deep(number + 1)
+    except RecursionError:
+        logging.exception("deep %s", number, extra={{"found": {{"a": [1]}}}})
+        raised += 1
+        if raised % 7 == 0:
+            return number
+        raise
+
+for limit in range(300, 700, 45):
+    sys.setrecursionlimit(limit)
+    raised = 0
+    deep(0)
+sys.setrecursionlimit(1000)
+logging.info("after")
+assert mothtrap.get_current_scope().breadcrumbs[-1]["message"] == "after"
+"""
+    command = [sys.executable, "-c", script, os.devnull]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=100, check=False)
+    assert result.returncode == 0, result.stderr[-2000:]
