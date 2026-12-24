@@ -277,10 +277,10 @@ def test_usual_text_stays_the_same(text: str) -> None:
 def test_the_text_rules_read_a_long_text_a_fixed_number_of_times(part: str) -> None:
     text = part * (400_000 // len(part))
     scrubber = Scrubber()
-    started = time.perf_counter()
+    started = time.process_time()
     scrubber.scrub_text(text)
     scrubber.scrub_deep("[" + json.dumps(text) + "]")
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
 
 
 def test_a_uuid_is_not_a_card_number() -> None:
@@ -514,9 +514,9 @@ def test_the_time_of_the_text_rules_is_linear(start: str) -> None:
         text = start + run * (size // len(run))
         times = []
         for _ in range(3):
-            began = time.perf_counter()
+            began = time.process_time()
             scrubber.scrub_text(text)
-            times.append(time.perf_counter() - began)
+            times.append(time.process_time() - began)
         return min(times)
 
     for run in RUNS:
@@ -533,11 +533,11 @@ def test_the_time_of_a_long_name_of_a_key_is_linear(start: str, run: str) -> Non
         text = start + run * (size // len(run)) + end
         times = []
         for _ in range(3):
-            began = time.perf_counter()
+            began = time.process_time()
             scrubber.scrub_text(text)
             scrubber.scrub_url(text)
             scrubber.scrub_deep({text: {"code": 1}})
-            times.append(time.perf_counter() - began)
+            times.append(time.process_time() - began)
         return min(times)
 
     for end in ("", "=1", '":1}', "1", '1":{"code":1}}'):
