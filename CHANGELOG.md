@@ -4,6 +4,57 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- The options `ignore_messages`, `ignore_transactions` and `ignore_loggers` drop the events that match a text or a compiled pattern. An ignored logger also gives no breadcrumbs.
+- The option `min_level`: the lowest level of the events that go out.
+- The option `tags`: the tags of all the events. A new request or task keeps them.
+- The option `scrub_allow`: key names that the scrubber does not filter. The rules for the values, for example for a card number or a token with a known form, still apply. `scrub_fields` wins over it.
+- The scrubber removes a private key in the PEM form from free text.
+- The environment variables `MOTHTRAP_ENABLED` and `MOTHTRAP_DEBUG`. An argument of `init()` wins over them.
+- The context `exception` has the small fields of an exception: `code`, `errno`, `syscall`, `status`, `statusCode`, `status_code`, `sqlstate` and `pgcode`. It takes numbers, booleans and texts of 64 characters or less, and it runs no code of your class.
+- The option `send_exception_properties` adds the other fields of an exception to this context. It is off by default. It never sends a field with one of these words: `config`, `request`, `req`, `response`, `resp`, `headers`, `body`, `content`, `doc`, `history`, `args` and `kwargs`. An example is `responseBody`. A plain `request_id` goes out.
+- The notes of an exception (`add_note()`) go out in `extra.notes`.
+- The values in `extra=` of a log call go out in `extra` of the event. If the scope has a value with the same name, the value of the log call gets the prefix `log_`.
+- The text of a log record with an exception goes out in `extra.log_message`.
+- `before_send` gets the log record of an event in `hint["log_record"]`.
+- If an event is larger than 1 MiB, the SDK removes these new values before the data that your code set.
+- With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
+- An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
+- The Celery integration, for Celery 5.3 and later. `init()` turns it on when the app imported Celery before. Each task has its own scope with the task name as the transaction, the tag `celery_task_id` and the context `job`. It never sends the arguments of a task.
+- A failed Celery task makes one event with `handled` false, also when `logging_event_level` is set. `Retry`, `Ignore`, `Reject` and the exceptions in `throws` make none. Before, an app without `logging_event_level` got no event.
+- A hard time limit and a lost child process of Celery make one event each.
+- A child process of Celery sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
+- An asyncio task that fails and that no code awaits makes one event, with the mechanism `asyncio` and `handled` false. The event has the global scope only, because Python tells about the task later. The option `asyncio_task_errors=False` turns it off. The SDK does not change the exception handler of the loop.
+- `bind_scope(function)` gives the current scope to a function that runs in another thread. An exception that ends the thread has this scope too.
+- `init()` logs one line if uWSGI runs with no threads, because no event can go out before the process stops.
+
+### Changed
+
+- With `logging_event_level`, the event of a failed asyncio task that no code awaits has `handled` false and no data of the current scope. Before, `handled` was true.
+- With `logging_event_level`, the event of a failed Celery task had `handled` true and the text of the log line. It now comes from the exception only, and a time limit or a lost child process groups by the task name. Thus Mothtrap can make a new issue for it.
+- In a Celery worker, the lines of `get_task_logger()` are now breadcrumbs or events, as the lines of other loggers are.
+- The ignore rules apply before `sample_rate`.
+- A field of the user that the protocol does not know, for example `plan`, goes out in `user.data`. Before, the SDK removed it.
+- A name, an email address and an IP address in these custom fields, for example `first_name`, need `send_user_name`, `send_user_email` and `send_user_ip`. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key. The rules read English and Spanish names, also with no separator (`phonenumber`, `dateofbirth`), and apply also with `scrub=False`.
+- A `user.data` that your code wrote obeys the same rules. Before, its `email`, `name`, `username`, `ip` and `ip_address` went out with no option.
+- The scrubber keeps the values of usual keys: `author`, `author_id`, `authors`, `token_count`, `session_minutes`, `country[code]`, `error.code`, `sort[key]`, `cache.key` and similar keys. Before, they became `[Filtered]`.
+- The scrubber filters more keys, as the PHP SDK does: `access_code`, `security_code`, `verification_code`, `recovery_code`, `passphrase`, `credential`, `encryption_key`, `license_key`, `clave`, `contraseña`, `passcode`, `card_number` with no `_`, keys with `cvc`, and keys that end with `pass`, for example `db_pass`. It also reads the words of `dbPass`, `cardNumber`, `PINs` and `otp2`.
+- The scrubber also filters `sID`, `pIN`, `oTP`, `x-sIg`, and a usual word with a secret word directly after it, for example `authorsecret`.
+- A text in `extra`, a context or a breadcrumb that is JSON gets the same key rules as a dict, and also the rules for the full text. Before, a number such as `{"pin": 1234}` stayed. If the scrubber filters a part of such a text, the text goes out as JSON with no spaces.
+- A number that starts with 0, 1 or 20 goes out. Before, the scrubber took about 1 of 10 such numbers, for example a time in milliseconds, for a card number.
+- In a message, a log line or another free text, the scrubber also filters the value of `password: value1` and of the headers `Authorization`, `Cookie`, `Set-Cookie` and `X-Api-Key`, the values of JSON inside JSON (`\"password\":\"x\"`) and the password of a URL with escaped slashes (`https:\/\/user:password@host`).
+- These rules can change the text of a message: the new key names, the new forms, and the numbers that now stay. Thus Mothtrap can make a new issue for such a message.
+- The message of `MaxRetriesExceededError` of Celery has no task arguments. Before, the arguments went out in the text. Mothtrap can make a new issue for this failure.
+
+### Fixed
+
+- The SDK cut a long text before the scrubber read it. A cut inside a URL with a password showed a part of the password.
+- The scrubber took the digits of about 1 of 500 UUIDs for a card number, and changed the UUID.
+- The SDK kept the `SoftTimeLimitExceeded` of Celery when it rose in a line of the SDK. Then the task ran until its hard limit.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

@@ -14,6 +14,7 @@ The global scope applies to all events of the process, in all threads.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import sys
 import threading
@@ -22,7 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import ContextDecorator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from mothtrap._collector import is_collecting
 
@@ -31,7 +32,11 @@ if TYPE_CHECKING:
 
 MAX_BREADCRUMBS = 100
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
 RequestFactory = Callable[[], "RequestInfo | None"]
+TransactionFactory = Callable[[], str | None]
 
 # The order of the isolation scopes and of the captured exceptions. With it, the
 # client knows if a request started after an exception object was captured.
@@ -66,6 +71,7 @@ class Scope:
         self.transaction: str | None = None
         self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory: RequestFactory | None = None
+        self.transaction_factory: TransactionFactory | None = None
         # The place in ``sequence`` of the isolation scope that this scope comes from.
         self.started = 0
         self._thread: int | None = None
@@ -82,6 +88,7 @@ class Scope:
         scope.transaction = self.transaction
         scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
         scope.request_factory = self.request_factory
+        scope.transaction_factory = self.transaction_factory
         scope.started = self.started
         return scope
 
@@ -131,6 +138,13 @@ class Scope:
         """Sets the function that reads the request data at capture time."""
         self.request_factory = factory
 
+    def set_transaction_factory(self, factory: TransactionFactory | None) -> None:
+        """Sets the function that finds the transaction at capture time.
+
+        The SDK calls it only when ``transaction`` is not set.
+        """
+        self.transaction_factory = factory
+
     def add_breadcrumb(self, breadcrumb: dict[str, Any]) -> None:
         self.breadcrumbs.append(breadcrumb)
 
@@ -148,6 +162,7 @@ class Scope:
         self.transaction = None
         self.breadcrumbs = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory = None
+        self.transaction_factory = None
 
     def _claim(self) -> Scope:
         self._thread, self._task = _owner()
@@ -174,7 +189,7 @@ def get_global_scope() -> Scope:
     return _global
 
 
-def _store(scope: Scope) -> Scope:
+def store_scope(scope: Scope) -> Scope:
     """Makes the scope the current one, except when that can crash the interpreter.
 
     In a collection, only code such as a ``__del__`` runs. Its change is lost, for
@@ -196,16 +211,16 @@ def get_current_scope() -> Scope:
     To change it, use the module functions (for example
     ``mothtrap.set_tag()``) or ``new_scope()``.
     """
-    return _current.get() or _store(Scope()._claim())
+    return _current.get() or store_scope(Scope()._claim())
 
 
 def writable_scope() -> Scope:
     """The current scope, or a copy of it when another thread or task owns it."""
     scope = _current.get()
     if scope is None:
-        return _store(Scope()._claim())
+        return store_scope(Scope()._claim())
     if not scope._is_owned():
-        return _store(scope.copy()._claim())
+        return store_scope(scope.copy()._claim())
     return scope
 
 
@@ -275,13 +290,51 @@ def isolation_scope() -> _Block:
     The new scope is a copy of the current scope with no breadcrumbs, no user
     and no request. The framework integrations use it for each request.
     """
-    return _Block(_isolated)
+    return _Block(lambda: isolated_copy(get_current_scope()))
 
 
-def _isolated() -> Scope:
-    scope = get_current_scope().copy()
+def bind_scope(function: Callable[P, T]) -> Callable[P, T]:
+    """Gives the current scope to a function that runs in another thread.
+
+    A new thread starts with an empty scope. ``bind_scope()`` copies the scope when you
+    call it. Each run of the function changes its own copy only. An asyncio task does not
+    need it. An ``async def`` function and a generator cannot use it.
+    """
+    bound = read_scope().copy()
+
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        scope = bound.copy()._claim()
+        with use_scope(scope):
+            return function(*args, **kwargs)
+
+    return run
+
+
+_RUN_CODE = getattr(bind_scope(repr), "__code__", None)
+
+
+def bound_scope(error: BaseException) -> Scope | None:
+    """Internal. The scope of the function of ``bind_scope()`` that raised the exception.
+
+    Python tells about the exception of a thread after the function ended. The frames of
+    the exception still have the scope, so no other place must keep it.
+    """
+    found: Scope | None = None
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code is _RUN_CODE:
+            found = trace.tb_frame.f_locals.get("scope")
+        trace = trace.tb_next
+    return found
+
+
+def isolated_copy(scope: Scope) -> Scope:
+    """A copy with no breadcrumbs, no user and no request, for a new unit of work."""
+    scope = scope.copy()
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
+    scope.transaction_factory = None
     scope.started = next(sequence)
     return scope._claim()

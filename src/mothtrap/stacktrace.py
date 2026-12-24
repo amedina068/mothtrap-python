@@ -15,6 +15,7 @@ import traceback
 from types import FrameType, TracebackType
 from typing import Any
 
+from mothtrap import _logger
 from mothtrap.options import Options
 from mothtrap.serializer import cut, serialize
 
@@ -28,6 +29,8 @@ def _library_paths() -> tuple[str, ...]:
     for name in ("stdlib", "platstdlib"):
         try:
             value = sysconfig.get_paths().get(name)
+        except _logger.time_limits:
+            raise
         except Exception:
             value = None
         if value:
@@ -151,6 +154,8 @@ class StacktraceBuilder:
             return {}
         try:
             lines = linecache.getlines(path, module_globals)
+        except _logger.time_limits:
+            raise
         except Exception:
             return {}
         if not lines or lineno > len(lines):
@@ -185,6 +190,8 @@ class StacktraceBuilder:
         out: dict[str, Any] = {}
         try:
             items = list(frame.f_locals.items())
+        except _logger.time_limits:
+            raise
         except Exception:
             return out
         for count, (name, value) in enumerate(items):
@@ -213,6 +220,8 @@ def function_name(frame: FrameType) -> str:
                 # Not isinstance(): it loads a lazy object of Django.
                 cls = owner if issubclass(type(owner), type) else type(owner)
                 return f"{cls.__name__}.{name}"
+    except _logger.time_limits:
+        raise
     except Exception:
         pass
     return name

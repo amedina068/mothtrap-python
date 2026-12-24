@@ -58,6 +58,13 @@ def end_work(old: weakref.ref[Work] | None) -> None:
     _marks.restore(old)
 
 
+# The soft time limit of a Celery task. The Celery integration sets it. A signal handler
+# raises it at a random line, also at a line of the SDK. If the SDK keeps it, the task
+# runs until its hard limit. An "except" with this tuple needs no call, so it also works
+# near the recursion limit.
+time_limits: tuple[type[Exception], ...] = ()
+
+
 class SdkLogger:
     """Logs the problems of the SDK itself.
 
@@ -102,6 +109,8 @@ class SdkLogger:
         """Logs an exception that the SDK caught. The ``str()`` of it can fail."""
         try:
             text = str(error)
+        except time_limits:
+            raise
         except Exception:
             text = type(error).__name__
         self.error(f"{what} failed: {text}")
@@ -109,6 +118,12 @@ class SdkLogger:
     def debug(self, message: str) -> None:
         if self._debug:
             self._write(logging.DEBUG, message)
+
+    def lost(self, cause: str, count: int = 1) -> None:
+        """Tells in the debug log why an event did not go out. It has no data of the event."""
+        if self._debug:
+            events = "1 event" if count == 1 else f"{count} events"
+            self.debug(f"The SDK did not send {events}. The cause is {cause}.")
 
     def _write(self, level: int, message: str) -> None:
         for secret in self._secrets:
@@ -121,6 +136,8 @@ class SdkLogger:
                 self._writer(text)
             else:
                 _log.log(level, text)
+        except time_limits:
+            raise
         except Exception:
             # The logger of the app failed. The SDK never throws into the app.
             pass

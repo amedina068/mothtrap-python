@@ -20,7 +20,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from mothtrap import _request
+from mothtrap import _logger, _request
 from mothtrap.options import Options
 from mothtrap.scope import isolation_scope, writable_scope
 
@@ -55,6 +55,8 @@ class MothtrapMiddleware:
             transaction = _transaction(request)
             if transaction:
                 writable_scope().set_transaction(transaction)
+        except _logger.time_limits:
+            raise
         except Exception:
             pass
 
@@ -75,6 +77,8 @@ def is_client_error(exception: BaseException) -> bool:
             exception,
             (Http404, PermissionDenied, SuspiciousOperation, BadRequest, MultiPartParserError),
         )
+    except _logger.time_limits:
+        raise
     except Exception:
         return False
 
@@ -115,6 +119,8 @@ def _url(request: Any, meta: dict[str, Any]) -> str:
     path = str(getattr(request, "path", "/") or "/")
     try:
         return str(request.build_absolute_uri(path))
+    except _logger.time_limits:
+        raise
     except Exception:
         # get_host() refuses a host that is not in ALLOWED_HOSTS.
         scheme = "https" if meta.get("wsgi.url_scheme") == "https" else "http"
@@ -125,6 +131,8 @@ def _url(request: Any, meta: dict[str, Any]) -> str:
 def _body(request: Any, limit: int) -> bytes | None:
     try:
         return bytes(request.body[:limit])
+    except _logger.time_limits:
+        raise
     except Exception:
         # The app read the stream already, or the body is too large for Django.
         return None
@@ -147,6 +155,8 @@ def _user(request: Any, options: Options) -> dict[str, Any] | None:
             if _is_loaded(user, field):
                 out["username"] = str(get_username())
         return out
+    except _logger.time_limits:
+        raise
     except Exception:
         return None
 

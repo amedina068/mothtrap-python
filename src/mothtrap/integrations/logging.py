@@ -24,7 +24,10 @@ import logging
 import sys
 from typing import Any
 
+from mothtrap import _logger
 from mothtrap._logger import LOGGER_NAME, is_busy
+from mothtrap.event import record_text
+from mothtrap.scope import Scope
 from mothtrap.serializer import cut, in_budget, safe_str, serialize
 
 # The handler that init() connects to all the loggers.
@@ -33,6 +36,8 @@ _handler: MothtrapHandler | None = None
 # can be in the wrapper while uninstall() runs.
 _call_handlers: Any = logging.Logger.callHandlers
 _wrapped = False
+# True when a failed asyncio task that nobody awaits makes an event.
+_task_errors = False
 
 # What the SDK already made from a record. The attribute is on the record, so a
 # record that reaches two handlers of the SDK does not count two times.
@@ -64,6 +69,8 @@ class MothtrapHandler(logging.Handler):
         """Calls ``emit()`` with no lock, so a thread never waits for another one."""
         try:
             found = self.filter(record)
+        except _logger.time_limits:
+            raise
         except Exception:
             return False
         if not found:
@@ -76,10 +83,11 @@ class MothtrapHandler(logging.Handler):
             if is_busy() or record.name.split(".", 1)[0] == LOGGER_NAME:
                 return
             level = record.levelno
-            if (
+            if (_task_errors and _is_task_failure(record)) or (
                 self.event_level is not None
                 and level >= self.event_level
                 and not _is_django_client_error(record)
+                and not _is_celery_failure(record)
             ):
                 result = _EVENT
             elif self.breadcrumb_level is not None and level >= self.breadcrumb_level:
@@ -93,17 +101,25 @@ class MothtrapHandler(logging.Handler):
             client = get_client()
             if client is None:
                 return
+            if client.rules.loggers and client.rules.ignores_logger(record.name):
+                error = _error(record)
+                # A framework logs the exception after the SDK captured it.
+                if result == _EVENT and not (error is not None and client.was_captured(error)):
+                    client.logger.lost("the option ignore_loggers")
+                return
             setattr(record, _RESULT, result)
             if result == _EVENT:
                 self._capture(client, record)
             else:
                 client.add_breadcrumb(
-                    _formatted(record),
+                    record_text(record),
                     cut(record.name, 64),
                     type="error" if level >= logging.ERROR else "default",
                     level=level,
                     timestamp=record.created,
                 )
+        except _logger.time_limits:
+            raise
         except Exception:
             # The SDK never throws into the app, also not from a log call.
             pass
@@ -118,18 +134,44 @@ class MothtrapHandler(logging.Handler):
         fields = functools.partial(_fields, record)
         if error is None:
             fields = functools.partial(_message_fields, client, record)
-            client.capture_message("", record.levelno, fields=fields)
+            client.capture_message("", record.levelno, fields=fields, record=record)
+        elif _task_errors and _is_task_failure(record):
+            # Python logs it when it removes the task. This can occur in another request,
+            # so the event does not get the data of the current scope.
+            client.capture_exception(
+                error,
+                level=record.levelno,
+                mechanism={"type": "asyncio", "handled": False},
+                fields=fields,
+                record=record,
+                scope=Scope(),
+            )
         elif not client.was_captured(error):
             client.capture_exception(
                 error,
                 level=record.levelno,
                 mechanism={"type": "logging", "handled": True},
                 fields=fields,
+                record=record,
             )
 
 
 def _error(record: logging.LogRecord) -> BaseException | None:
     return record.exc_info[1] if record.exc_info else None
+
+
+def _is_task_failure(record: logging.LogRecord) -> bool:
+    """True for the line about an asyncio task that failed and that no code awaited.
+
+    The SDK reads this line, and does not touch the exception handler of the loop. If the
+    app has its own handler, Python writes no line and the app decides what to do.
+    """
+    return (
+        record.name == "asyncio"
+        and isinstance(record.msg, str)
+        and record.msg.startswith("Task exception was never retrieved")
+        and _error(record) is not None
+    )
 
 
 def _is_django_client_error(record: logging.LogRecord) -> bool:
@@ -147,9 +189,15 @@ def _is_django_client_error(record: logging.LogRecord) -> bool:
     return integration is not None and bool(integration.is_client_error(error))
 
 
+def _is_celery_failure(record: logging.LogRecord) -> bool:
+    """True for a line of Celery about a failed task. The Celery integration sends it."""
+    integration = sys.modules.get("mothtrap.integrations.celery")
+    return integration is not None and bool(integration.is_failure_record(record))
+
+
 def _fields(record: logging.LogRecord) -> dict[str, Any]:
     """The fields that the event gets from the record. It runs in the repr() budget."""
-    message: dict[str, Any] = {"formatted": cut(in_budget(_formatted, record), 8192)}
+    message: dict[str, Any] = {"formatted": cut(in_budget(record_text, record), 8192)}
     params = _params(record)
     if params:
         template = record.msg if isinstance(record.msg, str) else in_budget(safe_str, record.msg)
@@ -177,17 +225,11 @@ def _params(record: logging.LogRecord) -> list[Any]:
     return [args]
 
 
-def _formatted(record: logging.LogRecord) -> str:
-    try:
-        return record.getMessage()
-    except Exception:
-        return safe_str(record.msg)
-
-
 def _reaches_root(logger: Any) -> bool:
     while logger is not None and logger.parent is not None:
         if not logger.propagate:
-            return False
+            integration = sys.modules.get("mothtrap.integrations.celery")
+            return integration is not None and bool(integration.is_task_logger(logger.name))
         logger = logger.parent
     # A logger that the app made by hand has no parent and is not the root logger.
     return logger is logging.root
@@ -203,6 +245,8 @@ def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
             try:
                 if _reaches_root(self):
                     handler.handle(record)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
 
@@ -213,18 +257,24 @@ def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
 _wrapper.__code__ = _wrapper.__code__.replace(co_filename=logging.__file__)
 
 
-def install(breadcrumb_level: int | None, event_level: int | None) -> bool:
+def install(
+    breadcrumb_level: int | None, event_level: int | None, task_errors: bool = False
+) -> bool:
     """Reads the records of all the loggers. Returns False when both levels are None."""
-    global _handler, _call_handlers, _wrapped
-    if breadcrumb_level is None and event_level is None:
+    global _handler, _call_handlers, _wrapped, _task_errors
+    is_on = breadcrumb_level is not None or event_level is not None
+    if not is_on and not task_errors:
         uninstall()
         return False
+    _task_errors = task_errors
     _handler = MothtrapHandler(breadcrumb_level=breadcrumb_level, event_level=event_level)
+    if task_errors:
+        _handler.setLevel(min(_handler.level, logging.ERROR))
     if not _wrapped:
         _wrapped = True
         _call_handlers = logging.Logger.callHandlers
         logging.Logger.callHandlers = _wrapper  # type: ignore[method-assign]
-    return True
+    return is_on
 
 
 def uninstall() -> None:
@@ -233,8 +283,9 @@ def uninstall() -> None:
     If other code wrapped the function after the SDK, the wrapper stays and only
     calls the function of ``logging``.
     """
-    global _handler, _wrapped
+    global _handler, _wrapped, _task_errors
     _handler = None
+    _task_errors = False
     if logging.Logger.callHandlers is _wrapper:
         logging.Logger.callHandlers = _call_handlers  # type: ignore[method-assign]
         _wrapped = False

@@ -8,18 +8,22 @@ from __future__ import annotations
 
 import atexit
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
-from mothtrap import _fork
+from mothtrap import _fork, _logger
 from mothtrap.client import Client
 from mothtrap.options import (
     MAX_QUEUE_BYTES,
     OUTAGE_PAUSE_SECONDS,
+    UNSET,
     BeforeBreadcrumb,
     BeforeSend,
+    ExceptionRule,
+    Patterns,
     RequestBodyPolicy,
     build_options,
 )
@@ -52,7 +56,7 @@ def init(
     url: str | None = None,
     key: str | None = None,
     *,
-    enabled: bool | str = True,
+    enabled: bool | str | None = UNSET,
     environment: str | None = None,
     release: str | None = None,
     dist: str | None = None,
@@ -60,11 +64,17 @@ def init(
     sample_rate: float = 1.0,
     before_send: BeforeSend | None = None,
     before_breadcrumb: BeforeBreadcrumb | None = None,
-    ignore_exceptions: Iterable[type[BaseException] | str] = (),
+    ignore_exceptions: Iterable[ExceptionRule] | ExceptionRule = (),
+    ignore_messages: Patterns = (),
+    ignore_transactions: Patterns = (),
+    ignore_loggers: Patterns = (),
+    min_level: str | int | None = None,
+    tags: Mapping[str, object] | None = None,
     max_breadcrumbs: int = 50,
     send_user_email: bool = False,
     send_user_name: bool = False,
     send_user_ip: bool = False,
+    send_exception_properties: bool = False,
     in_app_include: Iterable[str] | str = (),
     in_app_exclude: Iterable[str] | str = (),
     project_root: str | None = None,
@@ -75,6 +85,7 @@ def init(
     request_headers: Iterable[str] | str = (),
     scrub: bool = True,
     scrub_fields: Iterable[str] | str = (),
+    scrub_allow: Iterable[str] | str = (),
     timeout: float = 5.0,
     max_retries: int = 3,
     max_retry_wait: float = 10.0,
@@ -86,7 +97,8 @@ def init(
     register_error_handlers: bool = True,
     logging_breadcrumb_level: int | None = logging.INFO,
     logging_event_level: int | None = None,
-    debug: bool = False,
+    asyncio_task_errors: bool = True,
+    debug: bool | str | None = None,
     logger: Callable[[str], None] | None = None,
     transport: Transport | None = None,
 ) -> Client:
@@ -108,11 +120,17 @@ def init(
         sample_rate=sample_rate,
         before_send=before_send,
         before_breadcrumb=before_breadcrumb,
-        ignore_exceptions=tuple(ignore_exceptions),
+        ignore_exceptions=ignore_exceptions,
+        ignore_messages=ignore_messages,
+        ignore_transactions=ignore_transactions,
+        ignore_loggers=ignore_loggers,
+        min_level=min_level,
+        tags=tags,
         max_breadcrumbs=max_breadcrumbs,
         send_user_email=send_user_email,
         send_user_name=send_user_name,
         send_user_ip=send_user_ip,
+        send_exception_properties=send_exception_properties,
         in_app_include=in_app_include,
         in_app_exclude=in_app_exclude,
         project_root=project_root,
@@ -123,6 +141,7 @@ def init(
         request_headers=request_headers,
         scrub=scrub,
         scrub_fields=scrub_fields,
+        scrub_allow=scrub_allow,
         timeout=timeout,
         max_retries=max_retries,
         max_retry_wait=max_retry_wait,
@@ -134,6 +153,7 @@ def init(
         register_error_handlers=register_error_handlers,
         logging_breadcrumb_level=logging_breadcrumb_level,
         logging_event_level=logging_event_level,
+        asyncio_task_errors=asyncio_task_errors,
         debug=debug,
         logger=logger,
         transport=transport,
@@ -161,13 +181,47 @@ def init(
         client.add_integration("threading")
     else:
         excepthook.uninstall()
-    if logging_integration.install(options.logging_breadcrumb_level, options.logging_event_level):
+    task_errors = options.register_error_handlers and options.asyncio_task_errors
+    if logging_integration.install(
+        options.logging_breadcrumb_level, options.logging_event_level, task_errors
+    ):
         client.add_integration("logging")
+    if task_errors:
+        client.add_integration("asyncio")
+    celery = sys.modules.get("mothtrap.integrations.celery")
+    if (options.register_error_handlers and "celery" in sys.modules) or (
+        celery is not None and celery.is_explicit()
+    ):
+        try:
+            from mothtrap.integrations import celery as celery_integration
+
+            celery_integration.connect(client)
+        except _logger.time_limits:
+            raise
+        except Exception as error:
+            client.logger.failure("The Celery integration", error)
     try:
         multiprocessing_integration.connect()
+    except _logger.time_limits:
+        raise
     except Exception as error:
         client.logger.failure("The multiprocessing integration", error)
+    _warn_uwsgi(client)
     return client
+
+
+def _warn_uwsgi(client: Client) -> None:
+    """An old uWSGI runs no threads by default, and the SDK sends from a thread."""
+    uwsgi = sys.modules.get("uwsgi")
+    if uwsgi is None or getattr(uwsgi, "has_threads", True) or not client.is_enabled():
+        return
+    monkey = sys.modules.get("gevent.monkey")
+    if monkey is not None and monkey.is_module_patched("threading"):
+        return
+    client.logger.error(
+        "uWSGI runs with no threads. The SDK can send no event until the process stops. "
+        "Add enable-threads = true to the configuration of uWSGI."
+    )
 
 
 def get_client() -> Client | None:
@@ -221,7 +275,9 @@ def capture_exception(
         return None
     try:
         return client.capture_exception(error, level=level, mechanism=mechanism)
-    except Exception:  # The app is near the recursion limit.
+    except _logger.time_limits:
+        raise
+    except Exception:  # For example, the app is near the recursion limit.
         return None
 
 
@@ -236,6 +292,8 @@ def capture_message(
         return None
     try:
         return client.capture_message(message, level, params)
+    except _logger.time_limits:
+        raise
     except Exception:
         return None
 
@@ -247,6 +305,8 @@ def capture_event(event: dict[str, Any]) -> str | None:
         return None
     try:
         return client.capture_event(event)
+    except _logger.time_limits:
+        raise
     except Exception:
         return None
 
@@ -265,6 +325,8 @@ def add_breadcrumb(
         return
     try:
         client.add_breadcrumb(message, category, type=type, level=level, data=data)
+    except _logger.time_limits:
+        raise
     except Exception:
         pass
 
@@ -275,9 +337,13 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
         return
     try:
         change(writable_scope())
+    except _logger.time_limits:
+        raise
     except Exception as failure:
         try:
             client.logger.failure("The change of the scope", failure)
+        except _logger.time_limits:
+            raise
         except Exception:
             pass
 

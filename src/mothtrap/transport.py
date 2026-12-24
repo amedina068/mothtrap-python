@@ -70,6 +70,7 @@ WORKER_MAX_SECONDS = 5.0
 # After this time, a start of the background thread that did not end counts as failed.
 THREAD_START_SECONDS = 5.0
 
+
 _TURN_OFF_STATUSES = frozenset((401, 403, 404, 405))
 _RETRY_STATUSES = frozenset((408, 500, 502, 503, 504))
 
@@ -112,6 +113,8 @@ class SendState:
         self._blocks: dict[str, float] = {}
         self._pause_until: float | None = None
         self.dropped: dict[str, int] = {}
+        # The status and the code of the answer that turned the client off.
+        self.refusal: str | None = None
         # Why the last send failed, for the log line at the exit.
         self.cause: str | None = None
         # True after the start of a close. Then the worker writes one line at its
@@ -155,6 +158,11 @@ class SendState:
         with self._lock:
             self._disabled_reason = reason
             self._disabled_until = time.monotonic() + seconds
+
+    def refusal_cause(self) -> str:
+        """The cause for the debug log after an answer that turns the client off."""
+        answer = self.refusal or self._disabled_reason or "an error"
+        return f"that the server refused the key or the URL with {answer}"
 
     def block(self, types: list[str], seconds: float) -> None:
         """Blocks item types for a time. An empty list blocks all types."""
@@ -276,6 +284,7 @@ class HttpTransport:
             for item in items:
                 if self.state.is_blocked(item["type"]):
                     self.state.count_dropped(item["type"])
+                    self._logger.lost("a rate limit")
                 else:
                     ready.append(item)
             results: list[SendResult] = []
@@ -292,6 +301,9 @@ class HttpTransport:
         if self.state.disabled_reason() is not None or self.state.is_paused():
             for item in items:
                 self.state.count_dropped(item["type"])
+            paused = self.state.is_paused()
+            cause = "an outage pause" if paused else self.state.refusal_cause()
+            self._logger.lost(cause, len(items))
             return []
         # The first send after an outage pause is the probe. It has no retry.
         max_retries = 0 if self.state.needs_probe() else self._max_retries
@@ -395,12 +407,14 @@ class HttpTransport:
 
             if status in _TURN_OFF_STATUSES:
                 self.state.disable(code or str(status))
+                self.state.refusal = _status(status, code)
                 self._logger.error(_turn_off_message(status, code, message))
                 return [result]
 
             detail = "" if code or data is not None else " with a body that is not JSON"
             self._logger.error(
-                f"The server answered {_status(status, code)}{detail}. The SDK dropped the batch."
+                f"The server answered {_status(status, code)}{detail}. The SDK dropped the batch.",
+                repeat=self._logger.debug_enabled,
             )
             return [result]
 
@@ -778,6 +792,7 @@ class BackgroundWorker:
                     # never sends old items after the pause.
                     self._state.count_dropped(str(message[1].get("type")))
                     self._release(1, message[2])
+                    self._logger.lost("an outage pause")
                     continue
                 if not batch:
                     first = time.monotonic()

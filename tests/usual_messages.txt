@@ -1,0 +1,146 @@
+Unexpected token < in JSON at position 0
+Unexpected token '<', "<!DOCTYPE "... is not valid JSON
+Unexpected token: punc (})
+Unexpected token: operator (>)
+SyntaxError: Unexpected token: name «foo», expected: punc «,»
+Cannot read properties of undefined (reading 'token')
+Cannot read properties of null (reading 'session')
+Cannot destructure property 'token' of 'undefined' as it is undefined.
+invalid password
+session expired: retry
+Session expired: please sign in again
+Invalid token: expired
+Invalid token: jwt malformed
+Invalid token: signature mismatch
+invalid csrf token
+Token: invalid
+token: expected string, received undefined
+password: String must contain at least 8 character(s)
+password: Required
+password: too short, email: Invalid
+ValidationError: User validation failed: password: Path `password` is required.
+User validation failed: password: Path `password` is required., email: Path `email` is required.
+[ { "code": "too_small", "path": [ "password" ], "message": "Too short" } ]
+{"password":["The password field is required."]}
+{"errors":{"password":"is too short"}}
+"password" is not allowed to be empty
+"password" length must be at least 8 characters long
+"token" is required
+Missing required environment variable: API_KEY
+Missing env var: SESSION_SECRET, DB_PASS
+Missing credentials: need apiKey
+Error: OPENAI_API_KEY: missing
+Incorrect API key provided: sk-abc***def. You can find your API key at https://x.test/account.
+Invalid API Key: rate limit
+auth: user not found
+auth: timeout after 5000ms
+Auth: OK
+auth/user-not-found
+Firebase: Error (auth/invalid-credential).
+Firebase: The password is invalid (auth/wrong-password).
+authentication failed: password mismatch
+password authentication failed for user "postgres"
+Authentication failed: invalid user
+Authorization: missing
+Authorization header: missing
+session: not found
+session: 42 expired
+session store: connection lost
+session_id: null
+connect ECONNREFUSED 127.0.0.1:6379
+code: ECONNREFUSED
+{ code: 'ECONNREFUSED', errno: -111, syscall: 'connect' }
+key: value
+Duplicate entry 'x' for key 'users.email'
+E11000 duplicate key error collection: app.users index: email_1 dup key: { email: "a@b.co" }
+E11000 duplicate key error collection: app.sessions index: token_1 dup key: { token: "abc" }
+duplicate key value violates unique constraint "tokens_token_key"
+Key (id)=(5) already exists.
+Key (session_id)=(5) is not present in table "sessions".
+insert into "users" ("password", "token") values ($1, $2) - null value in column "password"
+select * from sessions where token = $1 and expires > $2
+select * from users where password = ? limit 1
+UPDATE users SET password = $1 WHERE id = $2
+Unknown column 'token' in 'field list'
+SQLITE_CONSTRAINT: UNIQUE constraint failed: users.token
+Can't find variable: token
+token is not defined
+ReferenceError: session is not defined
+getaddrinfo ENOTFOUND auth.example.com
+connect ETIMEDOUT auth.example.com:443
+GET https://auth.example.com/token 401 (Unauthorized)
+POST /auth/session: 500
+/auth/login: 401
+/api/token: 404 Not Found
+Request failed: GET /session: timeout
+https://a.test/login?next=/x&code=5
+https://a.test/items?key=price&sort=asc
+Failed to fetch dynamically imported module: https://a.test/assets/Auth-B1x.js
+Error at Session: connect
+class Token: missing method
+Property 'token' does not exist on type 'Session'
+Expected token: got EOF
+CSRF token: mismatch
+csrf: invalid
+JsonWebTokenError: invalid signature
+jwt: expired at 2026-12-24
+TokenError: Bad Request
+OAuth: redirect_uri mismatch
+OAuth2 error: invalid_grant
+oauth_callback: state mismatch
+invalid_grant: Bad Request
+cookie: too large
+Cookie: blocked by SameSite
+Set-Cookie: header too long
+sid: missing
+pin: wrong length
+otp: expired
+signature: does not match
+Signature verification failed: key id 5
+secret: not configured
+Secret manager: access denied
+Access key: not found
+access_token: expired
+refresh token: invalid
+Token refresh: failed with 401
+token_type: bearer
+tokens used: 1500
+total tokens: 1500
+max_tokens: 4096
+This model's maximum context length is 8192 tokens. max_tokens: 9000
+{"max_tokens":4096,"temperature":1}
+{"usage":{"prompt_tokens":5,"total_tokens":9}}
+prompt_tokens=5 completion_tokens=7
+"grant_type=authorization_code"
+authenticated: false
+isAuthenticated: false, session: undefined
+pass: 5, fail: 2
+Tests pass: 5
+bypass: on
+compass: north
+author: Ana
+passport: strategy "local" not found
+DSN: invalid
+credentials: include
+Credentials: same-origin
+signature=invalid
+user password: wrong
+Login error: password=empty
+[auth] token: refresh in 5m
+[session] error: closed
+session: { id: 5, user: 'ana' }
+Zod: token: Expected string
+AxiosError: Request failed with status code 401
+Hydration failed: session
+PrismaClientKnownRequestError: Unique constraint failed on the fields: (`token`)
+ERR_INVALID_ARG_TYPE: The "password" argument must be of type string. Received undefined
+The "key" argument must be of type string or an instance of Buffer
+TypeError: Invalid key length: 5
+timeout of 5000ms exceeded
+order 2045123412341234 failed
+at 1766551234567
+CARD declined: 4242
+card number: invalid
+security code: incorrect
+Your card's security code is incorrect.
+access code: wrong

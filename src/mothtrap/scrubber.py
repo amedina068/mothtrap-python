@@ -4,12 +4,14 @@ The key rules are the default PII rules of the Mothtrap server
 (docs/event-model.md, "PII rules"), so the SDK and the server agree. The
 rules are the same as the rules of mothtrap-php:
 
-- The value of a sensitive key becomes [Filtered]. The key stays.
-- A card number that passes the Luhn check becomes [Filtered].
+- The value of a sensitive key becomes [Filtered]. The key stays. The option
+  scrub_fields adds words, and scrub_allow gives keys that these rules do not filter.
+- A card number that passes the Luhn check becomes [Filtered]. It never starts with 0, 1
+  or 20.
 - A sensitive query parameter in a URL becomes key=[Filtered].
 - Value patterns in free text: an email address, a bearer token, a JSON Web
-  Token, a Mothtrap key, a bcrypt or Argon2 hash, the password of a URL, and
-  key=value with a sensitive key.
+  Token, a Mothtrap key, a private key, a bcrypt or Argon2 hash, the password of
+  a URL, and key=value, "key": "value" and "password: value" with a sensitive key.
 - The API keys of common services that have a fixed prefix. Only this SDK has
   this rule.
 - A part of a URL path that looks like a token.
@@ -28,9 +30,11 @@ from __future__ import annotations
 import functools
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import unquote_plus
+
+from mothtrap.serializer import CUT_MARGIN, CutText, cut
 
 FILTERED = "[Filtered]"
 
@@ -59,15 +63,76 @@ DEFAULT_WORDS = (
 )
 
 # More words of the SDK. A key that contains one of them is sensitive.
-SDK_WORDS = ("signature", "jwt", "bearer", "sessid", "dsn")
+SDK_WORDS = (
+    "signature",
+    "jwt",
+    "bearer",
+    "sessid",
+    "dsn",
+    "credential",
+    "contrase",
+    "cvc",
+)
+
+# Two words that are a secret together, with "_" between them or not.
+_TWO_WORDS = re.compile(
+    r"pass(?:code|phrase)|(?<![a-z])pass_(?:code|phrase|word)|access_?(?:code|key)"
+    r"|(?:private|encryption|license)_?key|(?:security|verification|recovery|otp)_?code"
+    r"|(?<![a-z])cc_?number|card_?number|credit_?card"
+)
+
+# Usual words that contain a word of the rules: "author", but not "authorize", and a
+# number of tokens or of session minutes. The other parts of the key still obey the
+# rules, for example "author_token".
+_NORMAL_WORDS = re.compile(
+    r"author(?!i[sz])(?:(?:s|ed|ing|ity|ship)(?![a-z]))?"
+    r"|(?:token|session)s?_?(?:count|limit|lifetime|minutes|seconds)(?=\]|\Z)"
+)
+# The letters that follow "author" with nothing between them, as in "authorspin".
+_GLUED = re.compile(r"author([a-z]+)")
 
 # Short words. They match only a whole part of the key. The parts are split
-# at "_", ".", "[" and "]". So "otp_code" matches and "footprint" does not.
+# at "_", ".", "[" and "]", with no number at the end. So "otp_code" and "pin2" match,
+# and "footprint" does not.
 PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
+
+# Short words that match only the last part. So "db_pass" matches and "pass_rate"
+# does not. "boarding_pass" does not match.
+LAST_PART_WORDS = frozenset(("pass", "dbpass"))
 
 # Very common words. They match only the whole key or its last part after
 # "." or "[". So "user[code]" matches and "status_code" does not.
-KEY_WORDS = frozenset(("code", "key"))
+KEY_WORDS = frozenset(("code", "key", "clave"))
+
+# The rules above do not read these forms. Next to a usual word, they are a secret in all
+# cases: "author" explains only itself.
+_PLURALS = frozenset(word + "s" for word in PART_WORDS)
+_SHORT_WORDS = (*PART_WORDS, *LAST_PART_WORDS, *KEY_WORDS)
+
+# With one of these words before it, a word of KEY_WORDS is not sensitive, for example
+# "country[code]", "sort.key", and "code" inside "errors".
+_NORMAL_PARENTS = {
+    "code": frozenset(
+        (
+            "country",
+            "countries",
+            "currency",
+            "currencies",
+            "postal",
+            "zip",
+            "error",
+            "errors",
+            "status",
+            "exception",
+        )
+    ),
+    "key": frozenset(("sort", "cache")),
+}
+
+# What the scrubber does with the value of a key. SPARED is a key that has a word of the
+# rules, but that is a usual word or a name of scrub_allow. The rules for the values
+# apply to it in all cases.
+NORMAL, SENSITIVE, SPARED = range(3)
 
 _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # A Mothtrap key: mts_ and mtp_, or rbs_ and rbp_ from before the rename.
@@ -124,6 +189,8 @@ _SCHEME = (
 )
 _SCHEME_START = re.compile(r"\b[a-z]", re.IGNORECASE)
 _USER_INFO = re.compile(r"(://[^\s/:@]*:)[^\s/@]+@")
+# The same in a JSON text, which can have a backslash before each "/".
+_ESCAPED_USER_INFO = re.compile(r"(?<=[A-Za-z0-9+.\-])(:\\+/\\+/[^\s/:@\"]*:)[^\s/@]+@")
 
 _EMAIL_LOCAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
 _EMAIL_DOMAIN = re.compile(r"@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
@@ -140,77 +207,230 @@ _KEY_VALUE = re.compile(
     r"""(?:(\s*[=:]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(=)([^\s&,;'"()<>{}\[\]]+))"""
 )
 
+# The same with a value that has no end, because the text was cut.
+_OPEN_VALUE = re.compile(
+    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1"""
+    r"""\s*[=:]\s*("(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)\Z"""
+)
+
+# "key": "value" of a JSON text that is a string of another JSON text. Each quote has one
+# or more backslashes before it.
+_ESCAPED_KEY = re.compile(r"""(?<!\\)(\\+)"([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1"\s*:\s*\1\"""")
+
+# These words end the name in "password: value". A name such as "code" or "session" is
+# also a usual word of a sentence before ":".
+_STRONG_WORDS = (
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_key",
+    "private_key",
+    "encryption_key",
+    "credential",
+    "credentials",
+)
+
+# The end of the key can be missing, because the text was cut.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+    r".*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)",
+    re.DOTALL,
+)
+# A header in a text. The scheme of "Authorization" is not a secret. A cookie has pairs.
+_HEADER = re.compile(
+    r"(?<![A-Za-z0-9_.\-\[\]])(?:"
+    r"(authorization)(:[ \t]*(?:(?:basic|bearer|token|apikey|negotiate|ntlm)[ \t]+)?)"
+    r"([^\s,;\"']+)"
+    r"|(x-api-key)(:[ \t]*)([^\s,;\"']+)"
+    r"|((?:set-)?cookie)(:[ \t]*)([^\s,;\"']+(?:;[ \t]*[^\s,;\"'=]+=[^\s,;\"']*)*))",
+    re.IGNORECASE,
+)
+# The place of a value in a query, for example ":name1" or "$1".
+_PLACEHOLDER = re.compile(r":[A-Za-z_][A-Za-z0-9_]*|\$[0-9]+")
+
+# A key, a string or a number of a JSON text with no spaces.
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*":?|-?[0-9][0-9.eE+\-]*')
+_BEARER = re.compile(r"\s*bearer\s+\S", re.IGNORECASE)
+
 _CARD = re.compile(r"[0-9](?:[ -]?[0-9]){12,18}")
+# No card number starts so. A time in milliseconds starts with 1, and a date with 20.
+_NO_CARD = ("0", "1", "20")
+_FIRST_NUMBER = re.compile(r"(?:20[0-9]{2}-[0-9]{2}-[0-9]{2}|[0-9]+)[ -]")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_UUID_IN_TEXT = re.compile(
+    r"(?<![0-9a-f])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![0-9a-f])", re.IGNORECASE
+)
 _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
+# _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
+_ACRONYMS = re.compile(r"(?<=[A-Z]{2})s(?![a-z])")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_LAST_WORD = re.compile(r"(?<![a-z])[a-z]+\Z")
 
 
 def normalize_key(key: str) -> str:
     return key.lower().replace("-", "_").replace(" ", "_")
 
 
+def split_key(key: str) -> str:
+    """The words of "dbPass" and of "DBPass" are "db_pass". "PINs" is the word "pin"."""
+    return normalize_key(_CAMEL.sub("_", _ACRONYMS.sub("", key)))
+
+
+def squash_key(key: str) -> str:
+    """The name with no upper case, no "-" and no "_"."""
+    return normalize_key(key).replace("_", "")
+
+
+def _is_normal_in(parent: str, name: str) -> bool:
+    """True for "code" in "paymentError", for example."""
+    words = _NORMAL_PARENTS.get(name)
+    last = _LAST_WORD.search(split_key(parent)) if words else None
+    return words is not None and last is not None and last.group() in words
+
+
 class Scrubber:
     """Applies the key rules and the text rules of the module docstring."""
 
-    def __init__(self, extra_words: Iterable[str] = ()) -> None:
-        extra = (normalize_key(word) for word in extra_words if word)
-        self._words = tuple(dict.fromkeys([*DEFAULT_WORDS, *SDK_WORDS, *extra]))
+    def __init__(self, extra_words: Iterable[str] = (), allow: Iterable[str] = ()) -> None:
+        self._extra = tuple(dict.fromkeys(normalize_key(word) for word in extra_words if word))
+        self._allowed = frozenset(squash_key(name) for name in allow)
+        names = "|".join(
+            f"(?<={re.escape(word).replace('_', '[_-]')})"
+            for word in (*_STRONG_WORDS, *self._extra)
+        )
+        self._colon = re.compile(
+            r"(?<![A-Za-z0-9_.\-\[\]])([A-Za-z_][A-Za-z0-9_.\-]*)"
+            rf"(?:{names})(:[ \t]*)([^\s,;\"'()<>{{}}\[\]]{{6,}})",
+            re.IGNORECASE,
+        )
+        # An app has the same keys in many events.
+        self._rule = functools.lru_cache(maxsize=2048)(self._find_rule)
         # The frames of one app have the same source lines in many events.
-        self.scrub_line = functools.lru_cache(maxsize=4096)(self.scrub_text)
+        self._line = functools.lru_cache(maxsize=4096)(self.scrub_text)
 
-    def is_sensitive(self, key: str) -> bool:
-        normal = normalize_key(key)
-        if any(word in normal for word in self._words):
-            return True
-        parts = [part for part in _KEY_PARTS.split(normal) if part]
-        if not parts:
-            return False
-        if PART_WORDS.intersection(parts):
-            return True
-        last = [part for part in _LAST_PARTS.split(normal) if part]
-        return bool(last) and last[-1] in KEY_WORDS
+    def is_sensitive(self, key: str, parent: str = "") -> bool:
+        """True when the value must not go out. ``parent`` is the key of the outer dict."""
+        return self.rule(key, parent) == SENSITIVE
 
-    def scrub(self, value: Any) -> Any:
+    def rule(self, key: str, parent: str = "") -> int:
+        found = self._rule(key)
+        if (
+            found == SENSITIVE
+            and parent
+            and key.lower() in _NORMAL_PARENTS
+            and _is_normal_in(parent, key.lower())
+            and not self._is_extra(key)
+        ):
+            return SPARED
+        return found
+
+    def _is_extra(self, key: str) -> bool:
+        forms = (normalize_key(key), split_key(key))
+        return any(word in form for word in self._extra for form in forms)
+
+    def _find_rule(self, key: str) -> int:
+        if self._is_extra(key):
+            return SENSITIVE
+        normal, split = normalize_key(key), split_key(key)
+        if not _has_sensitive_word(normal, split):
+            return NORMAL
+        if squash_key(key) in self._allowed:
+            return SPARED
+        glued = "".join(_GLUED.findall(split))
+        if any(word in glued for word in _SHORT_WORDS):
+            return SENSITIVE
+        # A usual word ends the part before it and starts the part after it.
+        normal, split = _NORMAL_WORDS.sub("_", normal), _NORMAL_WORDS.sub("_", split)
+        return SENSITIVE if _has_sensitive_word(normal, split, spare=True) else SPARED
+
+    def scrub_item(self, key: Any, item: Any, parent: str = "", deep: bool = True) -> Any:
+        """The value of a key. ``deep`` applies the text rules to the value of a normal key."""
+        rule = self.rule(key, parent) if isinstance(key, str) else NORMAL
+        if rule == SENSITIVE:
+            return FILTERED
+        name = key if isinstance(key, str) else parent
+        if rule == SPARED:
+            return self._scrub_spared(item, name)
+        return self.scrub_deep(item, name) if deep else self.scrub(item, name)
+
+    def _scrub_spared(self, item: Any, name: str) -> Any:
+        """The value of a key that looks like a secret, but is not one."""
+        if isinstance(item, str) and _BEARER.match(item):
+            return f"Bearer {FILTERED}"
+        if type(item) is int:
+            return FILTERED if _luhn(str(item)) else item
+        if isinstance(item, list):
+            return [self._scrub_spared(value, name) for value in item]
+        return self.scrub_deep(item, name)
+
+    def scrub(self, value: Any, parent: str = "") -> Any:
         """Applies the key rules at all depths, and the card rule to strings."""
         if isinstance(value, str):
             return self.scrub_card_numbers(value)
         if isinstance(value, dict):
             return {
-                key: FILTERED
-                if isinstance(key, str) and self.is_sensitive(key)
-                else self.scrub(item)
-                for key, item in value.items()
+                key: self.scrub_item(key, item, parent, deep=False) for key, item in value.items()
             }
         if isinstance(value, list):
-            return [self.scrub(item) for item in value]
+            return [self.scrub(item, parent) for item in value]
         return value
 
-    def scrub_deep(self, value: Any) -> Any:
-        """Applies the key rules to the keys and the text rules to the strings."""
+    def scrub_deep(self, value: Any, parent: str = "") -> Any:
+        """Applies the key rules to the keys and the text rules to the strings.
+
+        The JSON text of a dict or a list gets the same rules as the dict or the list.
+        """
         if isinstance(value, str):
-            return self.scrub_text(value)
+            return self._scrub_string(value, parent)
         if isinstance(value, dict):
-            return {
-                key: FILTERED
-                if isinstance(key, str) and self.is_sensitive(key)
-                else self.scrub_deep(item)
-                for key, item in value.items()
-            }
+            return {key: self.scrub_item(key, item, parent) for key, item in value.items()}
         if isinstance(value, list):
-            return [self.scrub_deep(item) for item in value]
+            return [self.scrub_deep(item, parent) for item in value]
         return value
 
     def scrub_text(self, text: str) -> str:
         """Applies the text rules to free text, for example an exception message."""
         if not text:
             return text
+        if type(text) is CutText:
+            return self._scrub_cut(text, self.scrub_text)
         return self.scrub_card_numbers(self._scrub_values(text))
+
+    def scrub_line(self, text: str) -> str:
+        return self.scrub_text(text) if type(text) is CutText else self._line(text)
+
+    def _scrub_cut(self, text: CutText, rule: Callable[[str], str]) -> str:
+        """Applies a rule to the text from before the cut, and then cuts it again."""
+        limit = len(text)
+        out = rule(text.source)
+        if text.is_full:
+            return str(cut(out, limit))
+        # The source also has an end inside a value. The rule does not know a secret there,
+        # so the last characters after the last known secret do not go out.
+        known = out.rfind(FILTERED) + len(FILTERED) if FILTERED in out else 0
+        room = min(limit - 3, max(len(out) - CUT_MARGIN, known))
+        return self._filter_open_value(out)[:room] + "..."
+
+    def _filter_open_value(self, text: str) -> str:
+        """Filters a secret at the end that is longer than the text."""
+        match = _OPEN_VALUE.search(text)
+        if match is not None and self.is_sensitive(match.group(2)):
+            text = text[: match.start(3)] + FILTERED
+        token = _JWT_START.search(text, len(text.rstrip(_JWT_PART + ".")))
+        return text if token is None else text[: token.start()] + FILTERED
 
     def scrub_url(self, url: str) -> str:
         """Scrubs a URL: the user info, the token-like path parts and the query."""
+        if type(url) is CutText:
+            return self._scrub_cut(url, self.scrub_url)
         fragment = ""
         if "#" in url:
             url, fragment = url.split("#", 1)
@@ -246,17 +466,61 @@ class Scrubber:
 
     def scrub_body(self, body: str, form: bool = False) -> str:
         """Scrubs a request body that is a string."""
-        if body.lstrip().startswith(("{", "[")):
-            try:
-                decoded = json.loads(body)
-            except (ValueError, RecursionError):
-                return self.scrub_text(self.filter_json_keys(body))
-            if isinstance(decoded, (dict, list)):
-                scrubbed = self.scrub_deep(decoded)
-                return json.dumps(scrubbed, ensure_ascii=False, separators=(",", ":"))
+        if type(body) is CutText:
+            return self._scrub_cut(body, functools.partial(self.scrub_body, form=form))
+        if _is_json_like(body):
+            return self._scrub_json(body)[0]
         if form or _is_pairs(body):
             return self.scrub_query_string(body)
         return self.scrub_text(body)
+
+    def _scrub_string(self, text: str, parent: str) -> str:
+        if not _is_json_like(text):
+            return self.scrub_text(text)
+        if type(text) is CutText:
+            return self._scrub_cut(text, functools.partial(self._scrub_string, parent=parent))
+        out, is_changed = self._scrub_json(text, parent)
+        return out if is_changed else text
+
+    def _scrub_json(self, text: str, parent: str = "") -> tuple[str, bool]:
+        """The JSON text with the rules, and True when a rule changed it.
+
+        The rules for the values read the keys and the numbers also. They do not read the
+        full text at one time, because ``"author":"Ann"`` looks like a key with a secret.
+        """
+        repeated = False
+
+        def make(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            nonlocal repeated
+            found = dict(pairs)
+            # The dict keeps only the last value of a key. The text has all of them.
+            repeated = repeated or len(found) != len(pairs)
+            return found
+
+        try:
+            decoded = json.loads(text, object_pairs_hook=make)
+            before = _to_json(decoded)
+            if "PRIVATE KEY" in before:
+                # The key can have each of its lines in its own string.
+                hidden = _PRIVATE_KEY.sub(FILTERED, before)
+                if hidden != before:
+                    return self._scrub_json(hidden, parent)[0], True
+            out = _JSON_TOKEN.sub(self._json_token, _to_json(self.scrub_deep(decoded, parent)))
+            return out, repeated or out != before
+        except (ValueError, RecursionError):
+            # The text is not JSON, or it has too many levels.
+            return self.scrub_text(self.filter_json_keys(text)), True
+
+    def _json_token(self, match: re.Match[str]) -> str:
+        """Applies the rules for the values to a key and to a number of a JSON text."""
+        token = match.group()
+        if token.endswith('":'):
+            key = json.loads(token[:-1])
+            clean = self.scrub_text(key)
+            return token if clean == key else _to_json(clean) + ":"
+        if token[0] == '"' or self.scrub_card_numbers(token) == token:
+            return token
+        return _to_json(FILTERED)
 
     def filter_json_keys(self, text: str) -> str:
         """Applies the key rules to JSON text that does not parse."""
@@ -289,11 +553,15 @@ class Scrubber:
         return text if copied == 0 else "".join(out) + text[copied:]
 
     def scrub_card_numbers(self, text: str) -> str:
+        if type(text) is CutText:
+            return self._scrub_cut(text, self.scrub_card_numbers)
         if not any(char.isdigit() for char in text):
             return text
-        return _CARD.sub(_card_replacement, text)
+        return _filter_cards(text)
 
     def _scrub_values(self, text: str) -> str:
+        if "PRIVATE KEY" in text:
+            text = _PRIVATE_KEY.sub(FILTERED, text)
         if any(mark in text for mark in _API_KEY_MARKS):
             text = _API_KEY.sub(FILTERED, text)
         lower = text.lower()
@@ -302,13 +570,65 @@ class Scrubber:
         ):
             return text
         text = _filter_url_passwords(text)
+        if ":\\" in text:
+            text = _ESCAPED_USER_INFO.sub(r"\1" + FILTERED + "@", text)
         for pattern, replacement in _VALUE_PATTERNS:
             text = pattern.sub(replacement, text)
         text = _filter_web_tokens(text)
         for pattern, replacement in _LATER_PATTERNS:
             text = pattern.sub(replacement, text)
+        if '\\"' in text:
+            text = self._filter_escaped_values(text)
         text = _KEY_VALUE.sub(self._key_value_replacement, text)
+        if ":" in text:
+            text = _HEADER.sub(self._header_replacement, text)
+            text = self._colon.sub(self._colon_replacement, text)
         return _filter_emails(text)
+
+    def _filter_escaped_values(self, text: str) -> str:
+        out: list[str] = []
+        done = 0
+        searched = 0
+        while (match := _ESCAPED_KEY.search(text, searched)) is not None:
+            searched = match.end()
+            if not self.is_sensitive(match.group(2)):
+                continue
+            # A quote with more backslashes is a part of the value.
+            quote = match.group(1) + '"'
+            end = text.find(quote, searched)
+            while end != -1 and text[end - 1] == "\\":
+                end = text.find(quote, end + len(quote))
+            out.append(text[done:searched] + FILTERED)
+            done = searched = len(text) if end == -1 else end
+        return "".join(out) + text[done:] if out else text
+
+    def _colon_replacement(self, match: re.Match[str]) -> str:
+        """Filters "password: value" when the value is not a usual word."""
+        key, separator, value = match.groups()
+        is_mixed = any(map(str.isdigit, value)) and any(map(str.isalpha, value))
+        # A parser tells about a short token, for example "Unexpected token: name42".
+        is_short = key.lower().endswith("token") and len(value) < 16
+        if (
+            is_mixed
+            and not is_short
+            and _PLACEHOLDER.fullmatch(value) is None
+            and self.is_sensitive(key)
+        ):
+            return key + separator + FILTERED
+        return match.group(0)
+
+    def _header_replacement(self, match: re.Match[str]) -> str:
+        """Filters the value of a header, but not "Authorization: missing"."""
+        key, separator, value = (part for part in match.groups() if part is not None)
+        full = (separator + value).lstrip(": \t")
+        if (
+            value != FILTERED
+            and (len(full) >= 16 or any(map(str.isdigit, value)))
+            and _PLACEHOLDER.fullmatch(value) is None
+            and self.is_sensitive(key)
+        ):
+            return key + separator + FILTERED
+        return match.group(0)
 
     def _key_value_replacement(self, match: re.Match[str]) -> str:
         quote = match.group(1) or ""
@@ -322,6 +642,30 @@ class Scrubber:
             return quote + key + quote + "=" + FILTERED
         value_quote = (match.group(4) or "")[:1]
         return quote + key + quote + separator + value_quote + FILTERED + value_quote
+
+
+def _has_sensitive_word(normal: str, split: str, spare: bool = False) -> bool:
+    """The default key rules. With ``spare``, some words are usual after another word."""
+    if any(word in normal or word in split for word in (*DEFAULT_WORDS, *SDK_WORDS)):
+        return True
+    if _TWO_WORDS.search(normal) or _TWO_WORDS.search(split):
+        return True
+    # "sID" is one word in one form and two words in the other. "dbPass" is the opposite.
+    return any(_has_short_word(form, spare) for form in {normal, split})
+
+
+def _has_short_word(key: str, spare: bool) -> bool:
+    parts = [part.rstrip("0123456789") for part in _KEY_PARTS.split(key) if part]
+    if not parts:
+        return False
+    if not PART_WORDS.isdisjoint(parts) or (spare and not _PLURALS.isdisjoint(parts)):
+        return True
+    if parts[-1] in LAST_PART_WORDS and not (spare and parts[-2:] == ["boarding", "pass"]):
+        return True
+    names = [part for part in _LAST_PARTS.split(key) if part]
+    if names[-1] not in KEY_WORDS:
+        return False
+    return not (spare and len(names) > 1 and _is_normal_in(names[-2], names[-1]))
 
 
 def _filter_url_passwords(text: str) -> str:
@@ -358,6 +702,13 @@ def _filter_emails(text: str) -> str:
     return "".join(out) + text[done:] if out else text
 
 
+def is_email(text: str) -> bool:
+    """True when the full text is one email address."""
+    local, _, domain = text.partition("@")
+    match = _EMAIL_DOMAIN.fullmatch("@" + domain)
+    return match is not None and bool(local) and not local.strip(_EMAIL_LOCAL)
+
+
 def _filter_web_tokens(text: str) -> str:
     """Replaces each JSON Web Token. It reads each character a fixed number of times."""
     out: list[str] = []
@@ -377,13 +728,33 @@ def _filter_web_tokens(text: str) -> str:
     return "".join(out) + text[done:] if out else text
 
 
-def _card_replacement(match: re.Match[str]) -> str:
-    digits = "".join(char for char in match.group(0) if char.isdigit())
-    return FILTERED if _luhn(digits) else match.group(0)
+def _filter_cards(text: str) -> str:
+    out: list[str] = []
+    done = 0
+    searched = 0
+    while (match := _CARD.search(text, searched)) is not None:
+        found = match.group()
+        searched = match.end()
+        if found.startswith(_NO_CARD):
+            # A number or a date can be before a card number: "0 4111 1111 1111 1111".
+            first = _FIRST_NUMBER.match(found)
+            searched = searched if first is None else match.start() + first.end()
+        elif _luhn("".join(char for char in found if char.isdigit())) and not (
+            "-" in found and _is_in_uuid(match)
+        ):
+            out.append(text[done : match.start()] + FILTERED)
+            done = searched
+    return "".join(out) + text[done:] if out else text
+
+
+def _is_in_uuid(match: re.Match[str]) -> bool:
+    """True for a part of a UUID. About 1 of 500 task ids has the digits of a card number."""
+    around = match.string[max(0, match.start() - 36) : match.end() + 36]
+    return any(match.group(0) in found for found in _UUID_IN_TEXT.findall(around))
 
 
 def _luhn(digits: str) -> bool:
-    if not 13 <= len(digits) <= 19:
+    if not 13 <= len(digits) <= 19 or digits.startswith(_NO_CARD):
         return False
     total = 0
     for position, char in enumerate(reversed(digits)):
@@ -404,6 +775,14 @@ def _is_token_like(part: str) -> bool:
         and part.count("-") + part.count("_") <= 3
         and _UUID.match(part) is None
     )
+
+
+def _to_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_json_like(text: str) -> bool:
+    return text.lstrip()[:1] in ("{", "[")
 
 
 def _is_pairs(text: str) -> bool:

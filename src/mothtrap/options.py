@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import socket
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -22,6 +22,9 @@ Hint = dict[str, Any]
 BeforeSend = Callable[[Event, Hint], "Event | None"]
 BeforeBreadcrumb = Callable[[dict[str, Any], Hint], "dict[str, Any] | None"]
 RequestBodyPolicy = Literal["never", "small", "always"]
+Pattern = str | re.Pattern[str]
+Patterns = Iterable[Pattern] | Pattern
+ExceptionRule = type[BaseException] | str
 
 DEFAULT_HEADERS = (
     "Accept",
@@ -60,11 +63,17 @@ class Options:
     sample_rate: float = 1.0
     before_send: BeforeSend | None = None
     before_breadcrumb: BeforeBreadcrumb | None = None
-    ignore_exceptions: tuple[type[BaseException] | str, ...] = ()
+    ignore_exceptions: tuple[ExceptionRule, ...] = ()
+    ignore_messages: tuple[Pattern, ...] = ()
+    ignore_transactions: tuple[Pattern, ...] = ()
+    ignore_loggers: tuple[Pattern, ...] = ()
+    min_level: str | int | None = None
+    tags: Mapping[str, object] = field(default_factory=dict)
     max_breadcrumbs: int = 50
     send_user_email: bool = False
     send_user_name: bool = False
     send_user_ip: bool = False
+    send_exception_properties: bool = False
     in_app_include: tuple[str, ...] = ()
     in_app_exclude: tuple[str, ...] = ()
     project_root: str | None = None
@@ -75,6 +84,7 @@ class Options:
     request_headers: tuple[str, ...] = ()
     scrub: bool = True
     scrub_fields: tuple[str, ...] = ()
+    scrub_allow: tuple[str, ...] = ()
     timeout: float = 5.0
     max_retries: int = 3
     max_retry_wait: float = 10.0
@@ -86,12 +96,15 @@ class Options:
     register_error_handlers: bool = True
     logging_breadcrumb_level: int | None = logging.INFO
     logging_event_level: int | None = None
+    asyncio_task_errors: bool = True
     debug: bool = False
     logger: Callable[[str], None] | None = None
     transport: Transport | None = None
     sdk_name: str | None = None
     integrations: tuple[str, ...] = ()
     deprecated_env: tuple[str, ...] = ()
+    # The log lines about the wrong values. The client writes them, because it has a log.
+    problems: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.request_body not in REQUEST_BODY_POLICIES:
@@ -109,19 +122,27 @@ class Options:
         return values
 
 
+# The value of ``enabled`` when the app does not give it. None is not this value: it turned
+# the SDK off before MOTHTRAP_ENABLED existed, for example enabled=settings.get("X").
+UNSET: Any = object()
+
+
 def build_options(**values: Any) -> Options:
     """Makes the options from the arguments of ``init()`` and the environment.
 
     An argument that is ``None`` reads its environment variable. The SDK
     reads ``MOTHTRAP_URL``, ``MOTHTRAP_KEY``, ``MOTHTRAP_ENVIRONMENT`` and
-    ``MOTHTRAP_RELEASE``, and the old ``RUSTYBAR_*`` names as a fallback.
+    ``MOTHTRAP_RELEASE``, and the old ``RUSTYBAR_*`` names as a fallback. It also
+    reads ``MOTHTRAP_ENABLED`` and ``MOTHTRAP_DEBUG``.
     """
-    known = {item.name for item in fields(Options)} - {"deprecated_env"}
+    known = {item.name for item in fields(Options)} - {"deprecated_env", "problems"}
     unknown = sorted(set(values) - known)
     if unknown:
         raise TypeError("Unknown Mothtrap options: " + ", ".join(unknown) + ".")
 
     deprecated: list[str] = []
+    problems: list[str] = []
+    enabled, debug = values.get("enabled", UNSET), values.get("debug")
 
     def text(name: str) -> str | None:
         value = values.get(name)
@@ -137,17 +158,14 @@ def build_options(**values: Any) -> Options:
     project_root = text("project_root") or _guess_project_root()
     release = text_or_env("release", "RELEASE") or short_commit(project_root)
 
-    enabled = values.get("enabled", True)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() not in _FALSE
-
     out: dict[str, Any] = {name: value for name, value in values.items() if value is not None}
     out.update(
         url=text_or_env("url", "URL"),
         key=text_or_env("key", "KEY"),
         environment=text_or_env("environment", "ENVIRONMENT") or "production",
         release=release,
-        enabled=bool(enabled),
+        enabled=_switch(enabled, "MOTHTRAP_ENABLED", True),
+        debug=_switch(UNSET if debug is None else debug, "MOTHTRAP_DEBUG", False),
         project_root=project_root,
         server_name=text("server_name") or _hostname(),
         dist=text("dist"),
@@ -158,13 +176,20 @@ def build_options(**values: Any) -> Options:
         max_queue_size=max(1, int(values.get("max_queue_size", 500))),
         max_queue_bytes=max(1, int(values.get("max_queue_bytes", MAX_QUEUE_BYTES))),
         outage_pause=max(1.0, float(values.get("outage_pause", OUTAGE_PAUSE_SECONDS))),
-        ignore_exceptions=tuple(values.get("ignore_exceptions") or ()),
+        ignore_exceptions=_items(values.get("ignore_exceptions")),
+        ignore_messages=_items(values.get("ignore_messages")),
+        ignore_transactions=_items(values.get("ignore_transactions")),
+        ignore_loggers=_items(values.get("ignore_loggers")),
         in_app_include=_strings(values.get("in_app_include")),
         in_app_exclude=_strings(values.get("in_app_exclude")),
         request_headers=_strings(values.get("request_headers")),
         scrub_fields=_strings(values.get("scrub_fields")),
+        scrub_allow=_names("scrub_allow", values.get("scrub_allow"), problems),
+        send_exception_properties=_flag(values, "send_exception_properties", False, problems),
+        asyncio_task_errors=_flag(values, "asyncio_task_errors", True, problems),
         integrations=_strings(values.get("integrations")),
         deprecated_env=tuple(deprecated),
+        problems=tuple(problems),
     )
     # None is a valid value for these two: it turns the part off.
     for name in ("logging_breadcrumb_level", "logging_event_level"):
@@ -183,6 +208,49 @@ def _env(name: str, deprecated: list[str]) -> str | None:
         deprecated.append("RUSTYBAR_" + name)
         return value
     return None
+
+
+def _switch(value: object, env: str, default: bool) -> bool:
+    """An option that is on or off. With no value, it reads its environment variable."""
+    if value is UNSET:
+        value = os.environ.get(env, "").strip() or default
+    return value.strip().lower() not in _FALSE if isinstance(value, str) else bool(value)
+
+
+def _flag(values: dict[str, Any], name: str, default: bool, problems: list[str]) -> bool:
+    """An option that takes only true or false. The text "false" is not one of them."""
+    value = values.get(name)
+    if value is None or isinstance(value, (bool, int)):
+        return default if value is None else bool(value)
+    problems.append(
+        f"The option {name} must be True or False. Its type is {type(value).__name__}. "
+        "The SDK ignores the option."
+    )
+    return default
+
+
+def _names(name: str, value: Any, problems: list[str]) -> tuple[str, ...]:
+    """The key names of an option, with one line for each value that is not a text."""
+    items = value.split(",") if isinstance(value, str) else _items(value)
+    problems.extend(
+        f"The option {name} has a value that is not a text. Its type is {type(item).__name__}. "
+        "The SDK ignores this value."
+        for item in items
+        if not isinstance(item, str)
+    )
+    return _strings(items)
+
+
+def _items(value: Any) -> tuple[Any, ...]:
+    """The values of an option that takes one value or a list. ``Rules`` finds the wrong ones."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, type, re.Pattern)):
+        return (value,)
+    try:
+        return tuple(value)
+    except Exception:
+        return (value,)
 
 
 def _strings(value: str | Iterable[str] | None) -> tuple[str, ...]:

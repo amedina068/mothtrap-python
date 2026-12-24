@@ -11,9 +11,10 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from mothtrap import _logger
 from mothtrap.options import Options
 from mothtrap.scrubber import FILTERED, Scrubber
-from mothtrap.serializer import cut, safe_str, serialize
+from mothtrap.serializer import cut, safe_str, serialize, without_arguments
 from mothtrap.stacktrace import StacktraceBuilder
 
 MAX_EXCEPTIONS = 10
@@ -88,7 +89,9 @@ class EventFactory:
     def __init__(self, options: Options) -> None:
         self.options = options
         self.stacktrace = StacktraceBuilder(options)
-        self._scrubber = Scrubber(options.scrub_fields) if options.scrub else None
+        self._scrubber = (
+            Scrubber(options.scrub_fields, options.scrub_allow) if options.scrub else None
+        )
         self._contexts = {
             "runtime": {
                 "name": platform.python_implementation(),
@@ -138,7 +141,7 @@ class EventFactory:
             module = type(current).__module__
             if module and module != "builtins":
                 item["module"] = cut(module, 256)
-            message = _exception_message(current)
+            message = exception_message(current)
             if message:
                 item["message"] = cut(message, 8192)
             if source is None or parent_id is None:
@@ -255,10 +258,22 @@ def exception_tree(
     return out
 
 
-def _exception_message(error: BaseException) -> str:
+def exception_message(error: BaseException) -> str:
     try:
         if isinstance(error, KeyError) and len(error.args) == 1:
             return repr(error.args[0])
-        return str(error)
+        return without_arguments(str(error))
+    except _logger.time_limits:
+        raise
     except Exception:
         return "<the message of the exception failed to convert to text>"
+
+
+def record_text(record: logging.LogRecord) -> str:
+    """The text of a log record with its arguments."""
+    try:
+        return without_arguments(record.getMessage())
+    except _logger.time_limits:
+        raise
+    except Exception:
+        return safe_str(record.msg)

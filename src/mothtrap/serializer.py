@@ -19,6 +19,7 @@ import dataclasses
 import datetime
 import enum
 import math
+import re
 import sys
 import time
 import uuid
@@ -26,6 +27,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
+from mothtrap import _logger
 from mothtrap._marks import Marks
 
 MAX_DEPTH = 5
@@ -71,7 +73,13 @@ _active: Marks[_Budget] = Marks()
 
 @contextmanager
 def repr_budget() -> Iterator[None]:
-    """All the serialize() calls in the block share one time budget."""
+    """All the serialize() calls in the block share one time budget.
+
+    A block in another block uses the budget of the outer one.
+    """
+    if _active.get() is not None:
+        yield
+        return
     budget = _Budget()
     old = _active.set(budget)
     try:
@@ -91,13 +99,42 @@ def in_budget(convert: Callable[..., str], *args: Any) -> str:
     return TRUNCATED if found is None else found
 
 
+class CutText(str):
+    """A text that the SDK cut. It keeps the next characters for the scrubber.
+
+    A cut inside "https://user:password@host" hides the password from the rules, because
+    they look for the "@". Thus the scrubber reads ``source`` and then cuts again.
+    """
+
+    source: str
+    # True when ``source`` is the full text.
+    is_full: bool
+
+
+# The number of characters that the scrubber reads after a cut.
+CUT_MARGIN = 1024
+
+
+# The message of MaxRetriesExceededError of Celery has the arguments of the task.
+_TASK_ARGUMENTS = re.compile(r"(Can't retry [^\[]{1,300}\[[^\]]{0,300}\]) args:.*", re.DOTALL)
+
+
+def without_arguments(text: str) -> str:
+    """The text with no arguments of a Celery task. The name and the id of the task stay."""
+    return _TASK_ARGUMENTS.sub(r"\1", text) if "Can't retry " in text else text
+
+
 def cut(text: str, max_length: int) -> str:
     """Cuts a string to a number of characters, with "..." at the end."""
     if len(text) <= max_length:
         return text
     if max_length <= 3:
         return text[:max_length]
-    return text[: max_length - 3] + "..."
+    source, is_full = (text.source, text.is_full) if type(text) is CutText else (text, True)
+    out = CutText(source[: max_length - 3] + "...")
+    out.source = source[: max_length + CUT_MARGIN]
+    out.is_full = is_full and len(out.source) == len(source)
+    return out
 
 
 def type_name(value: object) -> str:
@@ -113,7 +150,9 @@ def type_name_of(cls: type) -> str:
 def safe_repr(value: object, max_length: int = MAX_STRING) -> str:
     """The repr() of a value. A repr() that fails gives the type name."""
     try:
-        return cut(repr(value), max_length)
+        return cut(without_arguments(repr(value)), max_length)
+    except _logger.time_limits:
+        raise
     except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
@@ -121,18 +160,26 @@ def safe_repr(value: object, max_length: int = MAX_STRING) -> str:
 def safe_str(value: object, max_length: int = MAX_STRING) -> str:
     """The str() of a value. A str() that fails gives the type name."""
     try:
-        return cut(str(value), max_length)
+        return cut(without_arguments(str(value)), max_length)
+    except _logger.time_limits:
+        raise
     except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
 
-def serialize(value: Any, max_depth: int = MAX_DEPTH, max_string: int = MAX_STRING) -> Any:
+def serialize(
+    value: Any,
+    max_depth: int = MAX_DEPTH,
+    max_string: int = MAX_STRING,
+    max_nodes: int = MAX_NODES,
+) -> Any:
     """Serializes one value with a new budget."""
-    return _Serializer(max_depth=max_depth, max_string=max_string).value(value, 1)
+    return _Serializer(max_depth, max_string, max_nodes).value(value, 1)
 
 
 class _Serializer:
-    def __init__(self, max_depth: int, max_string: int) -> None:
+    def __init__(self, max_depth: int, max_string: int, max_nodes: int) -> None:
+        self.max_nodes = max_nodes
         self.max_depth = max_depth
         self.max_string = max_string
         self.nodes = 0
@@ -148,12 +195,14 @@ class _Serializer:
         """The JSON value. A value that fails gives its type name, and the others stay."""
         try:
             return self._value(value, depth)
+        except _logger.time_limits:
+            raise
         except Exception:
             return f"[{type_name(value)}]"
 
     def _value(self, value: Any, depth: int) -> Any:
         self.nodes += 1
-        if self.nodes > MAX_NODES:
+        if self.nodes > self.max_nodes:
             return TRUNCATED
         if type(value) not in _PLAIN_TYPES:
             # Before the first isinstance(), because it loads a lazy object of Django.
@@ -174,7 +223,7 @@ class _Serializer:
         if isinstance(value, str):
             return cut(value, self.max_string)
         if isinstance(value, (bytes, bytearray, memoryview)):
-            return cut(safe_repr(bytes(value[: self.max_string])), self.max_string)
+            return cut(safe_repr(bytes(value[: self.max_string + CUT_MARGIN])), self.max_string)
         if isinstance(value, enum.Enum):
             return self.value(value.value, depth)
         if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
@@ -231,6 +280,8 @@ class _Serializer:
                     out[TRUNCATED] = TRUNCATED
                 else:
                     out[cut(name, 200)] = self.value(item, depth + 1)
+        except _logger.time_limits:
+            raise
         except Exception:
             out["..."] = TRUNCATED
         return out
@@ -250,6 +301,8 @@ class _Serializer:
             if name is not None:
                 return name
             return self.budget.call(str, key)
+        except _logger.time_limits:
+            raise
         except (Exception, SystemExit):
             return None
 
@@ -262,6 +315,8 @@ class _Serializer:
                     out.append(f"[{total - count} more items]")
                     break
                 out.append(self.value(item, depth + 1))
+        except _logger.time_limits:
+            raise
         except Exception:
             out.append(TRUNCATED)
         return out
