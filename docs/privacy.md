@@ -39,7 +39,7 @@ These rules apply to each text of the event, also to the log messages, the sourc
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
 - The password in `scheme://user:password@host`.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
-- The value after a sensitive key: `key=value` and `"key": "value"`.
+- The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
 - The value in `password: value1`, when it has 6 or more characters with a letter and a digit.
 - The value of a placeholder with a sensitive name, for example `{password}`.
 
