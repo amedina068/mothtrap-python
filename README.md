@@ -8,6 +8,7 @@ The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, 
 
 | SDK | Protocol | Oldest Mothtrap | Python |
 |---|---|---|---|
+| 0.4.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
 | 0.3.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
 | 0.2.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
 

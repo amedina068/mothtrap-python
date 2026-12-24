@@ -4,6 +4,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - The options `ignore_messages`, `ignore_transactions` and `ignore_loggers` drop the events that match a text or a compiled pattern. An ignored logger also gives no breadcrumbs.

@@ -499,3 +499,24 @@ def test_the_time_of_the_text_rules_is_linear(start: str) -> None:
     for run in RUNS:
         # A rule that reads a run again for each character needs 16 times the time.
         assert cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05, run
+
+
+@pytest.mark.parametrize("start", ["", '{"', "https://a/?"])
+@pytest.mark.parametrize("run", ["A", "As", "aA", "a", "_", ".", "1"])
+def test_the_time_of_a_long_name_of_a_key_is_linear(start: str, run: str) -> None:
+    scrubber = Scrubber()
+
+    def cost(end: str, size: int) -> float:
+        text = start + run * (size // len(run)) + end
+        times = []
+        for _ in range(3):
+            began = time.perf_counter()
+            scrubber.scrub_text(text)
+            scrubber.scrub_url(text)
+            scrubber.scrub_deep({text: {"code": 1}})
+            times.append(time.perf_counter() - began)
+        return min(times)
+
+    for end in ("", "=1", '":1}', "1", '1":{"code":1}}'):
+        # A linear rule needs 8 times the time, and a quadratic rule needs 64 times.
+        assert cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05, end

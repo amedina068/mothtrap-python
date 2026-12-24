@@ -269,9 +269,10 @@ _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
-_ACRONYMS = re.compile(r"([A-Z]{2,})s(?![a-z])")
+# _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
+_ACRONYMS = re.compile(r"(?<=[A-Z]{2})s(?![a-z])")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-_LAST_WORD = re.compile(r"[a-z]+\Z")
+_LAST_WORD = re.compile(r"(?<![a-z])[a-z]+\Z")
 
 
 def normalize_key(key: str) -> str:
@@ -280,7 +281,7 @@ def normalize_key(key: str) -> str:
 
 def split_key(key: str) -> str:
     """The words of "dbPass" and of "DBPass" are "db_pass". "PINs" is the word "pin"."""
-    return normalize_key(_CAMEL.sub("_", _ACRONYMS.sub(r"\1", key)))
+    return normalize_key(_CAMEL.sub("_", _ACRONYMS.sub("", key)))
 
 
 def squash_key(key: str) -> str:
