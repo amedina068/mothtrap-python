@@ -30,7 +30,9 @@ class SharedOutage:
             return
         is_known = self._is_active()
         limit = 0.0 if is_known else client.options.shutdown_timeout
-        if client.flush_before_exit(limit):
+        is_flushed = client.flush_before_exit(limit)
+        # The queue is also empty when the SDK dropped the events at the start of an outage.
+        if is_flushed and not client.is_paused:
             self._set(0.0)
         elif not is_known:
             self._set(client.options.outage_pause)

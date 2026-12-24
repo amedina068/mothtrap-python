@@ -32,6 +32,7 @@ from mothtrap._request import RequestInfo, trace_from
 from mothtrap._rules import Rules
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
 from mothtrap.event import (
+    MAX_EXCEPTIONS,
     EventFactory,
     exception_message,
     exception_tree,
@@ -60,9 +61,11 @@ from mothtrap.serializer import (
     serialize,
     type_name_of,
 )
+from mothtrap.stacktrace import limit_frames
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
+MAX_MESSAGE = 8192
 # The longest search in a chain of exceptions.
 MAX_CAUSES = 50
 # The types of a user id, in addition to str and int.
@@ -308,7 +311,7 @@ class Client:
             )
 
         try:
-            return self._capture(refusal, lambda: (dict(event), hint or {}))
+            return self._capture(refusal, lambda: (_cut_event(event), hint or {}))
         except _logger.time_limits:
             raise
         except Exception as failure:
@@ -496,6 +499,11 @@ class Client:
     @property
     def has_unsent(self) -> bool:
         return self._worker is not None and self._worker.has_unsent
+
+    @property
+    def is_paused(self) -> bool:
+        """True in an outage pause, when the SDK sends nothing."""
+        return self._worker is not None and self._worker.is_paused
 
     def send_at_once(self) -> None:
         """Sends each event with no wait for a batch. A signal can end this process."""
@@ -889,15 +897,19 @@ class Client:
             kept = []
             for crumb in crumbs[-MAX_BREADCRUMBS:]:
                 if isinstance(crumb, dict) and "timestamp" in crumb:
-                    crumb = dict(crumb)
+                    crumb = _cut_texts(crumb, {"message": MAX_MESSAGE})
                     if "data" in crumb:
                         data = serialize(crumb["data"], max_depth=3)
                         crumb["data"] = data if isinstance(data, dict) else {"value": data}
                     kept.append(crumb)
             event["breadcrumbs"] = kept
         request = event.get("request")
-        if isinstance(request, dict) and "body" in request:
-            event["request"] = {**request, "body": serialize(request["body"])}
+        if isinstance(request, dict):
+            request = _cut_texts(request, {"url": 2048, "query": 8192})
+            for name in ("query", "body", "headers", "env", "cookies"):
+                if name in request and not (name == "query" and isinstance(request[name], str)):
+                    request[name] = serialize(request[name])
+            event["request"] = request
         user = event.get("user")
         if isinstance(user, dict) and "data" in user:
             data = serialize(user["data"], max_depth=3)
@@ -910,10 +922,7 @@ class Client:
             "dist": 64,
             "server_name": 256,
         }
-        for name, limit in limits.items():
-            if isinstance(event.get(name), str):
-                event[name] = cut(event[name], limit)
-        return event
+        return _cut_texts(event, limits)
 
     def _scrub(self, event: Event) -> Event:
         scrubber = self.scrubber
@@ -1167,6 +1176,58 @@ def _scrub_query_value(scrubber: Scrubber, value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub_query_value(scrubber, item) for item in value]
     return value
+
+
+def _cut_texts(source: Mapping[str, Any], limits: Mapping[str, int]) -> dict[str, Any]:
+    out = dict(source)
+    for name, limit in limits.items():
+        if isinstance(out.get(name), str):
+            out[name] = cut(out[name], limit)
+    return out
+
+
+def _cut_event(event: Event) -> Event:
+    """Cuts the message, the exceptions and the frames that the app wrote itself.
+
+    The SDK cuts its own when it builds them. The rules of the scrubber need time for each
+    character, and they run in the thread of the app.
+    """
+    out = dict(event)
+    message = out.get("message")
+    if isinstance(message, dict):
+        message = _cut_texts(message, {"formatted": MAX_MESSAGE, "template": MAX_MESSAGE})
+        if "params" in message:
+            message["params"] = serialize(message["params"], max_depth=3)
+        out["message"] = message
+    if isinstance(out.get("exceptions"), list):
+        out["exceptions"] = [_cut_exception(item) for item in out["exceptions"][:MAX_EXCEPTIONS]]
+    if isinstance(out.get("stacktrace"), dict):
+        out["stacktrace"] = _cut_frames(out["stacktrace"])
+    return out
+
+
+def _cut_exception(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    item = _cut_frames(_cut_texts(item, {"type": 256, "module": 256, "message": MAX_MESSAGE}))
+    mechanism = item.get("mechanism")
+    if isinstance(mechanism, dict) and "data" in mechanism:
+        item["mechanism"] = {**mechanism, "data": serialize(mechanism["data"], max_depth=3)}
+    return item
+
+
+def _cut_frames(source: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(source.get("frames"), list):
+        return source
+    frames = []
+    for frame in limit_frames(source["frames"]):
+        if isinstance(frame, dict):
+            frame = dict(frame)
+            for name, depth in (("vars", 4), ("context", 2)):
+                if name in frame:
+                    frame[name] = serialize(frame[name], max_depth=depth)
+        frames.append(frame)
+    return {**source, "frames": frames}
 
 
 def _size(event: Event) -> int:

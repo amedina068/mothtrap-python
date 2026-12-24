@@ -570,6 +570,10 @@ class BackgroundWorker:
         """True when an event waits, or when the SDK dropped one with no log line."""
         return self._pid == os.getpid() and (self._pending > 0 or self._unsent > 0)
 
+    @property
+    def is_paused(self) -> bool:
+        return self._state is not None and self._state.is_paused()
+
     def is_full(self) -> bool:
         """True when the queue takes no more items. It never waits for a lock."""
         return self._pid == os.getpid() and (

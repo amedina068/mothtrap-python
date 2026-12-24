@@ -11,10 +11,14 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import mothtrap
 from mothtrap.scrubber import FILTERED, Scrubber
+
+from .conftest import events
 
 HEAD = r"""
 import json, logging, resource, sys, urllib.parse
@@ -242,3 +246,78 @@ def test_the_cache_of_keys_keeps_no_long_key() -> None:
     for number in range(50):
         assert not scrubber.is_sensitive(f"{'name' * 100}{number}")
     assert scrubber._rule.cache_info().currsize == 0
+
+
+BIG = 'a="b=' * 52_000
+
+
+@pytest.mark.parametrize(
+    ("event", "limit"),
+    [
+        ({"request": {"url": "https://h/?" + BIG}}, 2048),
+        ({"request": {"query": BIG}}, 8192),
+        ({"request": {"query": {"a": BIG, "b": [BIG]}}}, 2048),
+        ({"request": {"headers": {"Referer": "https://h/?" + BIG, "X-A": BIG}}}, 2048),
+        ({"request": {"cookies": {"a": BIG}, "env": {"a": BIG}}}, 2048),
+        ({"request": {"cookies": BIG, "env": BIG, "headers": BIG}}, 3072),
+        ({"request": {"body": BIG}}, 1024),
+        ({"breadcrumbs": [{"timestamp": "x", "message": BIG, "data": {"url": BIG}}]}, 9216),
+        ({"message": {"formatted": BIG, "template": BIG, "params": [BIG]}}, 17408),
+        ({"exceptions": [{"type": "E", "message": BIG}]}, 8192),
+        ({"exceptions": [{"mechanism": {"type": "x", "data": {"a": BIG}}}]}, 1024),
+        ({"exceptions": [{"frames": [{"vars": {"a": BIG}}]}]}, 1024),
+        ({"exceptions": [{"frames": [{"context": {"line": BIG, "pre": [BIG]}}]}]}, 2048),
+        ({"stacktrace": {"frames": [{"vars": {"a": "x" * 2000}}] * 1000}}, 256_000),
+        ({"contexts": {"exception": {"path": BIG, "code": BIG}}}, 2048),
+        ({"transaction": BIG, "tags": {"a": BIG}, "extra": {"a": BIG}}, 1424),
+        ({"user": {"id": BIG, "data": {"a": BIG}}}, 1152),
+    ],
+    ids=lambda value: "-".join(value) if isinstance(value, dict) else "",
+)
+def test_an_event_of_the_app_has_the_limits_of_the_protocol(
+    event: dict[str, Any], limit: int, memory: mothtrap.MemoryTransport
+) -> None:
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    before = json.dumps(event)
+
+    def seconds() -> float:
+        start = time.thread_time()
+        assert mothtrap.capture_event({"message": {"formatted": "m"}, **event})
+        return time.thread_time() - start
+
+    assert min(seconds() for _ in range(3)) < 0.5
+    assert json.dumps(event) == before
+    sent = events(memory)[0]
+    part = {name: sent.get(name) for name in event}
+    # The names of the fields and the escaped quotes are in the text too.
+    assert len(json.dumps(part, ensure_ascii=False).replace("\\", "")) < limit * 1.2 + 2500
+
+
+def test_a_cut_query_does_not_show_a_secret(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    for size in range(8160, 8200):
+        query = "a=" + "x" * size + "&url=https%3A%2F%2Fuser%3Ahunter2hunter2%40h.test&b=1"
+        mothtrap.capture_event({"message": {"formatted": "m"}, "request": {"query": query}})
+    assert "hunter" not in json.dumps(events(memory))
+
+
+def test_the_limits_keep_the_usual_data(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    request = {
+        "url": "https://h.test/orders?page=2",
+        "query": {"q": "word " * 1000, "ids": ["1", "2"]},
+        "headers": {"Accept": "text/html"},
+        "cookies": {"theme": "dark"},
+    }
+    frames = [{"function": f"f{number}", "line": number} for number in range(300)]
+    exceptions: list[dict[str, Any]] = [
+        {"type": f"E{number}", "frames": []} for number in range(12)
+    ]
+    exceptions[0] = {"type": "E0", "frames": frames}
+    assert mothtrap.capture_event({"request": request, "exceptions": exceptions})
+    sent = events(memory)[0]
+    assert sent["request"]["query"]["q"].startswith("word word")
+    assert len(sent["request"]["query"]["q"]) == 1024
+    assert {**sent["request"], "query": None} == {**request, "query": None}
+    assert [item["type"] for item in sent["exceptions"]] == [f"E{n}" for n in range(10)]
+    assert sent["exceptions"][0]["frames"] == frames[:200] + frames[-50:]

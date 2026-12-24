@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -445,3 +448,35 @@ def test_a_server_that_comes_back_gets_the_new_events() -> None:
         assert [result.status for result in sender.send([item(3)], SDK)] == [202]
         assert not sender.state.needs_probe()
         assert len(seen) == 2
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_only_the_first_child_waits_when_the_sdk_drops_its_event() -> None:
+    # A long time limit lets the first child end all its tries.
+    script = """
+import os, socket, mothtrap
+from mothtrap._outage import SharedOutage
+closed = socket.create_server(("127.0.0.1", 0))
+url = f"http://127.0.0.1:{closed.getsockname()[1]}"
+closed.close()
+mothtrap.init(url=url, key="mts_" + "a" * 32, shutdown_timeout=30, logger=lambda line: None)
+outage = SharedOutage()
+outage.share()
+for _ in range(3):
+    child = os.fork()
+    if child == 0:
+        client = mothtrap.get_client()
+        flush = client.flush_before_exit
+        def flush_before_exit(limit):
+            is_flushed = flush(limit)
+            os.write(1, f"{limit} {is_flushed}\\n".encode())
+            return is_flushed
+        client.flush_before_exit = flush_before_exit
+        mothtrap.capture_message("m")
+        outage.finish_child(client)
+        os._exit(0)
+    os.waitpid(child, 0)
+"""
+    command = [sys.executable, "-W", "ignore", "-c", script]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=100, check=True)
+    assert result.stdout.splitlines() == ["30 True", "0.0 False", "0.0 False"]

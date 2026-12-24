@@ -41,7 +41,7 @@ The integration works with RQ 1.16 and later, and with `Worker`, `SimpleWorker` 
 - A failed job makes one event. The transaction is the function name, and the tag `rq_job_id` has the id of the job. A job with retries makes one event, when no retry is left.
 - Each job starts with a clean scope. It has the tags that the worker process set before the job.
 - A child process sends its events before it ends. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
-- `SpawnWorker` starts a new Python for each job. Call `init()` also in the module of the job.
+- `SpawnWorker` starts a new Python for each job. Call `init()` also in the module of the job. When Mothtrap is down, each failed job waits for `shutdown_timeout` or less.
 - If only the module of the job calls `init()`, a lost child process makes no event, and each child waits when Mothtrap is down.
 - The SDK drops the log lines of `rq.worker` that have the arguments of a job.
 - A job that returns `Retry` makes no event.

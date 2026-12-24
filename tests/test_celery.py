@@ -539,6 +539,7 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
     class Client:
         options = mothtrap.Options(shutdown_timeout=2.0, outage_pause=60.0)
         has_unsent = True
+        is_paused = False
         answer = False
 
         def flush_before_exit(self, timeout: float) -> bool:
@@ -554,8 +555,11 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
         integration._on_process_shutdown()
     client.answer = True
     integration._on_process_shutdown()
+    # The SDK dropped the event, so the queue is empty, and this is an outage.
+    client.is_paused = True
     integration._on_process_shutdown()
-    expected = [2.0, 0.0, 0.0, 0.0, 2.0] if hasattr(os, "fork") else [2.0] * 5
+    integration._on_process_shutdown()
+    expected = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0] if hasattr(os, "fork") else [2.0] * 6
     assert waits == expected
 
 

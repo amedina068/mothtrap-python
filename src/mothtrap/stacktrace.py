@@ -107,10 +107,7 @@ class StacktraceBuilder:
 
     def _frames(self, found: list[tuple[FrameType, int]]) -> list[dict[str, Any]]:
         """Builds the frames. It cuts the list first, because a frame costs time."""
-        if len(found) > MAX_FRAMES:
-            # Keep the newest 200 and the oldest 50, as the server does.
-            found = found[:200] + found[-50:]
-        return [self.frame(frame, lineno) for frame, lineno in found]
+        return [self.frame(frame, lineno) for frame, lineno in limit_frames(found)]
 
     def frame(self, frame: FrameType, lineno: int | None) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -264,6 +261,11 @@ def function_name(frame: FrameType) -> str:
     except Exception:
         pass
     return name
+
+
+def limit_frames(frames: list[Any]) -> list[Any]:
+    """The newest 200 and the oldest 50 frames of a long stack, as the server keeps them."""
+    return frames if len(frames) <= MAX_FRAMES else frames[:200] + frames[-50:]
 
 
 def _clean(text: str) -> str:

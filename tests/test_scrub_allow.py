@@ -13,6 +13,7 @@ import pytest
 
 import mothtrap
 from mothtrap.scrubber import DEFAULT_WORDS, FILTERED, KEY_WORDS, SDK_WORDS, Scrubber
+from mothtrap.serializer import cut
 
 from .conftest import ROOT, events, only_event
 
@@ -661,13 +662,17 @@ def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -
         (r'Login failed: password=\"hunter2" (500)', r'Login failed: password=\"{}" (500)'),
         (
             r'got "{\"user\":\"ana\",\"password\":\"hunter2" (status 500)',
-            r'got "{\"user\":\"ana\",\"password\":\"{}" (status 500)',
+            r'got "{\"user\":\"ana\",\"password\":\"{}',
         ),
         (r"log=login password=\"hunter2", r"log=login password=\"{}"),
         # Another quote in the value, or a missing quote around it.
         (r'"{\"password\":\"hun"ter2\"}"', r'"{\"password\":\"{}\"}"'),
-        # The end is not certain, and the other rules keep "secret: 'value'".
-        (r""""{\"token\":\"x"} secret: 'hunter2'""", r'"{\"token\":\"{}'),
+        # With no end of its own, the value can be all the rest of the text.
+        (r'"{\"password\":\"hun"ter2 and more', r'"{\"password\":\"{}'),
+        (r'body "{\"token\":\"abc" with password hunter2', r'body "{\"token\":\"{}'),
+        # The rules for "key: value" read the text before the value of a usual key is a text.
+        ('msg="password=secret: hunter2x"', 'msg="password={} {}"'),
+        ('url="https://h/r?token=secret: ter2x9abc"', 'url="https://h/r?token={} {}"'),
         ('body: \\"password="hunter2"\\"', 'body: \\"password="{}"\\"'),
         ('url="password=\'hunter2" ok', 'url="password=\'{}" ok'),
     ],
@@ -684,3 +689,22 @@ def test_a_query_with_an_escaped_secret(text: str) -> None:
     assert scrubber.scrub_query_string(f"log={text}&b=1") == f"log={FILTERED}&b=1"
     assert scrubber.scrub_body(f"log={text}&b=1") == f"log={FILTERED}&b=1"
     assert scrubber.scrub_url(f"https://h/?log={text}") == f"https://h/?log={FILTERED}"
+
+
+@pytest.mark.parametrize(
+    ("text", "size"),
+    [
+        (
+            r'"password"=\\\"https://h/r?a=&b=https://h/r?pin='
+            r"'hunter2&password=x\\\", token:  "
+            r'"a"=1',
+            98,
+        ),
+        # The rule for the value of a usual key filters a quote that the plain rules need.
+        (r"\'api_key\': \''secret':'hunter2 hunter2\\\"\\\"\ ", 45),
+    ],
+)
+def test_a_cut_text_with_a_missing_quote(text: str, size: int) -> None:
+    cut_text = cut(text + " x" * 600, size)
+    assert "hunter2" not in Scrubber().scrub_body(cut_text)
+    assert "hunter2" not in Scrubber().scrub_text(cut_text)
