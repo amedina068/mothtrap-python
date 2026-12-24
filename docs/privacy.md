@@ -24,7 +24,7 @@
 |---|---|
 | The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `credential`, `cvc`, `passcode`, `access_code` and more |
 | The word is a whole part of the key, for example `otp_code` | `sig`, `otp`, `pin`, `sid` |
-| The word is the start or the end of a part of the key, for example `userssn` | `ssn`, `dsn` |
+| The key contains the word, but not in a usual name such as `className` or `goodsNumber` | `ssn`, `dsn` |
 | The word is the last part of the key | `pass` |
 | The word is the whole key or its last part, for example `user[code]` | `code`, `key` |
 

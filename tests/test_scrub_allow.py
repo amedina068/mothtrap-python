@@ -58,7 +58,7 @@ def test_the_table_of_keys_for_all_the_languages() -> None:
 USUAL_SHORT_WORDS = """
     className classname CLASSNAME class_name businessName processName accessNumber passName
     witnessName goodsName goodsname fieldsName fieldsname recordsNumber adsNumber kidsName
-    boardSn board_sn dsName
+    board_sn accessnumber fieldsnumber classnotes witnesskey carelessness cssName rssName
     authentic isAuthentic authenticityScore possession possessions ballPossession
     assessId assessID assess_id riskAssessId
     secretary secretaries secretaryName secretary_id secretaria secretarias secretario
@@ -67,10 +67,12 @@ USUAL_SHORT_WORDS = """
 
 SECRET_SHORT_WORDS = """
     ssn SSN user_ssn userSsn userSSN userssn user[ssn] user.ssn last4ssn ssn2 userssn2 ssnlast4
-    ssn_last4 ssnhash ssnNumber SSNumber SSNo SSNs userSSNumber user_ssns userssns authorssn
+    ssn_last4 ssnhash ssnNumber SSNumber SSNo SSNs user_ssns userssns authorssn
+    userssnlast4 customerssnnumber patientssnhash USERSSNENCRYPTED mysqldsnurl
     dsn DSN DSNs databaseDsn mysqldsn dbdsn dsnurl dsnUrl db[dsn] db_dsn dsn2 boardsn dsname
     auth authentication authenticated authenticator authentification authenticity_token
     session pos_session posSession possession_token sessid PHPSESSID assess_session
+    CANVASSESSID atlassessid riskassessid
     secret secretary_token secretaryToken secretaria_password secretaria[clave] secretaryname
     secretariado secretAries secretarypin
 """.split()  # noqa: SIM905
@@ -528,6 +530,7 @@ RUNS = (
     "a='b=",
     "url=https://a/?",
     '\\"a\\":\\"',
+    'a=\\"b"',
     'password=\\"',
     "a=b&",
     "'a': ",
@@ -628,3 +631,48 @@ def test_the_rules_read_a_url_of_json_in_json(levels: int) -> None:
 )
 def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -> None:
     assert Scrubber().scrub_text(text) == (expected or text)
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        # An empty secret at the end of a quoted value does not take the quote.
+        (
+            'GET url="https://h/r?token=" password="hunter2"',
+            'GET url="https://h/r?token=" password="{}"',
+        ),
+        (
+            '{"url":"https://h/?token=","password":"hunter2"}',
+            '{"url":"https://h/?token=","password":"{}"}',
+        ),
+        (
+            "call(url='https://h/?token=', secret='hunter2')",
+            "call(url='https://h/?token=', secret='{}')",
+        ),
+        ('say "url=/?token=" password="hunter2"', 'say "url=/?token=" password="{}"'),
+        (r'"{\"url\":\"/?token=\",\"a\":\"b\"}"', r'"{\"url\":\"/?token=\",\"a\":\"b\"}"'),
+        # A quote with fewer backslashes ends a value with no end of its own.
+        (r'Login failed: password=\"hunter2" (500)', r'Login failed: password=\"{}" (500)'),
+        (
+            r'got "{\"user\":\"ana\",\"password\":\"hunter2" (status 500)',
+            r'got "{\"user\":\"ana\",\"password\":\"{}" (status 500)',
+        ),
+        (r"log=login password=\"hunter2", r"log=login password=\"{}"),
+        # Another quote in the value, or a missing quote around it.
+        (r'"{\"password\":\"hun"ter2\"}"', r'"{\"password\":\"{}\"}"'),
+        ('body: \\"password="hunter2"\\"', 'body: \\"password="{}"\\"'),
+        ('url="password=\'hunter2" ok', 'url="password=\'{}" ok'),
+    ],
+)
+def test_a_value_ends_at_its_own_quote(text: str, clean: str) -> None:
+    clean = clean.replace("{}", FILTERED)
+    assert Scrubber().scrub_text(text) == clean
+    assert Scrubber().scrub_text(clean) == clean
+
+
+@pytest.mark.parametrize("text", [r"login password=\"hunter2", r"a='x' token=\'\' hunter2"])
+def test_a_query_with_an_escaped_secret(text: str) -> None:
+    scrubber = Scrubber()
+    assert scrubber.scrub_query_string(f"log={text}&b=1") == f"log={FILTERED}&b=1"
+    assert scrubber.scrub_body(f"log={text}&b=1") == f"log={FILTERED}&b=1"
+    assert scrubber.scrub_url(f"https://h/?log={text}") == f"https://h/?log={FILTERED}"

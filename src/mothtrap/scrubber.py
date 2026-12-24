@@ -30,8 +30,8 @@ from __future__ import annotations
 import functools
 import json
 import re
-from collections.abc import Callable, Iterable
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any, NamedTuple
 from urllib.parse import unquote_plus
 
 from mothtrap.serializer import CUT_MARGIN, CutText, cut
@@ -83,13 +83,13 @@ _TWO_WORDS = re.compile(
 # "possession", "assessId", "secretary", and a number of tokens or of session minutes. The
 # other parts of the key still obey the rules, for example "author_token".
 _NORMAL = (
-    r"author(?!i[sz])(?:(?:s|ed|ing|ity|ship)(?![a-z]))?|authentic(?!a)|possession|assess(?=id)"
+    r"author(?!i[sz])(?:(?:s|ed|ing|ity|ship)(?![a-z]))?|authentic(?!a)|possession"
     r"|(?:token|session)s?_?(?:count|limit|lifetime|minutes|seconds)(?=\]|\Z)"
-    r"|secretar(?:y|ies|iats?|ias?|ios?)"
 )
-_NORMAL_WORDS = re.compile(_NORMAL)
-# In the split key, a letter after "secretary" is a part of the same word.
-_NORMAL_SPLIT_WORDS = re.compile(_NORMAL + "(?![a-z])")
+_SECRETARY = "secretar(?:y|ies|iats?|ias?|ios?)"
+_NORMAL_WORDS = re.compile(rf"{_NORMAL}|assess(?=id)|{_SECRETARY}")
+# In the split key, a letter next to these words is a part of the same word.
+_NORMAL_SPLIT_WORDS = re.compile(rf"{_NORMAL}|(?<![a-z])assess(?=id)|{_SECRETARY}(?![a-z])")
 # The letters that follow "author" with nothing between them, as in "authorspin".
 _GLUED = re.compile(r"author([a-z]+)")
 
@@ -98,9 +98,9 @@ _GLUED = re.compile(r"author([a-z]+)")
 # and "footprint" does not.
 PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
 
-# Short words that match the start or the end of a part. So "userssn", "ssnhash" and
-# "dsnUrl" match, and "className" and "goodsName" do not.
-_EDGE_WORDS = re.compile(r"(?:\A|[_.\[\]])[sd]sn|[sd]sns?[0-9]*(?:\Z|[_.\[\]])")
+# "ssn" and "dsn" match at the start of a part. In the middle of a name, a vowel after them
+# is the start of a usual word with "n": "className", "goodsNumber".
+_SSN_OR_DSN = re.compile(r"(?:\A|[_.\[\]])[sd]sn|[sd]sn(?:url|enc|[^aeiou]|\Z)")
 
 # Short words that match only the last part. So "db_pass" matches and "pass_rate"
 # does not. "boarding_pass" does not match.
@@ -206,15 +206,22 @@ _JWT_PART = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 _JWT_START = re.compile(r"\beyJ[A-Za-z0-9_\-]")
 _JWT_END = re.compile(r"\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 
-# A key and its separator: key=value with no space, key = 'value' with a quoted value, and
-# "key": value with a quoted key. The value has its own patterns, because a rule must also
-# read the value of a usual key, for example url="https://host/?token=...".
+# A key with its value: key=value with no space, key = 'value' with a quoted value, and
+# "key": value with a quoted key. A backslash before a quote is not a part of the value. It
+# is the end of an escaped text.
+_NO_QUOTES = r"""(?:[^\s&,;'"()<>{}\[\]\\]|\\+(?![\\"']))+"""
+_KEY_VALUE = re.compile(
+    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1"""
+    r"""(?:(\s*[=:]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(=)(""" + _NO_QUOTES + "))"
+)
+# A key and its separator, also in an escaped text. The value has its own patterns, because
+# the value of a usual key can have a secret, for example url="https://host/?token=...".
 _KEY = re.compile(
-    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1(\s*[=:]\s*)"""
+    r"""(?<![A-Za-z0-9_.\-\[\]])((?:(?<!\\)\\+["']|["'])?)"""
+    r"""([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1(\s*[=:]\s*)"""
 )
 _QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""")
-# A backslash before a quote is not a part of the value. It is the end of an escaped text.
-_NOT_QUOTED = re.compile(r"""(?:[^\s&,;'"()<>{}\[\]\\]|\\+(?![\\"']))+""")
+_NOT_QUOTED = re.compile(_NO_QUOTES)
 _ESCAPED_QUOTE = re.compile(r"""\\+["']""")
 
 # "key": "value" of a JSON text that is a string of another JSON text. Each quote has one
@@ -275,9 +282,6 @@ _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
 # _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
 _ACRONYMS = re.compile(r"(?<=[A-Z]{2})s(?![a-z])")
-# The simple split is for the edge words: "SSNumber" is one part here, and with _CAMEL it is
-# "ss_number".
-_LOWER_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _LAST_WORD = re.compile(r"(?<![a-z])[a-z]+\Z")
 
@@ -347,8 +351,7 @@ class Scrubber:
         if self._is_extra(key):
             return SENSITIVE
         normal, split = normalize_key(key), split_key(key)
-        simple = normalize_key(_LOWER_TO_UPPER.sub("_", key))
-        if not _has_sensitive_word(normal, split, simple):
+        if not _has_sensitive_word(normal, split):
             return NORMAL
         if squash_key(key) in self._allowed:
             return SPARED
@@ -357,8 +360,8 @@ class Scrubber:
             return SENSITIVE
         # A usual word ends the part before it and starts the part after it.
         normal = _NORMAL_WORDS.sub("_", normal)
-        split, simple = (_NORMAL_SPLIT_WORDS.sub("_", form) for form in (split, simple))
-        return SENSITIVE if _has_sensitive_word(normal, split, simple, spare=True) else SPARED
+        split = _NORMAL_SPLIT_WORDS.sub("_", split)
+        return SENSITIVE if _has_sensitive_word(normal, split, spare=True) else SPARED
 
     def scrub_item(self, key: Any, item: Any, parent: str = "", deep: bool = True) -> Any:
         """The value of a key. ``deep`` applies the text rules to the value of a normal key."""
@@ -430,15 +433,10 @@ class Scrubber:
 
     def _filter_open_value(self, text: str) -> str:
         """Filters a secret at the end that is longer than the text."""
-        searched = 0
-        while (match := _KEY.search(text, searched)) is not None:
-            start = searched = match.end()
-            if text[start : start + 1] in ("'", '"') and self.is_sensitive(match.group(2)):
-                value = _QUOTED.match(text, start)
-                if value is None:
-                    text = text[:start] + FILTERED
-                    break
-                searched = value.end()
+        for start, _, is_closed in self._find_secrets(text):
+            if not is_closed:
+                text = text[:start] + FILTERED
+                break
         token = _JWT_START.search(text, len(text.rstrip(_JWT_PART + ".")))
         return text if token is None else text[: token.start()] + FILTERED
 
@@ -464,10 +462,18 @@ class Scrubber:
                 out.append(name + "=" + FILTERED)
             elif sep:
                 decoded = unquote_plus(value)
-                out.append(name + "=" + FILTERED if self.scrub_text(decoded) != decoded else pair)
+                is_secret = self.scrub_text(decoded) != decoded or self._has_escaped_secret(decoded)
+                out.append(name + "=" + FILTERED if is_secret else pair)
             else:
                 out.append(pair)
         return "&".join(out)
+
+    def _has_escaped_secret(self, text: str) -> bool:
+        """True for a sensitive key before a backslash. The place of its value is not certain."""
+        return "=\\" in text and any(
+            text.startswith("\\", match.end()) and self.is_sensitive(match.group(2))
+            for match in _KEY.finditer(text)
+        )
 
     def scrub_path(self, url: str) -> str:
         """A path part that looks like a token becomes [Filtered]."""
@@ -594,7 +600,10 @@ class Scrubber:
             text = pattern.sub(replacement, text)
         if '\\"' in text:
             text = self._filter_escaped_values(text)
-        text = self._filter_key_values(text)
+        # The second rule also reads the value of a usual key. It can read a text with a
+        # missing quote in another way, so the plain rule is first.
+        text = _KEY_VALUE.sub(self._key_value_replacement, text)
+        text = self._filter_nested_values(text)
         if ":" in text:
             text = _HEADER.sub(self._header_replacement, text)
             text = self._colon.sub(self._colon_replacement, text)
@@ -608,10 +617,8 @@ class Scrubber:
             searched = match.end()
             if not self.is_sensitive(match.group(2)):
                 continue
-            quote = match.group(1) + '"'
-            end = _find_escaped_end(text, searched, quote)
             out.append(text[done:searched] + FILTERED)
-            done = searched = len(text) if end == -1 else end
+            done = searched = _find_escaped_end(text, searched, len(text), match.group(1) + '"')[0]
         return "".join(out) + text[done:] if out else text
 
     def _colon_replacement(self, match: re.Match[str]) -> str:
@@ -642,60 +649,123 @@ class Scrubber:
             return key + separator + FILTERED
         return match.group(0)
 
-    def _filter_key_values(self, text: str) -> str:
-        """Filters the value of each sensitive key.
+    def _key_value_replacement(self, match: re.Match[str]) -> str:
+        key_quote, key, separator, quoted, equals, _ = match.groups()
+        # "key: value" with no quotes is often prose, for example "code: 'E1'".
+        prose = key_quote == "" and separator is not None and separator.strip() == ":"
+        if prose or not self.is_sensitive(key):
+            return match.group(0)
+        if quoted is None:
+            return key_quote + key + key_quote + equals + FILTERED
+        return key_quote + key + key_quote + separator + quoted[0] + FILTERED + quoted[0]
 
-        After a usual key, the search goes on at the start of its value. Each character is
-        in a small number of values, so the time grows with the length of the text.
-        """
+    def _filter_nested_values(self, text: str) -> str:
         out: list[str] = []
         done = 0
-        searched = 0
-        while (match := _KEY.search(text, searched)) is not None:
-            quote, key, separator = match.groups()
-            searched = match.end()
-            # "key: value" with no quotes is often prose, for example "code: 'E1'".
-            prose = quote == "" and separator.strip() == ":"
-            if prose or not self.is_sensitive(key):
-                continue
-            start, end = _find_value(text, searched, separator == "=")
-            if start < end or start > searched:
+        for start, end, is_closed in self._find_secrets(text):
+            if is_closed:
                 out.append(text[done:start] + FILTERED)
-                done = searched = end
+                done = end
         return "".join(out) + text[done:] if out else text
 
+    def _find_secrets(self, text: str) -> Iterator[tuple[int, int, bool]]:
+        """The start and the end of the value of each sensitive key, with no quotes.
 
-def _find_value(text: str, start: int, is_direct: bool) -> tuple[int, int]:
-    """The start and the end of the value of a key, with no quotes.
+        The value of a usual key is a text of its own, for example a URL. The search goes on
+        in this value and stops at its end. Then it goes on after the value. Thus an empty
+        value in a URL never takes the quote of the URL. Each character is in a small number
+        of values, so the time grows with the length of the text.
+
+        The last item is false for a value with an open quote and no end.
+        """
+        # The end of each value around the search, and the place where the search goes on.
+        outer = [_Value(0, len(text), len(text))]
+        searched = 0
+        while True:
+            around = outer[-1]
+            match = _KEY.search(text, searched, around.end)
+            if match is None:
+                if len(outer) == 1:
+                    return
+                searched = outer.pop().after
+                continue
+            quote, key, separator = match.groups()
+            searched = match.end()
+            if around.is_plain:
+                value = _Value(searched, around.end if separator == "=" else searched, around.end)
+            else:
+                value = _find_value(text, searched, around.end, separator == "=")
+            prose = quote == "" and separator.strip() == ":"
+            if not prose and self.is_sensitive(key):
+                if value.start < value.end or value.start > searched or not value.is_closed:
+                    yield value.start, value.end, value.is_closed
+                    searched = value.after
+            elif value.end > searched and value.is_closed and not around.is_plain:
+                outer.append(value)
+                searched = value.start
+
+
+class _Value(NamedTuple):
+    start: int
+    end: int
+    # The place after the quote.
+    after: int
+    # True for a value with no quotes. A value in it has the same end.
+    is_plain: bool = False
+    is_closed: bool = True
+
+
+def _find_value(text: str, start: int, limit: int, is_direct: bool) -> _Value:
+    """The value that starts here and ends before the limit.
 
     ``is_direct`` is true for "key=". Only then the value can have no quotes.
     """
-    quoted = _QUOTED.match(text, start)
+    quoted = _QUOTED.match(text, start, limit)
     if quoted is not None:
-        return start + 1, quoted.end() - 1
-    escaped = _ESCAPED_QUOTE.match(text, start)
+        return _Value(start + 1, quoted.end() - 1, quoted.end())
+    if start < limit and text[start] in "\"'":
+        if limit < len(text):
+            # The value around it ends first.
+            return _Value(start + 1, limit, limit)
+        return _Value(start, start, start, is_closed=False)
+    escaped = _ESCAPED_QUOTE.match(text, start, limit)
     if escaped is not None:
-        end = _find_escaped_end(text, escaped.end(), escaped.group())
-        return escaped.end(), len(text) if end == -1 else end
-    value = _NOT_QUOTED.match(text, start) if is_direct else None
-    return start, start if value is None else value.end()
+        return _Value(
+            escaped.end(), *_find_escaped_end(text, escaped.end(), limit, escaped.group())
+        )
+    plain = _NOT_QUOTED.match(text, start, limit) if is_direct else None
+    end = start if plain is None else plain.end()
+    return _Value(start, end, end, is_plain=True)
 
 
-def _find_escaped_end(text: str, start: int, quote: str) -> int:
-    """The place of the next escaped quote. One with more backslashes is in the value."""
-    end = text.find(quote, start)
+def _find_escaped_end(text: str, start: int, limit: int, quote: str) -> tuple[int, int]:
+    """The end of a value after an escaped quote, and the place after its quote.
+
+    A quote with more backslashes is in the value. If the value has no end of its own, a
+    quote with fewer backslashes ends it, because this quote ends a text around the value.
+    """
+    end = text.find(quote, start, limit)
     while end != -1 and text[end - 1] == "\\":
-        end = text.find(quote, end + len(quote))
-    return end
+        end = text.find(quote, end + len(quote), limit)
+    if end != -1:
+        return end, end + len(quote)
+    end = text.find(quote[-1], start, limit)
+    while end != -1 and text.startswith(quote, end + 1 - len(quote)):
+        end = text.find(quote[-1], end + 1, limit)
+    if end == -1:
+        return limit, limit
+    while text[end - 1] == "\\":
+        end -= 1
+    return end, end
 
 
-def _has_sensitive_word(normal: str, split: str, simple: str, spare: bool = False) -> bool:
+def _has_sensitive_word(normal: str, split: str, spare: bool = False) -> bool:
     """The default key rules. With ``spare``, some words are usual after another word."""
     if any(word in normal or word in split for word in (*DEFAULT_WORDS, *SDK_WORDS)):
         return True
     if _TWO_WORDS.search(normal) or _TWO_WORDS.search(split):
         return True
-    if _EDGE_WORDS.search(split) or _EDGE_WORDS.search(simple):
+    if _SSN_OR_DSN.search(normal) or _SSN_OR_DSN.search(split):
         return True
     # "sID" is one word in one form and two words in the other. "dbPass" is the opposite.
     return any(_has_short_word(form, spare) for form in {normal, split})
