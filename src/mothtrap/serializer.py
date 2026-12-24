@@ -21,11 +21,11 @@ import enum
 import math
 import time
 import uuid
-import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Any
+
+from mothtrap._marks import Marks
 
 MAX_DEPTH = 5
 MAX_STRING = 1024
@@ -57,25 +57,24 @@ class _Budget:
             self.seconds += time.monotonic() - started
 
 
-# A weak reference, for the reason that _logger.Work gives.
-_active: ContextVar[weakref.ref[_Budget] | None] = ContextVar("mothtrap_repr", default=None)
+# A weak reference for each thread, for the reasons that _logger.Work gives.
+_active: Marks[_Budget] = Marks()
 
 
 @contextmanager
 def repr_budget() -> Iterator[None]:
     """All the serialize() calls in the block share one time budget."""
     budget = _Budget()
-    token = _active.set(weakref.ref(budget))
+    old = _active.set(budget)
     try:
         yield
     finally:
-        _active.reset(token)
+        _active.restore(old)
 
 
 def _budget() -> _Budget:
     """The budget of the current event, or a new one outside an event."""
-    mark = _active.get()
-    return (mark() if mark is not None else None) or _Budget()
+    return _active.get() or _Budget()
 
 
 def in_budget(convert: Callable[..., str], *args: Any) -> str:

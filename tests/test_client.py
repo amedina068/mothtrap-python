@@ -425,11 +425,12 @@ def test_before_send_changes_or_drops_the_event(memory: mothtrap.MemoryTransport
     assert only_event(memory)["tags"] == {"changed": "yes"}
 
 
-def test_a_failing_before_send_keeps_the_event(memory: mothtrap.MemoryTransport) -> None:
+def test_a_failing_before_send_drops_the_event(memory: mothtrap.MemoryTransport) -> None:
+    """The hook can be the code that removes private data."""
     errors: list[str] = []
 
     def before_send(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
-        raise RuntimeError("bug in the app")
+        raise KeyError(event["message"]["formatted"])
 
     mothtrap.init(
         transport=memory,
@@ -437,9 +438,10 @@ def test_a_failing_before_send_keeps_the_event(memory: mothtrap.MemoryTransport)
         logger=errors.append,
         register_error_handlers=False,
     )
-    mothtrap.capture_message("Kept")
-    assert len(events(memory)) == 1
-    assert errors == ["[mothtrap] before_send failed: bug in the app"]
+    assert mothtrap.capture_message("Private") is None
+    assert events(memory) == []
+    # The text of the exception can have private data, so the line has only its type.
+    assert errors == ["[mothtrap] before_send raised KeyError. The SDK dropped the event."]
 
 
 def test_a_capture_inside_before_send_does_not_recurse(memory: mothtrap.MemoryTransport) -> None:
@@ -457,7 +459,9 @@ def test_event_processors(sdk: mothtrap.MemoryTransport) -> None:
     assert client is not None
 
     def broken(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
-        raise RuntimeError("broken")
+        if event["message"]["formatted"] == "Private":
+            raise RuntimeError("broken")
+        return event
 
     def drop(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
         return None if event["message"]["formatted"] == "Drop" else event
@@ -466,9 +470,36 @@ def test_event_processors(sdk: mothtrap.MemoryTransport) -> None:
     client.add_event_processor(lambda event, hint: {**event, "dist": "7"})
     client.add_event_processor(drop)
     mothtrap.capture_message("Drop")
+    assert mothtrap.capture_message("Private") is None
     mothtrap.capture_message("Keep")
     [event] = events(sdk)
     assert event["dist"] == "7"
+
+
+def test_a_failing_before_breadcrumb_drops_the_breadcrumb(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    errors: list[str] = []
+
+    def before_breadcrumb(crumb: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
+        if crumb["message"] == "Private":
+            raise KeyError(crumb["message"])
+        return crumb
+
+    mothtrap.init(
+        transport=memory,
+        before_breadcrumb=before_breadcrumb,
+        logger=errors.append,
+        register_error_handlers=False,
+    )
+    mothtrap.add_breadcrumb("Private")
+    mothtrap.add_breadcrumb("Public")
+    mothtrap.capture_message("Event")
+    [event] = events(memory)
+    assert [crumb["message"] for crumb in event["breadcrumbs"]] == ["Public"]
+    assert errors == [
+        "[mothtrap] before_breadcrumb raised KeyError. The SDK dropped the breadcrumb."
+    ]
 
 
 def test_before_breadcrumb(memory: mothtrap.MemoryTransport) -> None:

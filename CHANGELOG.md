@@ -21,6 +21,7 @@ The SDK does not slow down, stop or change the app, also when Mothtrap is down.
 - **Breaking:** The Django integration never starts a database query to find the user. An event has a user only when the app read `request.user` before the error.
 - **Breaking:** `init()` adds no handler to the root logger. It wraps `logging.Logger.callHandlers`.
 - **Breaking:** `timeout` is the limit of the full request, not of each read. The maximum is 10 seconds.
+- **Breaking:** If `before_send` or an event processor raises, the SDK drops the event. Before, it sent the event as it was. If `before_breadcrumb` raises, the SDK drops the breadcrumb. The function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
 - `401`, `403`, `404` and `405` turn off the client only when the answer has a Mothtrap error code. Else an outage pause starts.
 - A `2xx` with no valid Mothtrap body, a redirect, and a `5xx` such as `522` start an outage pause.
 - An answer with a body over 64 KiB is not from Mothtrap. If an answer has no Mothtrap error code, the SDK uses at most 1 hour of its `Retry-After`.
@@ -39,6 +40,10 @@ The SDK does not slow down, stop or change the app, also when Mothtrap is down.
 - The scrubber took a time that grew with the square of the text length for some texts, for example a long hexadecimal string. It stopped all the threads of the app in that time. The new rules remove the same values in a linear time.
 - A child process waited forever when another thread of the parent held a lock of the SDK during `os.fork()`.
 - The process waited up to 4 seconds at exit after an uncaught exception. It now waits up to 2 seconds in total, and not at all during a pause.
+- If the garbage collector ran a `__del__` method that logs on the background thread, all the threads of the app could stop. asyncio has such a method: it logs "Task exception was never retrieved".
+- On Python 3.10 and 3.11, a `__del__` method that logs could crash the interpreter. The garbage collector ran it inside `ContextVar.set()`.
+- A `__del__` method or a signal handler that called `init()`, `flush()` or `close()` could wait for a lock that its own thread held.
+- With `gunicorn --preload -k gevent`, the first captured error stopped the worker process.
 - A server that sent its answer one byte at a time held the background thread with no limit.
 - `Mothtrap-Rate-Limits` entries over 300 seconds were cut to 300 seconds.
 - A `Retry-After` that is not a whole number or a date is ignored.

@@ -20,8 +20,8 @@ from mothtrap.options import Options, is_header_safe, key_problem, url_problem
 from mothtrap.scope import (
     MAX_BREADCRUMBS,
     Scope,
-    get_current_scope,
     get_global_scope,
+    read_scope,
     writable_scope,
 )
 from mothtrap.scrubber import FILTERED, Scrubber
@@ -271,8 +271,8 @@ class Client:
                 try:
                     changed = before(crumb, hint or {})
                 except Exception as failure:
-                    self.logger.failure("before_breadcrumb", failure)
-                    changed = crumb
+                    self._hook_failure("before_breadcrumb", failure, "breadcrumb")
+                    return
                 if changed is None:
                     return
                 crumb = changed
@@ -337,14 +337,22 @@ class Client:
                 return True
         return False
 
+    def _hook_failure(self, hook: str, error: Exception, what: str) -> None:
+        """Logs a hook that raised. The hook can be the code that removes private data.
+
+        Thus the caller drops the data. The line has no text of the exception,
+        because this text can have the same private data.
+        """
+        self.logger.error(f"{hook} raised {type(error).__name__}. The SDK dropped the {what}.")
+
     def _prepare(self, event: Event, hint: Hint) -> tuple[Event, int] | None:
-        event = self._apply_scopes(event, get_global_scope(), get_current_scope())
+        event = self._apply_scopes(event, get_global_scope(), read_scope())
         for processor in self._processors:
             try:
                 changed = processor(event, hint)
             except Exception as failure:
-                self.logger.failure("An event processor", failure)
-                continue
+                self._hook_failure("An event processor", failure, "event")
+                return None
             if changed is None:
                 return None
             event = changed
@@ -357,8 +365,8 @@ class Client:
             try:
                 changed = before(event, hint)
             except Exception as failure:
-                self.logger.failure("before_send", failure)
-                changed = event
+                self._hook_failure("before_send", failure, "event")
+                return None
             if changed is None:
                 return None
             event = self._apply_budget(changed)

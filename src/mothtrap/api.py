@@ -27,7 +27,9 @@ from mothtrap.scope import Scope, writable_scope
 from mothtrap.transport import Transport
 
 _client: Client | None = None
-_lock = threading.Lock()
+# A signal handler or a __del__ of the app can call init() or close() on the thread
+# that holds this lock. Each step in the lock is safe for a nested call.
+_lock = threading.RLock()
 _atexit_registered = False
 # The clients that a later init() replaced. Their threads can still send.
 _replaced: list[Client] = []
@@ -38,7 +40,7 @@ class _LockRepair:
 
     def after_fork(self) -> None:
         global _lock
-        _lock = threading.Lock()
+        _lock = threading.RLock()
         _replaced.clear()
 
 
@@ -140,8 +142,8 @@ def init(
     with _lock:
         old, _client = _client, client
         if not _atexit_registered:
-            atexit.register(_shutdown)
             _atexit_registered = True
+            atexit.register(_shutdown)
     if old is not None:
         old.close(0.0)
         _replaced[:] = [item for item in _replaced if not item.join(0.0)]

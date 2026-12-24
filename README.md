@@ -221,8 +221,8 @@ Each request gets its own scope and its request data. The middleware captures th
 | `dist` | `None` | The build of the release. |
 | `server_name` | the host name | The `server_name` of the events. |
 | `sample_rate` | `1.0` | The share of the events that the SDK sends, from 0 to 1. |
-| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. |
-| `before_breadcrumb` | `None` | `fn(breadcrumb, hint) -> breadcrumb or None`. Changes the breadcrumb, or returns `None` to drop it. |
+| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. If the function raises, the SDK drops the event. |
+| `before_breadcrumb` | `None` | `fn(breadcrumb, hint) -> breadcrumb or None`. Changes the breadcrumb, or returns `None` to drop it. If the function raises, the SDK drops the breadcrumb. |
 | `ignore_exceptions` | `()` | Classes, or class names such as `"PermissionError"` or `"myapp.errors.Expected"`. The SDK drops an exception of these classes and their subclasses. |
 | `max_breadcrumbs` | `50` | The number of breadcrumbs in an event (0 to 100). |
 | `send_user_email` | `False` | Sends `user.email`. |
@@ -308,8 +308,9 @@ The scrubber has the same rules as mothtrap-php, in addition to the default PII 
 - With more than one exception, the first exception has `mechanism.exception_id` 0. Each other exception has `mechanism.type` `chained`, `exception_id` (its position in the list), `parent_id` and `source`. `source` is `__cause__`, `__context__` or `exceptions[<index>]` for a member of a group. With one exception, the SDK sends none of these fields.
 - An `ExceptionGroup` or a `BaseExceptionGroup` gets `mechanism.is_exception_group` true, also with no member. Python 3.10 has no exception groups, so the SDK finds them only on Python 3.11 and later.
 - The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
+- If `before_send`, `before_breadcrumb` or an event processor raises, the SDK drops the data, because the function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
 - A breadcrumb keeps a serialized copy of its data, not the live objects.
-- A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse.
+- A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse. The SDK also drops a capture from a `__del__` method or a signal handler that interrupts the SDK, or that runs on the background thread of the SDK.
 
 ## Sending and retries
 
@@ -331,6 +332,8 @@ The SDK sends the events from one background thread. It sends a batch at 50 even
 The requests and the waits of one batch take at most 15 seconds. After that, the SDK drops the batch. The SDK reads at most 64 KiB of the body of an answer. An answer with a larger body is not from Mothtrap. When an answer has no Mothtrap error code, the SDK uses at most 1 hour of its `Retry-After`.
 
 After `os.fork()`, the SDK starts a new background thread in the child process on the first capture. The child does not send the queued events of the parent.
+
+The SDK works with gevent, also when gevent replaces the threads after `init()`. gunicorn does this with `--preload -k gevent`. The background thread is then a greenlet.
 
 ## When Mothtrap is down
 

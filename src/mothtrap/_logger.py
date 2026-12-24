@@ -5,12 +5,10 @@ from __future__ import annotations
 import logging
 import re
 import sys
-import threading
 import weakref
 from collections.abc import Callable
-from contextvars import ContextVar, Token
 
-from mothtrap import _fork
+from mothtrap._marks import Marks
 
 LOGGER_NAME = "mothtrap"
 
@@ -21,36 +19,43 @@ _KEY_FORM = re.compile(r"\b(?:mt|rb)[sp]_[0-9A-Za-z]{8,}")
 
 
 class Work:
-    """The mark "the SDK works now" of one thread or task.
+    """The mark "the SDK works now" of one thread.
 
     The SDK works while it prepares an event or writes its own log. A capture in
     that time is dropped. Thus a log line of the SDK never becomes an event, and
     a capture never starts another capture.
 
-    Only the function that works holds the object, and the context holds a weak
+    The mark also protects the locks of the SDK. The garbage collector and a
+    signal can run code of the app on a thread that holds a lock. If that code
+    enters the SDK, it must not wait for the same lock. Thus a thread has the mark
+    before it takes a lock, and the background thread has it for its full life.
+
+    Only the function that works holds the object, and the thread holds a weak
     reference. So the mark ends with the function in all cases. A flag can stay:
-    a RecursionError can stop the code that removes it, and a task that starts in
-    ``before_send`` gets a copy of it. Then the SDK is silent until the exit.
+    a RecursionError can stop the code that removes it. Then the SDK is silent
+    until the exit.
+
+    The mark is not in a ``ContextVar``, for the reason that ``_collector`` gives.
+    The SDK never awaits while it has the mark, so a thread is enough.
     """
 
     __slots__ = ("__weakref__",)
 
 
-_work: ContextVar[weakref.ref[Work] | None] = ContextVar("mothtrap_work", default=None)
+_marks: Marks[Work] = Marks()
 
 
 def is_busy() -> bool:
-    mark = _work.get()
-    return mark is not None and mark() is not None
+    return _marks.get() is not None
 
 
-def start_work(work: Work) -> Token[weakref.ref[Work] | None]:
-    """Sets the mark. The caller keeps ``work`` in a local variable."""
-    return _work.set(weakref.ref(work))
+def start_work(work: Work) -> weakref.ref[Work] | None:
+    """Sets the mark and returns the old one. The caller keeps ``work`` in a local variable."""
+    return _marks.set(work)
 
 
-def end_work(token: Token[weakref.ref[Work] | None]) -> None:
-    _work.reset(token)
+def end_work(old: weakref.ref[Work] | None) -> None:
+    _marks.restore(old)
 
 
 class SdkLogger:
@@ -64,10 +69,9 @@ class SdkLogger:
     def __init__(self, writer: Callable[[str], None] | None = None, debug: bool = False) -> None:
         self._writer = writer
         self._debug = debug
-        self._seen: set[str] = set()
+        # A dict and no lock: dict.setdefault() is one step for all the threads.
+        self._seen: dict[str, object] = {}
         self._secrets: tuple[str, ...] = ()
-        self._lock = threading.Lock()
-        _fork.track(self)
         if debug and writer is None:
             if not _log.handlers:
                 handler = logging.StreamHandler(sys.stderr)
@@ -82,9 +86,6 @@ class SdkLogger:
             forms = {key, repr(key)[1:-1], repr(key.encode("utf-8", "replace"))[2:-1]}
             self._secrets = tuple(sorted(forms, key=len, reverse=True))
 
-    def after_fork(self) -> None:
-        self._lock = threading.Lock()
-
     @property
     def debug_enabled(self) -> bool:
         return self._debug
@@ -92,10 +93,9 @@ class SdkLogger:
     def error(self, message: str, *, repeat: bool = False) -> None:
         """Logs a problem. With ``repeat``, the same message can go out again."""
         if not repeat:
-            with self._lock:
-                if message in self._seen:
-                    return
-                self._seen.add(message)
+            mine = object()
+            if self._seen.setdefault(message, mine) is not mine:
+                return
         self._write(logging.ERROR, message)
 
     def failure(self, what: str, error: BaseException) -> None:

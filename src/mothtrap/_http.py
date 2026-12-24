@@ -162,12 +162,23 @@ class UrllibClient:
     """The HTTP client of the standard library, with one time limit for each request."""
 
     def __init__(self) -> None:
-        self._opener = urllib.request.build_opener(_NoRedirect(), _HTTPHandler(), _HTTPSHandler())
+        self._opener: urllib.request.OpenerDirector | None = None
+        self._socket_type: type | None = None
+
+    def _open(self, request: urllib.request.Request, timeout: float) -> Any:
+        # The opener holds a TLS context. If gevent replaces the sockets later, a context
+        # from before does not work with the new ones.
+        if self._opener is None or self._socket_type is not socket.socket:
+            self._socket_type = socket.socket
+            self._opener = urllib.request.build_opener(
+                _NoRedirect(), _HTTPHandler(), _HTTPSHandler()
+            )
+        return self._opener.open(request, timeout=timeout)
 
     def post(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> HttpResponse:
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
         try:
-            with self._opener.open(request, timeout=timeout) as response:
+            with self._open(request, timeout) as response:
                 return HttpResponse(
                     response.status,
                     {name.lower(): value for name, value in response.headers.items()},

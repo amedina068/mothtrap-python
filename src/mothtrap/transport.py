@@ -30,7 +30,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from mothtrap import _fork
 from mothtrap._http import HttpClient, HttpResponse, NetworkError, UrllibClient
-from mothtrap._logger import SdkLogger
+from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
+from mothtrap._marks import is_current
 from mothtrap._version import PROTOCOL, SDK_NAME, VERSION
 from mothtrap.event import format_time
 from mothtrap.options import MAX_QUEUE_BYTES, OUTAGE_PAUSE_SECONDS
@@ -66,6 +67,8 @@ MAX_REQUEST_SECONDS = 10.0
 WORKER_MAX_ITEMS = 50
 WORKER_MAX_BYTES = 1024 * 1024
 WORKER_MAX_SECONDS = 5.0
+# After this time, a start of the background thread that did not end counts as failed.
+THREAD_START_SECONDS = 5.0
 
 _TURN_OFF_STATUSES = frozenset((401, 403, 404, 405))
 _RETRY_STATUSES = frozenset((408, 500, 502, 503, 504))
@@ -486,6 +489,13 @@ class BackgroundWorker:
     sends now, with its retries. When the queue is full, the worker drops the
     new item and writes a debug log. When an outage pause starts, the worker
     drops the items that wait.
+
+    A thread must have the mark of ``_logger.Work`` before it takes a lock of
+    the worker.
+
+    gevent can replace the threads after ``init()``. Then the background thread is
+    a greenlet, and a wait for a native queue stops all the greenlets. Thus the
+    worker makes its locks and its queue again before it starts its thread.
     """
 
     def __init__(
@@ -513,16 +523,21 @@ class BackgroundWorker:
         # The thread and the queue of the parent are gone in the child.
         self._reset()
 
-    def _reset(self) -> None:
+    def _make_locks(self) -> None:
         self._lock = threading.Lock()
+        self._report_lock = threading.Lock()
         self._queue: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
+        self._lock_type: Any = threading.Lock
+
+    def _reset(self) -> None:
+        self._make_locks()
         self._pending = 0
         self._pending_bytes = 0
         # The events that the app captured since the last batch that Mothtrap took.
         # It includes the pending events and the events that the SDK dropped.
         self._unsent = 0
-        self._report_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._starting_until = 0.0
         # The last line: another thread that sees the new pid also sees the new lock.
         self._pid = os.getpid()
 
@@ -555,6 +570,12 @@ class BackgroundWorker:
         if self._pid != os.getpid():
             # A fork that did not call the fork hooks of Python.
             self._reset()
+        if self._lock_type is not threading.Lock and not self._is_running():
+            # gevent replaced the threads. A native thread from before keeps its queue.
+            self._make_locks()
+            for part in (self._state, self._transport):
+                if isinstance(part, SendState | HttpTransport):
+                    part.after_fork()
         with self._lock:
             # An empty queue takes an item of each size.
             full = self._pending >= self._max or (
@@ -573,6 +594,13 @@ class BackgroundWorker:
         self._queue.put(("item", item, size))
         return True
 
+    def _is_running(self) -> bool:
+        """True when the thread runs, or when another thread starts it now."""
+        thread = self._thread
+        if thread is None:
+            return False
+        return thread.is_alive() or time.monotonic() < self._starting_until
+
     def _release(self, count: int, size: int, taken: int = 0) -> None:
         with self._lock:
             self._pending = max(0, self._pending - count)
@@ -586,7 +614,10 @@ class BackgroundWorker:
         thread = self._thread
         if self._pending == 0:
             return True
-        if self._pid != os.getpid() or thread is None or not thread.is_alive():
+        if self._pid != os.getpid() or thread is None or not self._is_running():
+            return False
+        if is_current(thread):
+            # A __del__ of the app runs on this thread. It cannot wait for itself.
             return False
         done = threading.Event()
         self._queue.put(("flush", done))
@@ -598,7 +629,12 @@ class BackgroundWorker:
         During an outage pause it does not wait, because the SDK sends nothing.
         The unsent events give one log line: now, at the end of the thread, or at
         the end of the process.
+
+        When the call comes from inside the SDK, for example from a signal
+        handler, this thread can hold a lock of the SDK. Then the worker only
+        sends the items and stops. The end of the thread writes the line.
         """
+        nested = is_busy()
         if self._state is not None:
             self._state.is_closing = True
             if self._state.is_paused():
@@ -607,30 +643,41 @@ class BackgroundWorker:
         self._closed = True
         if self._thread is not None:
             self._queue.put(("stop",))
+        if nested:
+            return flushed
+        work = Work()
+        mark = start_work(work)
+        try:
+            stop = getattr(self._transport, "stop", None)
+            if callable(stop):
+                stop()
+        except Exception:
+            pass
+        finally:
+            end_work(mark)
         if flushed:
             self.report_unsent()
-        stop = getattr(self._transport, "stop", None)
-        if callable(stop):
-            try:
-                stop()
-            except Exception:
-                pass
         return flushed
 
     def report_unsent(self) -> None:
         """Logs one line with the number of the events that the SDK did not send."""
         if self._pid != os.getpid():
             return
-        # The exit waits here for a line that the background thread writes now.
-        if not self._report_lock.acquire(timeout=1.0):
-            return
+        work = Work()
+        mark = start_work(work)
         try:
-            with self._lock:
-                count, self._unsent = self._unsent, 0
-            if count:
-                self._write_report(count)
+            # The exit waits here for a line that the background thread writes now.
+            if not self._report_lock.acquire(timeout=1.0):
+                return
+            try:
+                with self._lock:
+                    count, self._unsent = self._unsent, 0
+                if count:
+                    self._write_report(count)
+            finally:
+                self._report_lock.release()
         finally:
-            self._report_lock.release()
+            end_work(mark)
 
     def _write_report(self, count: int) -> None:
         cause = self._failure or (self._state.cause if self._state is not None else None)
@@ -648,37 +695,61 @@ class BackgroundWorker:
         thread = self._thread
         if thread is None or self._pid != os.getpid():
             return True
+        if thread.ident is None or is_current(thread):
+            # The thread starts now, or a __del__ of the app calls init() on it.
+            return False
         thread.join(max(0.0, timeout))
         return not thread.is_alive()
 
     def _ensure_thread(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
             return True
+        thread = threading.Thread(target=self._run, name="mothtrap-worker", daemon=True)
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._is_running():
                 return True
-            thread = threading.Thread(target=self._run, name="mothtrap-worker", daemon=True)
-            try:
-                thread.start()
-            except RuntimeError as error:
-                # For example "can't create new thread at interpreter shutdown".
-                self._logger.debug(f"The SDK cannot start its worker thread: {error}")
-                return False
+            self._starting_until = time.monotonic() + THREAD_START_SECONDS
+            # Before the start, so a close() in that time also stops the new thread.
             self._thread = thread
-            return True
+        # start() waits for the new thread. That thread can run a __del__ of the app
+        # before _run(), so this thread must not hold the lock here.
+        try:
+            thread.start()
+        except RuntimeError as error:
+            # For example "can't create new thread at interpreter shutdown".
+            self._thread = None
+            self._logger.debug(f"The SDK cannot start its worker thread: {error}")
+            return False
+        finally:
+            self._starting_until = 0.0
+        return True
 
     def _run(self) -> None:
+        # The mark stays for the life of the thread. The collector can run a __del__
+        # of the app here, and a capture in it waits for a lock that this thread has.
+        work = Work()
+        start_work(work)
+        own_queue, get_ident = self._queue, threading.get_ident
+        if self._serve(own_queue) and get_ident is threading.get_ident:
+            return
+        # The end of a thread fails when gevent replaced the threads after its start, and
+        # in a child that gevent made with a copy of this greenlet. So it does not end.
+        while True:
+            own_queue.get()
+
+    def _serve(self, own_queue: queue.SimpleQueue[tuple[Any, ...]]) -> bool:
+        """Sends the items until the stop. False when the queue is of a parent process."""
         batch: list[Item] = []
         size = 0
         first = 0.0
         while True:
             timeout = None if not batch else max(0.0, first + WORKER_MAX_SECONDS - time.monotonic())
             try:
-                message = self._queue.get(timeout=timeout)
+                message = own_queue.get(timeout=timeout)
             except queue.Empty:
-                self._send(batch, size)
-                batch, size = [], 0
-                continue
+                message = ("flush", None)
+            if own_queue is not self._queue:
+                return False
             kind = message[0]
             if kind == "item":
                 if self._state is not None and self._state.is_paused():
@@ -697,11 +768,12 @@ class BackgroundWorker:
             elif kind == "flush":
                 self._send(batch, size)
                 batch, size = [], 0
-                message[1].set()
+                if message[1] is not None:
+                    message[1].set()
             else:
                 self._send(batch, size)
                 self.report_unsent()
-                return
+                return True
 
     def _send(self, batch: list[Item], size: int) -> None:
         if not batch:

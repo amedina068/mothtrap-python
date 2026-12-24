@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType, SimpleNamespace
@@ -21,8 +22,8 @@ from typing import Any
 import pytest
 
 import mothtrap
+from mothtrap import _logger, serializer
 from mothtrap import scrubber as scrubber_module
-from mothtrap import serializer
 from mothtrap._logger import SdkLogger
 from mothtrap.integrations.logging import MothtrapHandler
 from mothtrap.options import build_options
@@ -484,7 +485,7 @@ def test_a_fork_with_a_held_lock_does_not_hang() -> None:
     assert worker is not None
     assert state is not None
     # Another thread holds the locks at the moment of the fork.
-    locks = [state._lock, worker._lock, client.logger._lock, api._lock]
+    locks: list[Any] = [state._lock, worker._lock, worker._report_lock, api._lock]
     for lock in locks:
         lock.acquire()
     pid = os.fork()
@@ -590,10 +591,13 @@ class Exits:
 
 
 def test_odd_objects_do_not_throw(memory: mothtrap.MemoryTransport) -> None:
-    def fails(event: Any, hint: Any) -> Any:
-        raise BadText
-
     lines: list[str] = []
+
+    def fails(event: Any, hint: Any) -> Any:
+        if not lines:
+            raise BadText
+        return event
+
     mothtrap.init(
         transport=memory,
         before_send=fails,
@@ -602,10 +606,12 @@ def test_odd_objects_do_not_throw(memory: mothtrap.MemoryTransport) -> None:
         logging_breadcrumb_level=None,
     )
     mothtrap.set_extra("exits", Exits())
+    assert mothtrap.capture_exception(BadText()) is None
+    assert lines == ["[mothtrap] before_send raised BadText. The SDK dropped the event."]
     assert mothtrap.capture_message(BadText()) is not None  # type: ignore[arg-type]
     assert mothtrap.capture_exception(BadText()) is not None
     assert events(memory)[0]["extra"]["exits"] == "[tests.test_app_safety.Exits]"
-    assert lines == ["[mothtrap] before_send failed: BadText"]
+    assert len(lines) == 1
 
 
 def test_a_capture_near_the_recursion_limit_does_not_throw(
@@ -656,11 +662,10 @@ def test_a_capture_near_the_recursion_limit_does_not_throw(
 def test_a_context_from_inside_a_capture_is_not_silent_forever(
     memory: mothtrap.MemoryTransport,
 ) -> None:
-    """A task or a timer that ``before_send`` starts gets a copy of the context.
+    """The mark "the SDK works now" belongs to the thread, not to the context.
 
-    The mark "the SDK works now" is in this copy. The same occurs when an
-    exception, for example a RecursionError, stops the code that removes the
-    mark. The mark must end with the capture, not only with its removal.
+    A task or a timer that ``before_send`` starts gets a copy of the context. A
+    capture in this copy is silent only while the first capture works.
     """
     copies: list[contextvars.Context] = []
     inside: list[str | None] = []
@@ -679,20 +684,35 @@ def test_a_context_from_inside_a_capture_is_not_silent_forever(
     assert messages(memory) == ["first", "later"]
 
 
-def test_a_used_repr_budget_ends_with_its_event() -> None:
-    copies: list[contextvars.Context] = []
+def test_a_mark_that_the_sdk_did_not_remove_ends_with_its_capture(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    """An exception, for example a RecursionError, can stop the code that removes the mark."""
+    work = _logger.Work()
+    old = _logger.start_work(work)
+    try:
+        assert mothtrap.capture_message("inside") is None
+        del work
+        assert mothtrap.capture_message("later") is not None
+    finally:
+        _logger.end_work(old)
+    assert messages(sdk) == ["later"]
 
+
+def test_a_used_repr_budget_ends_with_its_event() -> None:
     class Slow:
         def __repr__(self) -> str:
             return "slow"
 
     with repr_budget():
-        copies.append(contextvars.copy_context())
-        used = copies[0].run(serializer._budget)
+        used = serializer._budget()
         used.seconds = MAX_REPR_SECONDS
-        assert copies[0].run(serialize, Slow()) == "[Truncated]"
+        assert serialize(Slow()) == "[Truncated]"
+        mark = weakref.ref(used)
+    # The code that removes the budget did not run.
+    serializer._active.restore(mark)
     del used
-    assert copies[0].run(serialize, Slow()) == "slow"
+    assert serialize(Slow()) == "slow"
 
 
 # The scrubber. The reference is the set of rules of v0.1.0.
