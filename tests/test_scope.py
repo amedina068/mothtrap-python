@@ -447,7 +447,9 @@ def test_an_uncaught_exception_of_a_thread_has_the_scope_of_bind_scope(
     assert bound["user"] == {"id": 7}
     assert bound["exceptions"][0]["mechanism"] == {"type": "threading", "handled": False}
     # The scope of the first thread is not in another one.
-    assert plain["tags"] == {"inner": "yes"}
+    # Python 3.14 calls the hook outside the context of the thread.
+    own = {} if sys.version_info >= (3, 14) else {"inner": "yes"}
+    assert plain.get("tags", {}) == own
     assert "user" not in plain
 
 

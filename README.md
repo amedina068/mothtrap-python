@@ -187,7 +187,7 @@ def run_job(job):
         job.run()
 ```
 
-A new thread starts with an empty scope. To give it the scope of the request, wrap the function with `bind_scope()`. It copies the scope at this moment, and each run changes its own copy only. It works with a plain function, not with `async def` or a generator:
+A new thread starts with an empty scope. To give it the scope of the request, wrap the function with `bind_scope()`. It copies the scope at this moment, and each run changes its own copy only. It works with a plain function, not with `async def` or a generator. On Python 3.14, an exception that ends a thread has the scope of the thread only with `bind_scope()`:
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
