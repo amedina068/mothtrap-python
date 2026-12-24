@@ -246,6 +246,8 @@ _STRONG_WORDS = (
     "credentials",
 )
 
+_VALUE_QUOTES = ('"', "'", "\\")
+
 # The largest number of JSON texts in one another, and the largest growth of a JSON text.
 _JSON_LEVELS = 4
 _JSON_GROWTH = 4
@@ -721,6 +723,9 @@ class Scrubber:
                 continue
             quote, key, separator = match.groups()
             searched = match.end()
+            if separator != "=" and text[searched : searched + 1] not in _VALUE_QUOTES:
+                # "key: value" with no quotes has no value here.
+                continue
             if around.is_plain:
                 value = _Value(searched, around.end if separator == "=" else searched, around.end)
             else:

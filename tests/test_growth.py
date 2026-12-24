@@ -34,8 +34,11 @@ def many(count, form):
 DATA = {
     "nested": nest(20),
     "more nested": nest(24),
+    "nested with no secret": nest(20, "hello"),
+    "nested dict": nest(19, '{"password":"x"}'),
+    "nested list": nest(19, '["password=x","b"]'),
+    "nested URL": nest(19, "https://h/?token=x"),
     "nested in a dict": json.dumps({"a": [nest(19)] * 3}),
-    "nested key": nest(19, '{"password":"x"}'),
     "deep": "[" * 20000 + "]" * 20000,
     "deep and open": '{"a":' * 5000,
     "many keys": many(4000, '"a%d":"password=x"'),
@@ -149,7 +152,7 @@ def test_a_text_cannot_fill_the_memory(path: str, tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr[-2000:]
     lines = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(lines) == 9
+    assert len(lines) == 12
     for name, count, size in lines:
         assert count == 1, (name, result.stderr[-2000:])
         assert size < 1_200_000, name
@@ -178,6 +181,35 @@ def test_json_in_json_has_four_levels(plain: bool) -> None:
             for _ in range(min(levels, 4)):
                 value = json.loads(value)["a"]
             assert value == (f"password={FILTERED} ok" if levels <= 4 else FILTERED)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "hello",
+        "password=x",
+        '{"password":"x"}',
+        '["password=x","token=y"]',
+        "https://h/?token=x&a=1",
+        '{"url":"https://h/?token=x"}',
+        '"' * 40 + " password=x",
+        "\\" * 40 + " password=x",
+    ],
+)
+def test_no_rule_makes_a_nested_text_much_longer(start: str) -> None:
+    scrubber = Scrubber()
+    rules = (
+        scrubber.scrub_text,
+        scrubber.scrub_line,
+        scrubber.scrub_deep,
+        scrubber.scrub_body,
+        scrubber.scrub_url,
+        scrubber.scrub_query_string,
+    )
+    for levels in (1, 2, 3, 4, 5, 8, 16, 20):
+        text = nest(levels, start, plain=False)
+        for rule in rules:
+            assert len(rule(text)) < 2 * len(text) + 20, (levels, rule)
 
 
 def test_json_in_json_with_no_secret_stays() -> None:
