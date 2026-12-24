@@ -12,6 +12,7 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 ### Fixed
 
 - The scrubber reads the value of a key that is not sensitive. Before, a URL kept its secrets in a text such as `url='https://host/?api_key=value'`, `{"url": "..."}` or JSON in JSON. The text of such an event changes, so it can make a new issue.
+- The scrubber keeps these usual keys: `className`, `businessName`, `accessNumber`, `goodsName`, `authentic`, `possession`, `assessId`, `secretary` and their similar forms. `ssn` and `dsn` now match only the start or the end of a part of a key, for example `user_ssn`, `ssnlast4` and `dsnUrl`.
 - A captured exception and its local variables no longer stay in memory until the garbage collector runs.
 - The default worker of RQ ends its child process with `os._exit()`, and the events of the job were lost. The child now sends them first. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
 - The SDK no longer stops the time limit of an RQ job. Before, a call of the SDK caught the exception of the time limit when it came at that moment, and the job did not end.

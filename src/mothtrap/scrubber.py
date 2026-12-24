@@ -59,7 +59,6 @@ DEFAULT_WORDS = (
     "credit_card",
     "card_number",
     "cvv",
-    "ssn",
 )
 
 # More words of the SDK. A key that contains one of them is sensitive.
@@ -68,7 +67,6 @@ SDK_WORDS = (
     "jwt",
     "bearer",
     "sessid",
-    "dsn",
     "credential",
     "contrase",
     "cvc",
@@ -81,13 +79,17 @@ _TWO_WORDS = re.compile(
     r"|(?<![a-z])cc_?number|card_?number|credit_?card"
 )
 
-# Usual words that contain a word of the rules: "author", but not "authorize", and a
-# number of tokens or of session minutes. The other parts of the key still obey the
-# rules, for example "author_token".
-_NORMAL_WORDS = re.compile(
-    r"author(?!i[sz])(?:(?:s|ed|ing|ity|ship)(?![a-z]))?"
+# Usual words that contain a word of the rules: "author", but not "authorize", "authentic",
+# "possession", "assessId", "secretary", and a number of tokens or of session minutes. The
+# other parts of the key still obey the rules, for example "author_token".
+_NORMAL = (
+    r"author(?!i[sz])(?:(?:s|ed|ing|ity|ship)(?![a-z]))?|authentic(?!a)|possession|assess(?=id)"
     r"|(?:token|session)s?_?(?:count|limit|lifetime|minutes|seconds)(?=\]|\Z)"
+    r"|secretar(?:y|ies|iats?|ias?|ios?)"
 )
+_NORMAL_WORDS = re.compile(_NORMAL)
+# In the split key, a letter after "secretary" is a part of the same word.
+_NORMAL_SPLIT_WORDS = re.compile(_NORMAL + "(?![a-z])")
 # The letters that follow "author" with nothing between them, as in "authorspin".
 _GLUED = re.compile(r"author([a-z]+)")
 
@@ -95,6 +97,10 @@ _GLUED = re.compile(r"author([a-z]+)")
 # at "_", ".", "[" and "]", with no number at the end. So "otp_code" and "pin2" match,
 # and "footprint" does not.
 PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
+
+# Short words that match the start or the end of a part. So "userssn", "ssnhash" and
+# "dsnUrl" match, and "className" and "goodsName" do not.
+_EDGE_WORDS = re.compile(r"(?:\A|[_.\[\]])[sd]sn|[sd]sns?[0-9]*(?:\Z|[_.\[\]])")
 
 # Short words that match only the last part. So "db_pass" matches and "pass_rate"
 # does not. "boarding_pass" does not match.
@@ -269,6 +275,9 @@ _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
 # _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
 _ACRONYMS = re.compile(r"(?<=[A-Z]{2})s(?![a-z])")
+# The simple split is for the edge words: "SSNumber" is one part here, and with _CAMEL it is
+# "ss_number".
+_LOWER_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _LAST_WORD = re.compile(r"(?<![a-z])[a-z]+\Z")
 
@@ -338,7 +347,8 @@ class Scrubber:
         if self._is_extra(key):
             return SENSITIVE
         normal, split = normalize_key(key), split_key(key)
-        if not _has_sensitive_word(normal, split):
+        simple = normalize_key(_LOWER_TO_UPPER.sub("_", key))
+        if not _has_sensitive_word(normal, split, simple):
             return NORMAL
         if squash_key(key) in self._allowed:
             return SPARED
@@ -346,8 +356,9 @@ class Scrubber:
         if any(word in glued for word in _SHORT_WORDS):
             return SENSITIVE
         # A usual word ends the part before it and starts the part after it.
-        normal, split = _NORMAL_WORDS.sub("_", normal), _NORMAL_WORDS.sub("_", split)
-        return SENSITIVE if _has_sensitive_word(normal, split, spare=True) else SPARED
+        normal = _NORMAL_WORDS.sub("_", normal)
+        split, simple = (_NORMAL_SPLIT_WORDS.sub("_", form) for form in (split, simple))
+        return SENSITIVE if _has_sensitive_word(normal, split, simple, spare=True) else SPARED
 
     def scrub_item(self, key: Any, item: Any, parent: str = "", deep: bool = True) -> Any:
         """The value of a key. ``deep`` applies the text rules to the value of a normal key."""
@@ -678,11 +689,13 @@ def _find_escaped_end(text: str, start: int, quote: str) -> int:
     return end
 
 
-def _has_sensitive_word(normal: str, split: str, spare: bool = False) -> bool:
+def _has_sensitive_word(normal: str, split: str, simple: str, spare: bool = False) -> bool:
     """The default key rules. With ``spare``, some words are usual after another word."""
     if any(word in normal or word in split for word in (*DEFAULT_WORDS, *SDK_WORDS)):
         return True
     if _TWO_WORDS.search(normal) or _TWO_WORDS.search(split):
+        return True
+    if _EDGE_WORDS.search(split) or _EDGE_WORDS.search(simple):
         return True
     # "sID" is one word in one form and two words in the other. "dbPass" is the opposite.
     return any(_has_short_word(form, spare) for form in {normal, split})

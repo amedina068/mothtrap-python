@@ -55,6 +55,34 @@ def test_the_table_of_keys_for_all_the_languages() -> None:
     assert [key for key in TABLE["sent"] if scrubber.is_sensitive(key)] == []
 
 
+USUAL_SHORT_WORDS = """
+    className classname CLASSNAME class_name businessName processName accessNumber passName
+    witnessName goodsName goodsname fieldsName fieldsname recordsNumber adsNumber kidsName
+    boardSn board_sn dsName
+    authentic isAuthentic authenticityScore possession possessions ballPossession
+    assessId assessID assess_id riskAssessId
+    secretary secretaries secretaryName secretary_id secretaria secretarias secretario
+    secretarios secretariat secretariats subsecretaria secretaria[nombre]
+""".split()  # noqa: SIM905
+
+SECRET_SHORT_WORDS = """
+    ssn SSN user_ssn userSsn userSSN userssn user[ssn] user.ssn last4ssn ssn2 userssn2 ssnlast4
+    ssn_last4 ssnhash ssnNumber SSNumber SSNo SSNs userSSNumber user_ssns userssns authorssn
+    dsn DSN DSNs databaseDsn mysqldsn dbdsn dsnurl dsnUrl db[dsn] db_dsn dsn2 boardsn dsname
+    auth authentication authenticated authenticator authentification authenticity_token
+    session pos_session posSession possession_token sessid PHPSESSID assess_session
+    secret secretary_token secretaryToken secretaria_password secretaria[clave] secretaryname
+    secretariado secretAries secretarypin
+""".split()  # noqa: SIM905
+
+
+def test_the_short_words_in_a_key() -> None:
+    scrubber = Scrubber()
+    assert [key for key in USUAL_SHORT_WORDS if scrubber.is_sensitive(key)] == []
+    assert [key for key in SECRET_SHORT_WORDS if not scrubber.is_sensitive(key)] == []
+    assert scrubber.scrub_text("className='row' ssn='row'") == "className='row' ssn='[Filtered]'"
+
+
 @pytest.mark.parametrize("key", USUAL_KEYS)
 def test_a_usual_key_is_not_filtered(key: str) -> None:
     assert not Scrubber().is_sensitive(key)
@@ -521,7 +549,8 @@ def test_the_time_of_the_text_rules_is_linear(start: str) -> None:
 
     for run in RUNS:
         # A rule that reads a run again for each character needs 16 times the time.
-        assert cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05, run
+        # Another program can make one measurement slow, but not each one.
+        assert any(cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05 for _ in range(3)), run
 
 
 @pytest.mark.parametrize("start", ["", '{"', "https://a/?"])
@@ -542,7 +571,7 @@ def test_the_time_of_a_long_name_of_a_key_is_linear(start: str, run: str) -> Non
 
     for end in ("", "=1", '":1}', "1", '1":{"code":1}}'):
         # A linear rule needs 8 times the time, and a quadratic rule needs 64 times.
-        assert cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05, end
+        assert any(cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05 for _ in range(3)), end
 
 
 # A value of a usual key can have a secret

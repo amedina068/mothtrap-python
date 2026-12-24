@@ -22,12 +22,13 @@
 
 | Rule | Words |
 |---|---|
-| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `dsn`, `credential`, `cvc`, `passcode`, `access_code` and more |
+| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `credential`, `cvc`, `passcode`, `access_code` and more |
 | The word is a whole part of the key, for example `otp_code` | `sig`, `otp`, `pin`, `sid` |
+| The word is the start or the end of a part of the key, for example `userssn` | `ssn`, `dsn` |
 | The word is the last part of the key | `pass` |
 | The word is the whole key or its last part, for example `user[code]` | `code`, `key` |
 
-Usual keys stay, for example `author`, `token_count`, `session_minutes`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
+Usual keys stay, for example `author`, `className`, `possession`, `secretary`, `token_count`, `session_minutes`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
 
 `scrub_fields` adds words. `scrub_allow` keeps the exact name of a key, and upper case, `-` and `_` do not count. If a name is in both options, the scrubber filters it. The rules for the values still apply to an allowed key.
 
