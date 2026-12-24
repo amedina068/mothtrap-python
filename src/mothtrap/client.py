@@ -22,6 +22,7 @@ from mothtrap._app_data import (
     custom_user_fields,
     exception_fields,
     exception_notes,
+    is_email_key,
     record_extra,
 )
 from mothtrap._logger import SdkLogger, Work, end_work, is_busy, raise_time_limit, start_work
@@ -46,7 +47,7 @@ from mothtrap.scope import (
     sequence,
     writable_scope,
 )
-from mothtrap.scrubber import FILTERED, Scrubber
+from mothtrap.scrubber import FILTERED, Scrubber, is_email
 from mothtrap.serializer import (
     MAX_DEPTH,
     MAX_KEYS,
@@ -689,6 +690,9 @@ class Client:
             moved, removed = custom_user_fields(user, _USER_FIELDS, self.options)
             for option in sorted(removed):
                 self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
+            if not self.options.scrub:
+                # The app never saw these fields go out, so they always obey the key rules.
+                moved = self._scrub_user_data(moved)
             if moved:
                 kept = event.setdefault("user", {})
                 _add_values(kept.setdefault("data", {}), moved, added["user"])
@@ -889,7 +893,7 @@ class Client:
             event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))
         user = event.get("user")
         if isinstance(user, dict) and "data" in user:
-            event["user"] = {**user, "data": scrubber.scrub_deep(user["data"])}
+            event["user"] = {**user, "data": self._scrub_user_data(user["data"])}
         crumbs = event.get("breadcrumbs")
         if isinstance(crumbs, list):
             event["breadcrumbs"] = [self._scrub_breadcrumb(crumb) for crumb in crumbs]
@@ -909,6 +913,20 @@ class Client:
             frames = [self._scrub_frame(frame) for frame in stacktrace["frames"]]
             event["stacktrace"] = {**stacktrace, "frames": frames}
         return event
+
+    def _scrub_user_data(self, data: Any) -> Any:
+        out = self.scrubber.scrub_deep(data)
+        if isinstance(out, dict) and self.options.send_user_email:
+            for key, value in data.items():
+                # The text rules filter an email address. Here, the app asked for it.
+                if (
+                    isinstance(value, str)
+                    and is_email_key(key)
+                    and is_email(value)
+                    and not self.scrubber.is_sensitive(key)
+                ):
+                    out[key] = value
+        return out
 
     def _scrub_request(self, request: dict[str, Any]) -> dict[str, Any]:
         scrubber = self.scrubber

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,7 +29,7 @@ USUAL_KEYS = """
 
 SECRET_KEYS = """
     auth authorization Authorization proxy-authorization authorize_url authorizer
-    authorizacion authorizor
+    authorizacion authorizor authorsecret authorssn authorsession PINs userOTPs token2
     auth_token authToken oauth_token author_token authorToken authors[password]
     access_code accessCode security_code verification_code recovery_code otp_code otpCode
     session session_id sessionId session_key PHPSESSID token tokens access_token
@@ -38,6 +40,16 @@ SECRET_KEYS = """
     SMTPPass userOTPCode coupon[code] pin_code authenticated max_tokens
     creditCard cardNumber userPin pin sid jwt dsn password contraseña clave
 """.split()  # noqa: SIM905
+
+
+# The table is the same for the SDKs in all the languages. Python has no difference.
+TABLE = json.loads((Path(__file__).parent / "keys.json").read_text(encoding="utf-8"))
+
+
+def test_the_table_of_keys_for_all_the_languages() -> None:
+    scrubber = Scrubber()
+    assert [key for key in TABLE["filtered"] if not scrubber.is_sensitive(key)] == []
+    assert [key for key in TABLE["sent"] if scrubber.is_sensitive(key)] == []
 
 
 @pytest.mark.parametrize("key", USUAL_KEYS)
@@ -164,3 +176,30 @@ def test_scrub_allow_applies_to_a_message_template(memory: mothtrap.MemoryTransp
         "Used {promo_token} {token}", params={"promo_token": "A", "token": "B"}
     )
     assert only_event(memory)["message"]["formatted"] == f"Used A {FILTERED}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"error": {"code": "E1"}, "user": {"code": "1234"}},
+        {"pin": 1234, "token_count": 5, "password": None},
+        [{"country": {"code": "MX"}}, {"api_key": ["a", "b"]}],
+        {"text": "from a@example.com", "inner": json.dumps({"pin": 1})},
+    ],
+)
+def test_the_json_text_of_a_value_gets_the_same_rules(value: Any) -> None:
+    scrubber = Scrubber()
+    out = json.loads(scrubber.scrub_deep({"payload": json.dumps(value)})["payload"])
+    assert out == scrubber.scrub_deep({"payload": value})["payload"]
+    assert FILTERED in str(out)
+
+
+def test_a_json_text_with_no_secret_stays_the_same() -> None:
+    for text in ('{ "a":  1, "b": [1.0, 1e3] }', "[1] The first note", "{not json", "[]", ""):
+        assert Scrubber().scrub_deep(text) == text
+
+
+def test_a_json_text_with_too_many_levels() -> None:
+    for text in ("[" * 5000 + "]" * 5000, '{"a":' * 900 + '{"password": "hunter2"}' + "}" * 900):
+        assert "hunter2" not in Scrubber().scrub_deep(text)
+        assert "hunter2" not in Scrubber().scrub_body(text)

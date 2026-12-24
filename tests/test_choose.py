@@ -14,7 +14,7 @@ import mothtrap
 from mothtrap.scope import get_global_scope
 from mothtrap.transport import SendState
 
-from .conftest import events, only_event
+from .conftest import SERVER_KEY, events, only_event
 
 
 class Broken(Exception):
@@ -496,3 +496,19 @@ def test_bad_tags_never_throw(
     start(tags={"bad": Bad(), "good": "1"})
     mothtrap.capture_message("x")
     assert only_event(memory)["tags"]["good"] == "1"
+
+
+def test_none_keeps_the_sdk_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The same as before MOTHTRAP_ENABLED existed.
+    monkeypatch.setenv("MOTHTRAP_ENABLED", "1")
+    assert (
+        mothtrap.init(url="https://e.example.com", key=SERVER_KEY, enabled=None).is_enabled()
+        is False
+    )
+
+
+def test_an_empty_url_keeps_the_sdk_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOTHTRAP_URL", "https://e.example.com")
+    monkeypatch.setenv("MOTHTRAP_KEY", SERVER_KEY)
+    assert mothtrap.init().is_enabled() is True
+    assert mothtrap.init(url="", key="").is_enabled() is False

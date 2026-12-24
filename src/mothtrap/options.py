@@ -119,6 +119,11 @@ class Options:
         return values
 
 
+# The value of ``enabled`` when the app does not give it. None is not this value: it turned
+# the SDK off before MOTHTRAP_ENABLED existed, for example enabled=settings.get("X").
+UNSET: Any = object()
+
+
 def build_options(**values: Any) -> Options:
     """Makes the options from the arguments of ``init()`` and the environment.
 
@@ -133,6 +138,7 @@ def build_options(**values: Any) -> Options:
         raise TypeError("Unknown Mothtrap options: " + ", ".join(unknown) + ".")
 
     deprecated: list[str] = []
+    enabled, debug = values.get("enabled", UNSET), values.get("debug")
 
     def text(name: str) -> str | None:
         value = values.get(name)
@@ -154,8 +160,8 @@ def build_options(**values: Any) -> Options:
         key=text_or_env("key", "KEY"),
         environment=text_or_env("environment", "ENVIRONMENT") or "production",
         release=release,
-        enabled=_switch(values.get("enabled"), "MOTHTRAP_ENABLED", True),
-        debug=_switch(values.get("debug"), "MOTHTRAP_DEBUG", False),
+        enabled=_switch(enabled, "MOTHTRAP_ENABLED", True),
+        debug=_switch(UNSET if debug is None else debug, "MOTHTRAP_DEBUG", False),
         project_root=project_root,
         server_name=text("server_name") or _hostname(),
         dist=text("dist"),
@@ -199,7 +205,7 @@ def _env(name: str, deprecated: list[str]) -> str | None:
 
 def _switch(value: object, env: str, default: bool) -> bool:
     """An option that is on or off. With no value, it reads its environment variable."""
-    if value is None:
+    if value is UNSET:
         value = os.environ.get(env, "").strip() or default
     return value.strip().lower() not in _FALSE if isinstance(value, str) else bool(value)
 

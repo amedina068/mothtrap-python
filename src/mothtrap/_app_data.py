@@ -6,10 +6,12 @@ values come from the ``__dict__`` of an object and from the ``__dict__`` of its 
 
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
 import re
 import types
+import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -33,7 +35,9 @@ SAFE_FIELDS = (
 MAX_SAFE_STRING = 64
 
 # These fields hold a client, a password or a request. They never go out.
-_BLOCKED_FIELDS = frozenset(("config", "request", "response", "headers"))
+_BLOCKED_WORDS = frozenset(("config", "request", "response", "header", "headers", "body"))
+# A plain value with one of these ends goes out, for example "request_id".
+_PLAIN_ENDS = ("id", "status", "time", "count", "size", "method")
 
 # A field of a class with __slots__ and a field of a class of C, for example OSError.errno.
 _MEMBERS = (types.MemberDescriptorType, types.GetSetDescriptorType)
@@ -46,26 +50,34 @@ _RECORD_FIELDS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) 
     "color_message",
 }
 
-# The names of a private field of the user, with no upper case, no "-" and no "_".
-_PRIVATE_USER_FIELDS = {
-    "send_user_email": "email emailaddress mail correo",
-    "send_user_name": "name username userlogin login firstname middlename lastname fullname "
-    "displayname givenname familyname surname nickname nombre apellido apellidos",
-    "send_user_ip": "ipaddress ipaddr clientip remoteaddr remoteip",
-}
-_OPTION_OF = {
-    name: option for option, names in _PRIVATE_USER_FIELDS.items() for name in names.split()
-}
-# A key with one of these words has a phone number, an address or a birth date.
-_CONTACT_WORDS = frozenset(
-    (
-        *("phone", "mobile", "telephone", "cellphone", "cell", "tel", "address", "street"),
-        *("birthday", "birthdate", "birth", "dob"),
-        *("telefono", "celular", "direccion", "calle", "nacimiento"),
-    )
+# The rules read the words of a key with "_" between them, for example "last_login_ip".
+# The words are in English and in Spanish.
+#
+# A usual end after a private word, for example "phone_verified" and "email_count".
+_NOT_PRIVATE = (
+    r"(?!(?:.*_)?(?:ids?|count|type|status|verified|confirmed|enabled|subscribed|provider"
+    r"|domain|frequency|app|os|version|[a-z]+_at)$)"
 )
-_WORD = re.compile(r"[a-z]+")
-_IP_WORD = re.compile(r"(?<![a-z0-9])(?:ip|ips|ipv4|ipv6|remote_addr)(?![a-z0-9])")
+# Only on the first level: a nested name is often the name of a plan or of a team.
+_FIRST_LEVEL_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)\d*\Z")
+_PERSON_NAME = re.compile(
+    r"(?:\A|_)(?:(?:first|middle|last|full|given|family|display|maiden|legal|preferred|real"
+    r"|screen|nick|user|sur|fore)_?names?|apellidos?)\d*(?:_|\Z)"
+    r"|(?:\A|_)nombres?\d*_|_nombres?\d*\Z"
+)
+_EMAIL = re.compile(
+    r"(?:\A|_)(?:e_?mails?|mails?|correos?)(?:_?address)?\d*(?:_|\Z)" + _NOT_PRIVATE
+)
+_IP = re.compile(
+    r"(?:\A|_)(?:(?:client|remote|user)?ips?\d*|ip_?v[46]|ip_?addr(?:ess(?:es)?)?"
+    r"|remote_?addr(?:ess)?)(?:_|\Z)"
+)
+_CONTACT = re.compile(
+    r"(?:\A|_)(?:(?:tele|cell)?phones?|mobiles?|cell|tel|whatsapp|address(?:es)?|streets?"
+    r"|birth|birthdays?|birthdates?|dob|telefonos?|celular(?:es)?|movil(?:es)?"
+    r"|direccion(?:es)?|domicilios?|calles?|nacimiento|cumpleanos)\d*(?:_|\Z)" + _NOT_PRIVATE
+)
+_NO_WORD = re.compile(r"[^a-z0-9]+")
 
 
 def attributes(error: BaseException) -> dict[str, Any]:
@@ -88,13 +100,16 @@ def exception_fields(error: BaseException, send_all: bool = False) -> dict[str, 
             found[name] = value
     if send_all:
         for name, value in _limited(own.items()):
-            if (
-                isinstance(name, str)
-                and not name.startswith("_")
-                and name.lower() not in _BLOCKED_FIELDS
-            ):
+            if isinstance(name, str) and not name.startswith("_") and not _is_blocked(name, value):
                 found[name] = value
     return found
+
+
+def _is_blocked(name: str, value: Any) -> bool:
+    words = _words(name).split("_")
+    if _BLOCKED_WORDS.isdisjoint(words):
+        return False
+    return len(words) == 1 or words[-1] not in _PLAIN_ENDS or _safe_value(value) is None
 
 
 def _class_value(error: BaseException, name: str) -> Any:
@@ -181,37 +196,49 @@ def custom_user_fields(
     )
     allowed = frozenset(squash_key(name) for name in options.scrub_allow)
 
-    def clean(value: Any) -> Any:
+    def clean(value: Any, is_first: bool = False) -> Any:
         if isinstance(value, list):
             return [clean(item) for item in value]
         if not isinstance(value, dict):
             return value
         out: dict[str, Any] = {}
         for key, item in value.items():
-            name = squash_key(key)
-            option = "send_user_ip" if _IP_WORD.search(_words(key)) else _OPTION_OF.get(name)
-            if option is not None:
-                if getattr(options, option):
-                    out[key] = item
-                else:
-                    removed.add(option)
-            elif options.scrub and name not in allowed and _is_contact(key):
-                out[key] = FILTERED
-            else:
+            option = None if isinstance(item, bool) else _option_of(key, is_first)
+            if option == "scrub_allow":
+                out[key] = item if squash_key(key) in allowed else FILTERED
+            elif option is None:
                 out[key] = clean(item)
+            elif getattr(options, option):
+                out[key] = item
+            else:
+                removed.add(option)
         return out
 
-    found: dict[Any, Any] = clean(moved)
+    found: dict[Any, Any] = clean(moved, is_first=True)
     return found, removed
 
 
+def _option_of(key: str, is_first: bool) -> str | None:
+    """The option that a private field of the user needs, or None for another field."""
+    words = _words(key)
+    if is_email_key(key):
+        return "send_user_email"
+    if _IP.search(words):
+        return "send_user_ip"
+    if _PERSON_NAME.search(words) or (is_first and _FIRST_LEVEL_NAME.match(words)):
+        return "send_user_name"
+    return "scrub_allow" if _CONTACT.search(words) else None
+
+
+def is_email_key(key: str) -> bool:
+    return _EMAIL.search(_words(key)) is not None
+
+
+@functools.lru_cache(maxsize=512)
 def _words(key: str) -> str:
-    """The words of the key with "_" between them, for example "last_login_ip"."""
-    return split_key(key.replace("IPv", "Ipv"))
-
-
-def _is_contact(key: str) -> bool:
-    return not _CONTACT_WORDS.isdisjoint(_WORD.findall(_words(key)))
+    plain = unicodedata.normalize("NFKD", key.replace("IPv", "Ipv"))
+    letters = "".join(char for char in plain if not unicodedata.combining(char))
+    return _NO_WORD.sub("_", split_key(letters)).strip("_")
 
 
 def _limited(items: Iterable[tuple[Any, Any]]) -> Iterable[tuple[Any, Any]]:

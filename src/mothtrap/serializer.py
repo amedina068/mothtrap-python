@@ -97,13 +97,33 @@ def in_budget(convert: Callable[..., str], *args: Any) -> str:
     return TRUNCATED if found is None else found
 
 
+class CutText(str):
+    """A text that the SDK cut. It keeps the next characters for the scrubber.
+
+    A cut inside "https://user:password@host" hides the password from the rules, because
+    they look for the "@". Thus the scrubber reads ``source`` and then cuts again.
+    """
+
+    source: str
+    # True when ``source`` is the full text.
+    is_full: bool
+
+
+# The number of characters that the scrubber reads after a cut.
+CUT_MARGIN = 1024
+
+
 def cut(text: str, max_length: int) -> str:
     """Cuts a string to a number of characters, with "..." at the end."""
     if len(text) <= max_length:
         return text
     if max_length <= 3:
         return text[:max_length]
-    return text[: max_length - 3] + "..."
+    source, is_full = (text.source, text.is_full) if type(text) is CutText else (text, True)
+    out = CutText(source[: max_length - 3] + "...")
+    out.source = source[: max_length + CUT_MARGIN]
+    out.is_full = is_full and len(out.source) == len(source)
+    return out
 
 
 def type_name(value: object) -> str:
@@ -186,7 +206,7 @@ class _Serializer:
         if isinstance(value, str):
             return cut(value, self.max_string)
         if isinstance(value, (bytes, bytearray, memoryview)):
-            return cut(safe_repr(bytes(value[: self.max_string])), self.max_string)
+            return cut(safe_repr(bytes(value[: self.max_string + CUT_MARGIN])), self.max_string)
         if isinstance(value, enum.Enum):
             return self.value(value.value, depth)
         if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):

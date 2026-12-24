@@ -20,6 +20,7 @@ from mothtrap.client import Client
 from mothtrap.options import (
     MAX_QUEUE_BYTES,
     OUTAGE_PAUSE_SECONDS,
+    UNSET,
     BeforeBreadcrumb,
     BeforeSend,
     Patterns,
@@ -55,7 +56,7 @@ def init(
     url: str | None = None,
     key: str | None = None,
     *,
-    enabled: bool | str | None = None,
+    enabled: bool | str | None = UNSET,
     environment: str | None = None,
     release: str | None = None,
     dist: str | None = None,
