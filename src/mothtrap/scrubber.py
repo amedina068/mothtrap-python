@@ -100,7 +100,7 @@ PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
 
 # "ssn" and "dsn" match at the start of a part. In the middle of a name, a vowel after them
 # is the start of a usual word with "n": "className", "goodsNumber".
-_SSN_OR_DSN = re.compile(r"(?:\A|[_.\[\]])[sd]sn|[sd]sn(?:url|enc|[^aeiou]|\Z)")
+_SSN_OR_DSN = re.compile(r"(?:\A|[_.\[\]])[sd]sn|[sd]sn(?:url|enc|id|[^aeiou]|\Z)")
 
 # Short words that match only the last part. So "db_pass" matches and "pass_rate"
 # does not. "boarding_pass" does not match.

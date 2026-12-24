@@ -69,6 +69,7 @@ SECRET_SHORT_WORDS = """
     ssn SSN user_ssn userSsn userSSN userssn user[ssn] user.ssn last4ssn ssn2 userssn2 ssnlast4
     ssn_last4 ssnhash ssnNumber SSNumber SSNo SSNs user_ssns userssns authorssn
     userssnlast4 customerssnnumber patientssnhash USERSSNENCRYPTED mysqldsnurl
+    customerssnid DBSSNID
     dsn DSN DSNs databaseDsn mysqldsn dbdsn dsnurl dsnUrl db[dsn] db_dsn dsn2 boardsn dsname
     auth authentication authenticated authenticator authentification authenticity_token
     session pos_session posSession possession_token sessid PHPSESSID assess_session
