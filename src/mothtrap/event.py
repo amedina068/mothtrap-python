@@ -138,7 +138,7 @@ class EventFactory:
             module = type(current).__module__
             if module and module != "builtins":
                 item["module"] = cut(module, 256)
-            message = _exception_message(current)
+            message = exception_message(current)
             if message:
                 item["message"] = cut(message, 8192)
             if source is None or parent_id is None:
@@ -255,10 +255,18 @@ def exception_tree(
     return out
 
 
-def _exception_message(error: BaseException) -> str:
+def exception_message(error: BaseException) -> str:
     try:
         if isinstance(error, KeyError) and len(error.args) == 1:
             return repr(error.args[0])
         return str(error)
     except Exception:
         return "<the message of the exception failed to convert to text>"
+
+
+def record_text(record: logging.LogRecord) -> str:
+    """The text of a log record with its arguments."""
+    try:
+        return record.getMessage()
+    except Exception:
+        return safe_str(record.msg)

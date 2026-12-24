@@ -71,7 +71,13 @@ _active: Marks[_Budget] = Marks()
 
 @contextmanager
 def repr_budget() -> Iterator[None]:
-    """All the serialize() calls in the block share one time budget."""
+    """All the serialize() calls in the block share one time budget.
+
+    A block in another block uses the budget of the outer one.
+    """
+    if _active.get() is not None:
+        yield
+        return
     budget = _Budget()
     old = _active.set(budget)
     try:

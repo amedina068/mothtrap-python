@@ -110,6 +110,12 @@ class SdkLogger:
         if self._debug:
             self._write(logging.DEBUG, message)
 
+    def lost(self, cause: str, count: int = 1) -> None:
+        """Tells in the debug log why an event did not go out. It has no data of the event."""
+        if self._debug:
+            events = "1 event" if count == 1 else f"{count} events"
+            self.debug(f"The SDK did not send {events}. The cause is {cause}.")
+
     def _write(self, level: int, message: str) -> None:
         for secret in self._secrets:
             message = message.replace(secret, _FILTERED)

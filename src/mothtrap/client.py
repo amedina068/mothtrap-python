@@ -7,16 +7,26 @@ from __future__ import annotations
 
 import decimal
 import json
+import logging
 import random
 import sys
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from typing import Any
 
 from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
 from mothtrap._request import RequestInfo, trace_from
+from mothtrap._rules import Rules
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
-from mothtrap.event import EventFactory, format_time, normalize_level
+from mothtrap.event import (
+    EventFactory,
+    exception_message,
+    format_time,
+    interpolate,
+    normalize_level,
+    record_text,
+)
 from mothtrap.options import Options, is_header_safe, key_problem, url_problem
 from mothtrap.scope import (
     MAX_BREADCRUMBS,
@@ -37,7 +47,7 @@ from mothtrap.serializer import (
     serialize,
     type_name_of,
 )
-from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
+from mothtrap.transport import REFUSED, BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
 # The longest search in a chain of exceptions.
@@ -46,6 +56,8 @@ MAX_CAUSES = 50
 _ID_TYPES = (uuid.UUID, decimal.Decimal)
 CAPTURED_MARKER = "__mothtrap_captured__"
 BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
+
+_NO_BUDGET = nullcontext()
 
 Event = dict[str, Any]
 Hint = dict[str, Any]
@@ -71,6 +83,8 @@ class Client:
         for name in options.deprecated_env:
             new_name = "MOTHTRAP_" + name.removeprefix("RUSTYBAR_")
             self.logger.error(f"{name} is deprecated. Rename it to {new_name}.")
+        self.rules = Rules(options, self.logger)
+        self._tags = self._read_tags(options.tags)
         self.events = EventFactory(options)
         self.scrubber = Scrubber(options.scrub_fields)
         self._integrations: list[str] = list(options.integrations)
@@ -125,6 +139,7 @@ class Client:
         level: str | int | None = None,
         mechanism: Mapping[str, Any] | None = None,
         fields: Fields | None = None,
+        record: logging.LogRecord | None = None,
     ) -> str | None:
         """Captures an exception. Returns the event id, or None.
 
@@ -132,19 +147,28 @@ class Client:
         ``except`` block handles. A second capture of the same exception
         object does nothing, unless a new request started after the first one.
         ``fields`` can be a function: the client calls it only
-        when it builds the event.
+        when it builds the event. ``record`` is the log record that has the exception.
         """
         try:
             if error is None:
                 error = sys.exc_info()[1]
                 if error is None:
                     return None
-            if not self.options.enabled:
-                return None
             if _mark_of(error) is not None:
                 return None
+            found = error
+
+            def texts() -> Iterator[str]:
+                yield exception_message(found)
+                if record is not None:
+                    yield record_text(record)
+
+            def refusal() -> str | None:
+                name = normalize_level(level, "error")
+                return self._refusal(name, texts, error=found, record=record)
+
             return self._capture(
-                self._exception_event, error, level, mechanism, fields, marked=error
+                refusal, self._exception_event, error, level, mechanism, fields, marked=error
             )
         except Exception as failure:
             # Near the recursion limit, also the logger can fail.
@@ -182,14 +206,33 @@ class Client:
         *,
         formatted: str | None = None,
         fields: Fields | None = None,
+        record: logging.LogRecord | None = None,
     ) -> str | None:
         """Captures a message.
 
         A placeholder such as ``{order}`` takes its value from ``params``,
         and the event keeps the template for the grouping.
         """
+
+        def texts() -> Iterator[str]:
+            if record is not None:
+                yield record_text(record)
+                if isinstance(record.msg, str):
+                    yield record.msg
+                return
+            yield safe_str(message, MAX_EVENT_BYTES)
+            if formatted is not None:
+                yield formatted
+            elif isinstance(params, Mapping):
+                yield interpolate(safe_str(message, MAX_EVENT_BYTES), params)
+
+        def refusal() -> str | None:
+            return self._refusal(normalize_level(level, "info"), texts, record=record)
+
         try:
-            return self._capture(self._message_event, message, level, params, formatted, fields)
+            return self._capture(
+                refusal, self._message_event, message, level, params, formatted, fields
+            )
         except Exception as failure:
             try:
                 self.logger.failure("capture_message", failure)
@@ -199,8 +242,18 @@ class Client:
 
     def capture_event(self, event: Event, hint: Hint | None = None) -> str | None:
         """Captures an event in the shape of PROTOCOL.md, section 10."""
+
+        def refusal() -> str | None:
+            level = event.get("level")
+            return self._refusal(
+                normalize_level(level if isinstance(level, (str, int)) else None, "error"),
+                lambda: _event_texts(event),
+                transaction=event.get("transaction"),
+                logger=event.get("logger"),
+            )
+
         try:
-            return self._capture(lambda: (dict(event), hint or {}))
+            return self._capture(refusal, lambda: (dict(event), hint or {}))
         except Exception as failure:
             try:
                 self.logger.failure("capture_event", failure)
@@ -210,16 +263,18 @@ class Client:
 
     def _capture(
         self,
-        build: Callable[..., tuple[Event, Hint] | None],
+        refusal: Callable[[], str | None],
+        build: Callable[..., tuple[Event, Hint]],
         *args: Any,
         marked: BaseException | None = None,
     ) -> str | None:
         """Builds an event and gives it to the worker.
 
         The cheap checks come first. When the SDK drops the event in any case
-        (an outage pause, a rate limit, a full queue, the sample rate), the
-        app does not pay for the frames and the scrub.
+        (the rules of the app, an outage pause, a rate limit, a full queue, the
+        sample rate), the app does not pay for the frames and the scrub.
 
+        ``refusal`` returns the rule of the app that ignores the event, or None.
         ``marked`` is the exception that gets the mark. The mark comes before the sample
         rate, so that a later capture of this object does not get one more chance. If no
         event comes out, for example because ``before_send`` dropped it, the mark goes away.
@@ -229,28 +284,42 @@ class Client:
         work = Work()
         token = start_work(work)
         try:
+            if not self.options.enabled:
+                self.logger.lost("the option enabled")
+                return None
             worker = self._worker
-            if worker is None or not self.options.enabled:
+            if worker is None:
+                self.logger.lost("that the SDK has no valid URL and key")
                 return None
-            if marked is not None:
-                _attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
-            rate = self.options.sample_rate
-            if rate < 1.0 and random.random() >= rate:
-                return None
-            if self._blocked():
-                worker.count_unsent()
-                return None
-            if worker.is_full():
-                worker.refuse("event")
-                return None
-            prepared = None
-            try:
-                with repr_budget():
-                    built = build(*args)
-                    prepared = self._prepare(*built) if built is not None else None
-            finally:
-                if prepared is None and marked is not None:
-                    _attributes(marked).pop(CAPTURED_MARKER, None)
+            with repr_budget() if self.rules.messages else _NO_BUDGET:
+                try:
+                    cause = refusal()
+                except Exception as failure:
+                    # A rule that fails ignores nothing. The text can have private data.
+                    self.logger.error(f"An ignore rule raised {type(failure).__name__}.")
+                    cause = None
+                if cause is not None:
+                    self.logger.lost(cause)
+                    return None
+                if marked is not None:
+                    _attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
+                rate = self.options.sample_rate
+                if rate < 1.0 and random.random() >= rate:
+                    self.logger.lost("the option sample_rate")
+                    return None
+                if self._blocked():
+                    worker.count_unsent()
+                    return None
+                if worker.is_full():
+                    worker.refuse("event")
+                    return None
+                prepared = None
+                try:
+                    with repr_budget():
+                        prepared = self._prepare(*build(*args))
+                finally:
+                    if prepared is None and marked is not None:
+                        _attributes(marked).pop(CAPTURED_MARKER, None)
             if prepared is None:
                 return None
             data, size = prepared
@@ -268,9 +337,7 @@ class Client:
         level: str | int | None,
         mechanism: Mapping[str, Any] | None,
         fields: Fields | None,
-    ) -> tuple[Event, Hint] | None:
-        if self._ignored(error):
-            return None
+    ) -> tuple[Event, Hint]:
         more = _read_fields(fields)
         found = dict(mechanism or {})
         found.setdefault("type", "generic")
@@ -402,10 +469,69 @@ class Client:
         state = self.state
         if state is None:
             return False
-        if state.is_paused() or state.disabled_reason() is not None or state.is_blocked("event"):
-            state.count_dropped("event")
-            return True
-        return False
+        if state.is_paused():
+            cause = "an outage pause"
+        elif state.disabled_reason() is not None:
+            cause = REFUSED
+        elif state.is_blocked("event"):
+            cause = "a rate limit"
+        else:
+            return False
+        state.count_dropped("event")
+        self.logger.lost(cause)
+        return True
+
+    def _refusal(
+        self,
+        level: str,
+        texts: Callable[[], Iterable[str]],
+        *,
+        error: BaseException | None = None,
+        record: logging.LogRecord | None = None,
+        transaction: Any = None,
+        logger: Any = None,
+    ) -> str | None:
+        """The rule of the app that ignores the event, or None. The cheap rules come first."""
+        rules = self.rules
+        if rules.is_active:
+            scope, base = read_scope(), get_global_scope()
+            wanted = scope.level or base.level
+            if rules.is_too_low(normalize_level(wanted, level) if wanted else level):
+                return "the option min_level"
+            name = record.name if record is not None else logger
+            if rules.loggers and isinstance(name, str) and rules.ignores_logger(name):
+                return "the option ignore_loggers"
+        if error is not None and self._ignored(error):
+            return "the option ignore_exceptions"
+        if rules.transactions:
+            found = transaction or self._transaction(scope, base)
+            if isinstance(found, str) and rules.ignores_transaction(found):
+                return "the option ignore_transactions"
+        if rules.messages and rules.ignores_message(texts()):
+            return "the option ignore_messages"
+        return None
+
+    def _transaction(self, current: Scope, base: Scope) -> str | None:
+        if current.transaction:
+            return current.transaction
+        if current.transaction_factory is not None:
+            try:
+                found = current.transaction_factory()
+                if found:
+                    return found
+            except Exception:
+                pass  # The route of a framework can have another shape.
+        return base.transaction
+
+    def _read_tags(self, tags: Any) -> dict[str, str]:
+        """The option ``tags``. A value that fails becomes the name of its type."""
+        if not isinstance(tags, Mapping):
+            self.logger.error("The option tags must be a dict. The SDK ignores the option.")
+            return {}
+        scope = Scope()
+        for key, value in tags.items():
+            scope.set_tag(str(key), value if isinstance(value, bool) else safe_str(value, 200))
+        return scope.tags
 
     def _ignored(self, error: BaseException) -> bool:
         names: set[str] | None = None
@@ -429,7 +555,10 @@ class Client:
         Thus the caller drops the data. The line has no text of the exception,
         because this text can have the same private data.
         """
-        self.logger.error(f"{hook} raised {type(error).__name__}. The SDK dropped the {what}.")
+        self.logger.error(
+            f"{hook} raised {type(error).__name__}. The SDK dropped the {what}.",
+            repeat=self.logger.debug_enabled,
+        )
 
     def _prepare(self, event: Event, hint: Hint) -> tuple[Event, int] | None:
         event = self._apply_scopes(event, get_global_scope(), read_scope())
@@ -440,6 +569,7 @@ class Client:
                 self._hook_failure("An event processor", failure, "event")
                 return None
             if changed is None:
+                self.logger.lost("an event processor")
                 return None
             event = changed
         event = self._filter_user(event)
@@ -454,6 +584,7 @@ class Client:
                 self._hook_failure("before_send", failure, "event")
                 return None
             if changed is None:
+                self.logger.lost("the option before_send")
                 return None
             event = self._apply_budget(changed)
         return self._fit_size(event)
@@ -462,8 +593,8 @@ class Client:
         user = current.user if current.user is not None else base.user
         if user is not None and "user" not in event:
             event["user"] = dict(user)
-        for name in ("tags", "extra"):
-            merged = {**getattr(base, name), **getattr(current, name)}
+        for name, first in (("tags", self._tags), ("extra", {})):
+            merged = {**first, **getattr(base, name), **getattr(current, name)}
             own = event.get(name)
             if isinstance(own, dict):
                 merged.update(own)
@@ -483,9 +614,10 @@ class Client:
         level = current.level or base.level
         if level:
             event["level"] = normalize_level(level, str(event.get("level", "error")))
-        transaction = current.transaction or base.transaction
-        if transaction and "transaction" not in event:
-            event["transaction"] = transaction
+        if "transaction" not in event:
+            transaction = self._transaction(current, base)
+            if transaction:
+                event["transaction"] = transaction
         crumbs = [*base.breadcrumbs, *current.breadcrumbs]
         if crumbs and self.options.max_breadcrumbs > 0:
             own_crumbs = event.get("breadcrumbs")
@@ -770,7 +902,8 @@ class Client:
             if size <= MAX_EVENT_BYTES:
                 return event, size
         self.logger.error(
-            "The SDK dropped an event that was larger than 1 MiB after it removed optional data."
+            "The SDK dropped an event that was larger than 1 MiB after it removed optional data.",
+            repeat=self.logger.debug_enabled,
         )
         return None
 
@@ -833,6 +966,20 @@ def _mark_of(error: BaseException) -> _Mark | None:
     """
     mark = _attributes(error).get(CAPTURED_MARKER)
     return mark if isinstance(mark, _Mark) and mark > read_scope().started else None
+
+
+def _event_texts(event: Event) -> Iterator[str]:
+    """The texts of an event in the shape of the protocol, for ``ignore_messages``."""
+    message = event.get("message")
+    found = [message]
+    if isinstance(message, dict):
+        found = [message.get("formatted"), message.get("template")]
+    exceptions = event.get("exceptions")
+    if isinstance(exceptions, list) and exceptions and isinstance(exceptions[0], dict):
+        found.append(exceptions[0].get("message"))
+    for text in found:
+        if isinstance(text, str):
+            yield text
 
 
 def _read_fields(fields: Fields | None) -> Mapping[str, Any]:

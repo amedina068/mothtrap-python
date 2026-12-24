@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 MAX_BREADCRUMBS = 100
 
 RequestFactory = Callable[[], "RequestInfo | None"]
+TransactionFactory = Callable[[], str | None]
 
 # The order of the isolation scopes and of the captured exceptions. With it, the
 # client knows if a request started after an exception object was captured.
@@ -66,6 +67,7 @@ class Scope:
         self.transaction: str | None = None
         self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory: RequestFactory | None = None
+        self.transaction_factory: TransactionFactory | None = None
         # The place in ``sequence`` of the isolation scope that this scope comes from.
         self.started = 0
         self._thread: int | None = None
@@ -82,6 +84,7 @@ class Scope:
         scope.transaction = self.transaction
         scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
         scope.request_factory = self.request_factory
+        scope.transaction_factory = self.transaction_factory
         scope.started = self.started
         return scope
 
@@ -131,6 +134,13 @@ class Scope:
         """Sets the function that reads the request data at capture time."""
         self.request_factory = factory
 
+    def set_transaction_factory(self, factory: TransactionFactory | None) -> None:
+        """Sets the function that finds the transaction at capture time.
+
+        The SDK calls it only when ``transaction`` is not set.
+        """
+        self.transaction_factory = factory
+
     def add_breadcrumb(self, breadcrumb: dict[str, Any]) -> None:
         self.breadcrumbs.append(breadcrumb)
 
@@ -148,6 +158,7 @@ class Scope:
         self.transaction = None
         self.breadcrumbs = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory = None
+        self.transaction_factory = None
 
     def _claim(self) -> Scope:
         self._thread, self._task = _owner()
@@ -283,5 +294,6 @@ def _isolated() -> Scope:
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
+    scope.transaction_factory = None
     scope.started = next(sequence)
     return scope._claim()

@@ -4,6 +4,19 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+### Added
+
+- The options `ignore_messages`, `ignore_transactions` and `ignore_loggers` drop the events that match a text or a compiled pattern. An ignored logger also gives no breadcrumbs.
+- The option `min_level`: the lowest level of the events that go out.
+- The option `tags`: the tags of all the events. A new request or task keeps them.
+- The environment variables `MOTHTRAP_ENABLED` and `MOTHTRAP_DEBUG`. An argument of `init()` wins over them.
+- With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
+- An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
+
+### Changed
+
+- The ignore rules apply before `sample_rate`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

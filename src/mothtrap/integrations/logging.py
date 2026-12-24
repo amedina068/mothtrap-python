@@ -25,6 +25,7 @@ import sys
 from typing import Any
 
 from mothtrap._logger import LOGGER_NAME, is_busy
+from mothtrap.event import record_text
 from mothtrap.serializer import cut, in_budget, safe_str, serialize
 
 # The handler that init() connects to all the loggers.
@@ -93,12 +94,16 @@ class MothtrapHandler(logging.Handler):
             client = get_client()
             if client is None:
                 return
+            if client.rules.loggers and client.rules.ignores_logger(record.name):
+                if result == _EVENT:
+                    client.logger.lost("the option ignore_loggers")
+                return
             setattr(record, _RESULT, result)
             if result == _EVENT:
                 self._capture(client, record)
             else:
                 client.add_breadcrumb(
-                    _formatted(record),
+                    record_text(record),
                     cut(record.name, 64),
                     type="error" if level >= logging.ERROR else "default",
                     level=level,
@@ -118,13 +123,14 @@ class MothtrapHandler(logging.Handler):
         fields = functools.partial(_fields, record)
         if error is None:
             fields = functools.partial(_message_fields, client, record)
-            client.capture_message("", record.levelno, fields=fields)
+            client.capture_message("", record.levelno, fields=fields, record=record)
         elif not client.was_captured(error):
             client.capture_exception(
                 error,
                 level=record.levelno,
                 mechanism={"type": "logging", "handled": True},
                 fields=fields,
+                record=record,
             )
 
 
@@ -149,7 +155,7 @@ def _is_django_client_error(record: logging.LogRecord) -> bool:
 
 def _fields(record: logging.LogRecord) -> dict[str, Any]:
     """The fields that the event gets from the record. It runs in the repr() budget."""
-    message: dict[str, Any] = {"formatted": cut(in_budget(_formatted, record), 8192)}
+    message: dict[str, Any] = {"formatted": cut(in_budget(record_text, record), 8192)}
     params = _params(record)
     if params:
         template = record.msg if isinstance(record.msg, str) else in_budget(safe_str, record.msg)
@@ -175,13 +181,6 @@ def _params(record: logging.LogRecord) -> list[Any]:
     if isinstance(args, tuple):
         return list(args)
     return [args]
-
-
-def _formatted(record: logging.LogRecord) -> str:
-    try:
-        return record.getMessage()
-    except Exception:
-        return safe_str(record.msg)
 
 
 def _reaches_root(logger: Any) -> bool:

@@ -70,6 +70,9 @@ WORKER_MAX_SECONDS = 5.0
 # After this time, a start of the background thread that did not end counts as failed.
 THREAD_START_SECONDS = 5.0
 
+# The cause for the debug log after an answer that turns the client off.
+REFUSED = "that the server refused the key or the URL"
+
 _TURN_OFF_STATUSES = frozenset((401, 403, 404, 405))
 _RETRY_STATUSES = frozenset((408, 500, 502, 503, 504))
 
@@ -276,6 +279,7 @@ class HttpTransport:
             for item in items:
                 if self.state.is_blocked(item["type"]):
                     self.state.count_dropped(item["type"])
+                    self._logger.lost("a rate limit")
                 else:
                     ready.append(item)
             results: list[SendResult] = []
@@ -292,6 +296,8 @@ class HttpTransport:
         if self.state.disabled_reason() is not None or self.state.is_paused():
             for item in items:
                 self.state.count_dropped(item["type"])
+            paused = self.state.is_paused()
+            self._logger.lost("an outage pause" if paused else REFUSED, len(items))
             return []
         # The first send after an outage pause is the probe. It has no retry.
         max_retries = 0 if self.state.needs_probe() else self._max_retries
@@ -400,7 +406,8 @@ class HttpTransport:
 
             detail = "" if code or data is not None else " with a body that is not JSON"
             self._logger.error(
-                f"The server answered {_status(status, code)}{detail}. The SDK dropped the batch."
+                f"The server answered {_status(status, code)}{detail}. The SDK dropped the batch.",
+                repeat=self._logger.debug_enabled,
             )
             return [result]
 
@@ -778,6 +785,7 @@ class BackgroundWorker:
                     # never sends old items after the pause.
                     self._state.count_dropped(str(message[1].get("type")))
                     self._release(1, message[2])
+                    self._logger.lost("an outage pause")
                     continue
                 if not batch:
                     first = time.monotonic()

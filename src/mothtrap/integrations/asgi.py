@@ -103,6 +103,8 @@ class MothtrapASGIMiddleware:
         answered: list[tuple[BaseException, TracebackType | None]] = []
         with isolation_scope() as current:
             current.set_request_factory(_factory(scope, recorder))
+            # The router finds the route later, so a handled capture asks for it then.
+            current.set_transaction_factory(lambda: _transaction(scope))
 
             async def watch(message: Message) -> None:
                 # An exception handler of Starlette sends its answer in its except block.
