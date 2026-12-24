@@ -18,6 +18,7 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - The transaction of a FastAPI or Starlette route has the prefixes of its routers and mounts, for example `GET /api/v1/users/{id}`. Before, it was `GET /users/{id}`. If the prefix of a mount is not certain, the transaction has only the route of the mounted app.
 - The text rules of the scrubber also apply to `extra`, the contexts, the data of the user and of the breadcrumbs, and the local variables. Thus the password of a URL and an email address there become `[Filtered]`.
 - One exception object that the app raises again in a new request sends a new event. Before, only its first capture sent an event.
+- The app can use one object of `new_scope()` or `isolation_scope()` more than one time, also in many threads or tasks at the same time. Before, the second use raised an error.
 - A `QuerySet` of Django in the event data is a text such as `[QuerySet of shop.models.Order]`, not its rows. A model is its class and its primary key, for example `[shop.models.Order 7]`, not its `str()`. If the key is not an `int` or a `uuid.UUID`, the text has only the class.
 - The README tells to add the ASGI middleware last. Before that, the SDK did not see the errors of the other middleware.
 

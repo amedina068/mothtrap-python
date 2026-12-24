@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import gc
+import sys
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -211,3 +214,183 @@ def test_a_scope_can_decorate_a_function(sdk: mothtrap.MemoryTransport) -> None:
     before = dict(get_current_scope().tags)
     assert work(1) == {"depth": "1"}
     assert get_current_scope().tags == before
+
+
+# One block object that the app uses more than one time
+
+
+@pytest.mark.parametrize("make", [mothtrap.new_scope, mothtrap.isolation_scope])
+def test_one_block_inside_itself(sdk: mothtrap.MemoryTransport, make: Callable[[], Any]) -> None:
+    before, block = get_current_scope(), make()
+    for _ in range(2):
+        with block as first:
+            with block as second:
+                assert second is not first
+                with pytest.raises(FrozenError), block:
+                    raise FrozenError()
+                assert get_current_scope() is second
+            assert get_current_scope() is first
+        assert get_current_scope() is before
+
+
+def test_one_block_in_threads_at_the_same_time(sdk: mothtrap.MemoryTransport) -> None:
+    block, barrier = mothtrap.new_scope(), threading.Barrier(4)
+    turns = [threading.Event() for _ in range(5)]
+    faults: list[int] = []
+
+    def work(number: int) -> None:
+        before = writable_scope()
+        with block as first:
+            mothtrap.set_tag("thread", str(number))
+            with block:
+                barrier.wait(10)
+                # The threads leave the block in the order in which they came.
+                turns[number].wait(10)
+            if get_current_scope() is not first or first.tags != {"thread": str(number)}:
+                faults.append(number)
+        if get_current_scope() is not before or before.tags:
+            faults.append(number)
+        turns[number + 1].set()
+
+    threads = [threading.Thread(target=work, args=(number,)) for number in range(4)]
+    turns[0].set()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert turns[4].is_set()
+    assert faults == []
+
+
+def test_one_block_in_asyncio_tasks_at_the_same_time(sdk: mothtrap.MemoryTransport) -> None:
+    block = mothtrap.isolation_scope()
+
+    async def work(number: int, outer: Scope) -> None:
+        with block as first:
+            mothtrap.set_tag("task", str(number))
+            await asyncio.sleep(0.01 * (number % 3))
+            with block:
+                await asyncio.sleep(0.01 * (number % 2))
+            assert get_current_scope() is first
+            assert first.tags == {"task": str(number)}
+        assert get_current_scope() is outer
+
+    async def main() -> None:
+        # The tasks start inside the block, so each one also has a copy of this entry.
+        before = get_current_scope()
+        with block as outer:
+            await asyncio.gather(*(work(number, outer) for number in range(12)))
+            assert get_current_scope() is outer
+        assert get_current_scope() is before
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("last", ["first", "second"])
+def test_one_block_with_one_scope_in_two_threads(last: str) -> None:
+    """The scope is the same object, so it cannot tell which thread ends the block."""
+    block, both, gone = use_scope(Scope()), threading.Barrier(2), threading.Event()
+    restored: dict[str, bool] = {}
+
+    def work(name: str) -> None:
+        with use_scope(Scope()) as own:
+            with block:
+                both.wait(10)
+                if name == last:
+                    gone.wait(10)
+            restored[name] = get_current_scope() is own
+        if name != last:
+            gone.set()
+
+    threads = [threading.Thread(target=work, args=(name,)) for name in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert restored == {"first": True, "second": True}
+
+
+@pytest.mark.parametrize("make", [mothtrap.new_scope, lambda: use_scope(Scope())])
+def test_one_block_in_two_tasks_where_the_first_ends_last(make: Callable[[], Any]) -> None:
+    block, order = make(), []
+
+    async def work(name: str, wait: asyncio.Event, done: asyncio.Event) -> None:
+        with use_scope(Scope()) as own:
+            with block:
+                await wait.wait()
+            assert get_current_scope() is own
+        order.append(name)
+        done.set()
+
+    async def main() -> None:
+        started, second_ended = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(work("first", second_ended, asyncio.Event()))
+        second = asyncio.create_task(work("second", started, second_ended))
+        await asyncio.sleep(0)
+        started.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(main())
+    assert order == ["second", "first"]
+
+
+def test_one_block_that_ends_in_another_context(sdk: mothtrap.MemoryTransport) -> None:
+    block = mothtrap.new_scope()
+
+    def steps() -> Iterator[None]:
+        with block:
+            yield
+
+    # The two generators start and end in contexts of their own, as FastAPI does it for a
+    # dependency with ``yield``.
+    with block as outer:
+        first, second = steps(), steps()
+        for step in (first, second, first, second):
+            contextvars.copy_context().run(next, step, None)
+        assert get_current_scope() is outer
+
+        # Here the context at the end has a copy of the scope of the block.
+        third, inside = steps(), contextvars.copy_context()
+        inside.run(next, third)
+        later = inside.copy()
+        later.run(next, third, None)
+        assert later.run(get_current_scope) is outer
+
+
+def test_an_entry_goes_away_with_its_block() -> None:
+    """A thread starts the block, and another one ends it."""
+
+    def steps() -> Iterator[None]:
+        with mothtrap.new_scope() as scope:
+            scopes.add(scope)
+            yield
+
+    scopes: weakref.WeakSet[Scope] = weakref.WeakSet()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for _ in range(20):
+            step = steps()
+            pool.submit(next, step).result()
+            next(step, None)
+        del step
+        gc.collect()
+        assert len(scopes) <= 3
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="the collector is safe there")
+def test_a_block_changes_nothing_in_a_collection(sdk: mothtrap.MemoryTransport) -> None:
+    """There, a set of a context variable can crash the interpreter."""
+    block, seen = mothtrap.new_scope(), []
+
+    class Closes:
+        def __del__(self) -> None:
+            with block:
+                seen.append(get_current_scope())
+            seen.append(get_current_scope())
+
+    with block as scope:
+        item: Any = Closes()
+        item.own = item
+        del item
+        gc.collect()
+        assert seen == [scope, scope]
+        assert get_current_scope() is scope

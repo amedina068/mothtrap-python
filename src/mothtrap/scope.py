@@ -21,7 +21,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from contextlib import ContextDecorator
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from mothtrap._collector import is_collecting
@@ -219,34 +219,37 @@ class _Block(ContextDecorator):
 
     def __init__(self, make: Callable[[], Scope]) -> None:
         self._make = make
-        self._entered: tuple[Scope, Scope, Token[Scope | None]] | None = None
-
-    def _recreate_cm(self) -> _Block:
-        # Each call of a decorated function needs its own block.
-        return _Block(self._make)
 
     def __enter__(self) -> Scope:
         scope = self._make()
         if not is_collecting():
-            # With a scope from before, reset() never removes the variable. On old Python
-            # versions, a removal can leave a dead scope in the cache of the variable.
             before = get_current_scope()
-            self._entered = scope, before, _current.set(scope)
+            # A block that ended in another context leaves its entry here.
+            entries = [entry for entry in _entries.get() if entry[0]() is not None]
+            _entries.set((*entries, (weakref.ref(self), before)))
+            _current.set(scope)
         return scope
 
     def __exit__(self, *error: object) -> None:
-        if self._entered is None:
+        if is_collecting():
             return
-        scope, before, token = self._entered
-        self._entered = None
-        try:
-            _current.reset(token)
-        except ValueError:
-            # The block ends in another context than it started in. A dependency of
-            # FastAPI with ``yield`` does that, and an async generator that another
-            # task closes. This context can have the scope from a copy.
-            if _current.get() is scope:
-                _store(before)
+        entries = _entries.get()
+        for index in reversed(range(len(entries))):
+            block, before = entries[index]
+            if block() is self:
+                _entries.set(entries[:index] + entries[index + 1 :])
+                _current.set(before)
+                return
+        # The block ends in another context than it started in, and this context has no
+        # copy of its scope. A dependency of FastAPI with ``yield`` does that, and an
+        # async generator that another task closes.
+
+
+# The blocks that started in this context, with the scope from before each one. They are
+# not in the block object, because threads and tasks can use one object at the same time.
+_entries: ContextVar[tuple[tuple[weakref.ref[_Block], Scope], ...]] = ContextVar(
+    "mothtrap_blocks", default=()
+)
 
 
 def new_scope() -> _Block:
