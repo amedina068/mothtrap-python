@@ -1,6 +1,6 @@
 """The version of the SDK and of the protocol that it speaks."""
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SDK_NAME = "mothtrap.python"
 PACKAGE_NAME = "pypi:mothtrap"
 PROTOCOL = "1.3"

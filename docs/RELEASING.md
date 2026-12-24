@@ -1,6 +1,6 @@
 # Releasing mothtrap-python
 
-`release.yml` publishes the package `mothtrap` to PyPI from a tag `vX.Y.Z` on `main`. Nothing is on PyPI yet. On 2026-12-21, the name `mothtrap` was free on PyPI and on TestPyPI. The owner must do the one-time setup first. Until then, a tag runs the checks, builds the packages and publishes nothing.
+`release.yml` publishes the package `mothtrap` to PyPI from a tag `vX.Y.Z` on `main`. The first version went out on 2026-12-22, so the one-time setup is complete.
 
 ## One-time setup (the owner)
 
