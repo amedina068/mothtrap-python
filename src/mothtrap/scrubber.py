@@ -200,18 +200,16 @@ _JWT_PART = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 _JWT_START = re.compile(r"\beyJ[A-Za-z0-9_\-]")
 _JWT_END = re.compile(r"\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 
-# key=value with no space, key = 'value' with a quoted value, and
-# "key": value with a quoted key.
-_KEY_VALUE = re.compile(
-    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1"""
-    r"""(?:(\s*[=:]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(=)([^\s&,;'"()<>{}\[\]]+))"""
+# A key and its separator: key=value with no space, key = 'value' with a quoted value, and
+# "key": value with a quoted key. The value has its own patterns, because a rule must also
+# read the value of a usual key, for example url="https://host/?token=...".
+_KEY = re.compile(
+    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1(\s*[=:]\s*)"""
 )
-
-# The same with a value that has no end, because the text was cut.
-_OPEN_VALUE = re.compile(
-    r"""(?<![A-Za-z0-9_.\-\[\]])(["']?)([A-Za-z_][A-Za-z0-9_.\-\[\]]*)\1"""
-    r"""\s*[=:]\s*("(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)\Z"""
-)
+_QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""")
+# A backslash before a quote is not a part of the value. It is the end of an escaped text.
+_NOT_QUOTED = re.compile(r"""(?:[^\s&,;'"()<>{}\[\]\\]|\\+(?![\\"']))+""")
+_ESCAPED_QUOTE = re.compile(r"""\\+["']""")
 
 # "key": "value" of a JSON text that is a string of another JSON text. Each quote has one
 # or more backslashes before it.
@@ -421,9 +419,15 @@ class Scrubber:
 
     def _filter_open_value(self, text: str) -> str:
         """Filters a secret at the end that is longer than the text."""
-        match = _OPEN_VALUE.search(text)
-        if match is not None and self.is_sensitive(match.group(2)):
-            text = text[: match.start(3)] + FILTERED
+        searched = 0
+        while (match := _KEY.search(text, searched)) is not None:
+            start = searched = match.end()
+            if text[start : start + 1] in ("'", '"') and self.is_sensitive(match.group(2)):
+                value = _QUOTED.match(text, start)
+                if value is None:
+                    text = text[:start] + FILTERED
+                    break
+                searched = value.end()
         token = _JWT_START.search(text, len(text.rstrip(_JWT_PART + ".")))
         return text if token is None else text[: token.start()] + FILTERED
 
@@ -579,7 +583,7 @@ class Scrubber:
             text = pattern.sub(replacement, text)
         if '\\"' in text:
             text = self._filter_escaped_values(text)
-        text = _KEY_VALUE.sub(self._key_value_replacement, text)
+        text = self._filter_key_values(text)
         if ":" in text:
             text = _HEADER.sub(self._header_replacement, text)
             text = self._colon.sub(self._colon_replacement, text)
@@ -593,11 +597,8 @@ class Scrubber:
             searched = match.end()
             if not self.is_sensitive(match.group(2)):
                 continue
-            # A quote with more backslashes is a part of the value.
             quote = match.group(1) + '"'
-            end = text.find(quote, searched)
-            while end != -1 and text[end - 1] == "\\":
-                end = text.find(quote, end + len(quote))
+            end = _find_escaped_end(text, searched, quote)
             out.append(text[done:searched] + FILTERED)
             done = searched = len(text) if end == -1 else end
         return "".join(out) + text[done:] if out else text
@@ -630,18 +631,51 @@ class Scrubber:
             return key + separator + FILTERED
         return match.group(0)
 
-    def _key_value_replacement(self, match: re.Match[str]) -> str:
-        quote = match.group(1) or ""
-        key = match.group(2)
-        separator = match.group(3) or ""
-        # "key: value" with no quotes is often prose, for example "code: 'E1'".
-        prose = quote == "" and separator.strip() == ":"
-        if prose or not self.is_sensitive(key):
-            return match.group(0)
-        if match.group(5) == "=":
-            return quote + key + quote + "=" + FILTERED
-        value_quote = (match.group(4) or "")[:1]
-        return quote + key + quote + separator + value_quote + FILTERED + value_quote
+    def _filter_key_values(self, text: str) -> str:
+        """Filters the value of each sensitive key.
+
+        After a usual key, the search goes on at the start of its value. Each character is
+        in a small number of values, so the time grows with the length of the text.
+        """
+        out: list[str] = []
+        done = 0
+        searched = 0
+        while (match := _KEY.search(text, searched)) is not None:
+            quote, key, separator = match.groups()
+            searched = match.end()
+            # "key: value" with no quotes is often prose, for example "code: 'E1'".
+            prose = quote == "" and separator.strip() == ":"
+            if prose or not self.is_sensitive(key):
+                continue
+            start, end = _find_value(text, searched, separator == "=")
+            if start < end or start > searched:
+                out.append(text[done:start] + FILTERED)
+                done = searched = end
+        return "".join(out) + text[done:] if out else text
+
+
+def _find_value(text: str, start: int, is_direct: bool) -> tuple[int, int]:
+    """The start and the end of the value of a key, with no quotes.
+
+    ``is_direct`` is true for "key=". Only then the value can have no quotes.
+    """
+    quoted = _QUOTED.match(text, start)
+    if quoted is not None:
+        return start + 1, quoted.end() - 1
+    escaped = _ESCAPED_QUOTE.match(text, start)
+    if escaped is not None:
+        end = _find_escaped_end(text, escaped.end(), escaped.group())
+        return escaped.end(), len(text) if end == -1 else end
+    value = _NOT_QUOTED.match(text, start) if is_direct else None
+    return start, start if value is None else value.end()
+
+
+def _find_escaped_end(text: str, start: int, quote: str) -> int:
+    """The place of the next escaped quote. One with more backslashes is in the value."""
+    end = text.find(quote, start)
+    while end != -1 and text[end - 1] == "\\":
+        end = text.find(quote, end + len(quote))
+    return end
 
 
 def _has_sensitive_word(normal: str, split: str, spare: bool = False) -> bool:

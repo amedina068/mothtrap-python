@@ -480,7 +480,30 @@ STARTS = (
     "Authorization: ",
     "Cookie: ",
 )
-RUNS = ("\\", '"', "'", "[", "]", "{", " ", "1", "a", ";", "a=1;", '\\"', "password: ", "Cookie: ")
+RUNS = (
+    "\\",
+    '"',
+    "'",
+    "[",
+    "]",
+    "{",
+    " ",
+    "1",
+    "a",
+    ";",
+    "a=1;",
+    '\\"',
+    "password: ",
+    "Cookie: ",
+    "a=",
+    'a="',
+    "a='b=",
+    "url=https://a/?",
+    '\\"a\\":\\"',
+    'password=\\"',
+    "a=b&",
+    "'a': ",
+)
 
 
 @pytest.mark.parametrize("start", STARTS)
@@ -520,3 +543,59 @@ def test_the_time_of_a_long_name_of_a_key_is_linear(start: str, run: str) -> Non
     for end in ("", "=1", '":1}', "1", '1":{"code":1}}'):
         # A linear rule needs 8 times the time, and a quadratic rule needs 64 times.
         assert cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05, end
+
+
+# A value of a usual key can have a secret
+
+SECRET_URL = "https://x.test/v1?api_key=SECRET1&password=hunter2"
+CLEAN_URL = f"https://x.test/v1?api_key={FILTERED}&password={FILTERED}"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "401, message='Unauthorized', url='{}'",
+        'call(url="{}", timeout=5)',
+        'body {{"url": "{}", "n": 1}}',
+        "{{'a': {{'url': '{}'}}}}",
+        "url={} failed",
+        "url = {}",
+        "url: '{}'",
+        "url=URL('{}')",
+        "next=https://a.test/?next={}",
+        "say='call url=\"{}\"'",
+    ],
+)
+def test_the_rules_read_the_value_of_a_usual_key(form: str) -> None:
+    scrubber = Scrubber()
+    assert scrubber.scrub_text(form.format(SECRET_URL)) == form.format(CLEAN_URL)
+    assert scrubber.scrub_text(form.format(CLEAN_URL)) == form.format(CLEAN_URL)
+    assert scrubber.scrub_text(form.format("https://x.test/?a=b")) == form.format(
+        "https://x.test/?a=b"
+    )
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3])
+def test_the_rules_read_a_url_of_json_in_json(levels: int) -> None:
+    def pack(text: str) -> str:
+        for _ in range(levels):
+            text = json.dumps({"url": text})
+        return "body " + text
+
+    # Each quote keeps its backslashes, so the text is still JSON.
+    assert Scrubber().scrub_text(pack(SECRET_URL)) == pack(CLEAN_URL)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a=b=c=password=SECRET1", f"a=b=c=password={FILTERED}"),
+        ("msg=\"password='a b'\" n=1", f"msg=\"password='{FILTERED}'\" n=1"),
+        ('{"q": "password=\\"a b\\" c"}', f'{{"q": "password=\\"{FILTERED}\\" c"}}'),
+        ('{"q": "password=\\"a b', f'{{"q": "password=\\"{FILTERED}'),
+        ("title='a=b' name='x=5'", None),
+        ("path='C:\\dir\\' n=1", None),
+    ],
+)
+def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -> None:
+    assert Scrubber().scrub_text(text) == (expected or text)
