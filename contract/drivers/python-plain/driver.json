@@ -12,5 +12,7 @@
     "unsupported_type_legacy_header", "protocol_header", "invalid_key", "too_large", "payload_budget",
     "queue_job", "log_no_double", "sdk_never_throws"
   ],
-  "capabilities": ["exception_source", "exception_group", "in_app_rule"]
+  "capabilities": [
+    "exception_source", "exception_group", "in_app_rule", "outage_pause", "background_queue"
+  ]
 }

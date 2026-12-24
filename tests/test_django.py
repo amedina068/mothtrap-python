@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -11,10 +12,14 @@ pytest.importorskip("django")
 
 import django
 from django.conf import settings
-from django.http import HttpRequest, HttpResponse
+from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
+from django.http import Http404, HttpRequest, HttpResponse
 from django.urls import path
+from django.utils.functional import SimpleLazyObject
 
 import mothtrap
+from mothtrap.integrations.django import MothtrapMiddleware, _user
+from mothtrap.options import build_options
 
 from .conftest import events, only_event
 
@@ -163,7 +168,89 @@ def test_the_helpers_survive_odd_requests() -> None:
     meta = {"SERVER_NAME": "internal", "wsgi.url_scheme": "https"}
     assert _url(request, meta) == "https://internal/x"
     assert _body(request, 10) is None
-    assert _user(request) is None
+    assert _user(request, build_options()) is None
     assert _transaction(request) is None
     request.resolver_match = Match()
     assert _transaction(request) == "GET orders:detail"
+
+
+class LazyUser(FakeUser):
+    """A user that counts the reads, as a database query does."""
+
+    reads: ClassVar[list[str]] = []
+
+    def get_deferred_fields(self) -> set[str]:
+        return {"email"}
+
+
+def test_the_sdk_never_loads_the_user() -> None:
+    def load() -> LazyUser:
+        LazyUser.reads.append("query")
+        return LazyUser()
+
+    LazyUser.reads.clear()
+    options = build_options(send_user_email=True, send_user_name=True)
+    request = HttpRequest()
+    request.user = SimpleLazyObject(load)
+    assert _user(request, options) is None
+    assert LazyUser.reads == []
+    # The view read the user, so the SDK can use it. The email is a deferred field.
+    assert request.user.pk == 7
+    assert _user(request, options) == {"id": "7", "username": "ana"}
+    assert LazyUser.reads == ["query"]
+
+
+@pytest.mark.parametrize(
+    "problem", [Http404(), PermissionDenied(), SuspiciousOperation(), BadRequest()]
+)
+def test_a_client_error_is_not_an_event(
+    memory: mothtrap.MemoryTransport, problem: Exception
+) -> None:
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    middleware = MothtrapMiddleware(lambda request: HttpResponse("ok"))
+    middleware.process_exception(HttpRequest(), problem)
+    assert events(memory) == []
+    middleware.process_exception(HttpRequest(), ValueError("a real error"))
+    assert len(events(memory)) == 1
+
+
+def denied_view(request: HttpRequest) -> HttpResponse:
+    raise PermissionDenied("no")
+
+
+def suspicious_view(request: HttpRequest) -> HttpResponse:
+    raise SuspiciousOperation("odd")
+
+
+def host_view(request: HttpRequest) -> HttpResponse:
+    return HttpResponse(request.get_host())
+
+
+urlpatterns += [path("denied/", denied_view), path("suspicious/", suspicious_view)]
+urlpatterns += [path("host/", host_view)]
+
+
+def test_a_client_error_that_django_logs_is_not_an_event(memory: mothtrap.MemoryTransport) -> None:
+    """Django logs these with ``exc_info``, on ``django.security`` at ERROR."""
+    mothtrap.init(
+        transport=memory, register_error_handlers=False, logging_event_level=logging.WARNING
+    )
+    browser = client()
+    assert browser.get("/suspicious/").status_code == 400
+    assert browser.get("/denied/").status_code == 403
+    assert browser.get("/host/", HTTP_HOST="evil.example.com").status_code == 400
+    assert [event for event in events(memory) if "exceptions" in event] == []
+    # An error of the server is still one event.
+    assert browser.get("/orders/9/").status_code == 500
+    [event] = [event for event in events(memory) if "exceptions" in event]
+    assert event["exceptions"][0]["type"] == "RuntimeError"
+
+
+def test_the_app_can_still_send_a_client_error(memory: mothtrap.MemoryTransport) -> None:
+    mothtrap.init(
+        transport=memory, register_error_handlers=False, logging_event_level=logging.ERROR
+    )
+    logging.getLogger("shop").error("denied", exc_info=PermissionDenied("log"))
+    mothtrap.capture_exception(PermissionDenied("call"))
+    found = [event["exceptions"][0]["message"] for event in events(memory)]
+    assert found == ["log", "call"]

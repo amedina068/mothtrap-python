@@ -115,7 +115,7 @@ def read_body(
         return query_data(text), None
     try:
         decoded = json.loads(text) if text.strip() else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return cut(text, 1024), None
     if isinstance(decoded, (dict, list)):
         return serialize(decoded), None

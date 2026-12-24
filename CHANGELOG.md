@@ -4,6 +4,55 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+The SDK does not slow down, stop or change the app, also when Mothtrap is down.
+
+### Added
+
+- The outage pause. When a send fails and no retry remains, the SDK drops the events and opens no connection for 60 seconds. Then one request with no retry tests the server. The SDK logs one line for each pause.
+- The option `outage_pause`: the length of the pause in seconds.
+- The option `max_queue_bytes`: the size limit of the queue. The default is 10 MiB. Before, 500 large events used more than 500 MB of memory.
+- The contract driver runs the outage scenarios of the `mothtrap-protocol` tag `protocol-v1.3.2`. It declares the capabilities `outage_pause` and `background_queue`.
+- One log line at the exit when events are left: their number, the host and the cause.
+- `SendState.dropped` also counts the events that a full queue or an outage pause dropped.
+
+### Changed
+
+- **Breaking:** The Django integration does not send `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`. This also applies to the records of the `django` loggers when `logging_event_level` is set. To send such an exception again, call `mothtrap.capture_exception(error)` in the view or in the error handler, or log it with `exc_info` on a logger of the app.
+- **Breaking:** The Django integration never starts a database query to find the user. An event has a user only when the app read `request.user` before the error.
+- **Breaking:** `init()` adds no handler to the root logger. It wraps `logging.Logger.callHandlers`.
+- **Breaking:** `timeout` is the limit of the full request, not of each read. The maximum is 10 seconds.
+- **Breaking:** If `before_send` or an event processor raises, the SDK drops the event. Before, it sent the event as it was. If `before_breadcrumb` raises, the SDK drops the breadcrumb. The function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
+- `401`, `403`, `404` and `405` turn off the client only when the answer has a Mothtrap error code. Else an outage pause starts.
+- A `2xx` with no valid Mothtrap body, a redirect, and a `5xx` such as `522` start an outage pause.
+- An answer with a body over 64 KiB is not from Mothtrap. If an answer has no Mothtrap error code, the SDK uses at most 1 hour of its `Retry-After`.
+- If a `5xx` has a `Retry-After` over `max_retry_wait`, the SDK does not retry early. It starts an outage pause for that time.
+- The exception hooks capture the exception, then they call the hook of the app, and they do not wait for the send. Thus the traceback is not late.
+- A key with a space, a control character or a non-ASCII character turns the SDK off and gives one log line.
+- A rate limit gives one log line with the length of the wait, also with `debug` off.
+- A second `init()` does not wait for the events of the old client.
+- All the `repr()` calls of one event share 0.1 seconds. After that, each other object becomes `[Truncated]`.
+- When the SDK drops an event because of a pause, a rate limit, a full queue or the sample rate, it does not build the event and does not format the log record.
+- The SDK caches the scrubbed source lines, and it builds only the 250 frames that it sends.
+
+### Fixed
+
+- `logging.basicConfig()` after `init()` had no effect. An app with no logging setup lost its warnings, and Flask lost its tracebacks.
+- The scrubber took a time that grew with the square of the text length for some texts, for example a long hexadecimal string. It stopped all the threads of the app in that time. The new rules remove the same values in a linear time.
+- A child process waited forever when another thread of the parent held a lock of the SDK during `os.fork()`.
+- The process waited up to 4 seconds at exit after an uncaught exception. It now waits up to 2 seconds in total, and not at all during a pause.
+- If the garbage collector ran a `__del__` method that logs on the background thread, all the threads of the app could stop. asyncio has such a method: it logs "Task exception was never retrieved".
+- On Python 3.10 and 3.11, a `__del__` method that logs could crash the interpreter. The garbage collector ran it inside `ContextVar.set()`.
+- A `__del__` method or a signal handler that called `init()`, `flush()` or `close()` could wait for a lock that its own thread held.
+- With `gunicorn --preload -k gevent`, the first captured error stopped the worker process.
+- A server that sent its answer one byte at a time held the background thread with no limit.
+- `Mothtrap-Rate-Limits` entries over 300 seconds were cut to 300 seconds.
+- A `Retry-After` that is not a whole number or a date is ignored.
+- After a `RecursionError` in a capture, the SDK sometimes sent no more events from that thread. An asyncio task that `before_send` started never sent an event.
+- The key never goes into a log line of the SDK, also when an HTTP library puts it into an error text.
+- When the `str()` of a dict key fails, the SDK does not send the value of that key, because the scrubber does not know the name.
+- A log line of the SDK never becomes an event, also when `logger` is a logger of the app.
+- An exception with a `__str__` that fails, a `__repr__` that calls `sys.exit()`, a very deep JSON body and a capture near the recursion limit made the SDK throw into the app.
+
 ## [0.1.0] - 2026-12-22
 
 The first version of the Python SDK. It speaks protocol 1.3 and sends `event` items, so it works with Mothtrap server v0.4.0 and later. Python 3.10 to 3.14.

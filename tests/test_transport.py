@@ -14,17 +14,15 @@ from typing import Any
 
 import pytest
 
+from mothtrap._http import HttpResponse, NetworkError, UrllibClient
 from mothtrap._logger import SdkLogger
 from mothtrap.transport import (
-    MAX_BLOCK_SECONDS,
+    MAX_FOREIGN_WAIT_SECONDS,
     BackgroundWorker,
-    HttpResponse,
     HttpTransport,
     MemoryTransport,
-    NetworkError,
     SendResult,
     SendState,
-    UrllibClient,
     _chunks,
     retry_after,
 )
@@ -158,7 +156,8 @@ def test_the_retries_stop_after_three() -> None:
     assert result.status == 503
     assert len(http.requests) == 4
     assert recorder.errors == [
-        "[mothtrap] The server answered 503 cannot_store. The SDK dropped the batch."
+        "[mothtrap] The send to errors.example.com failed. "
+        "The cause is the answer 503 cannot_store. The SDK drops all events for 60 seconds."
     ]
 
 
@@ -168,7 +167,10 @@ def test_a_network_error_that_stays_is_logged() -> None:
     [result] = transport(http, recorder, max_retries=1).send([item()], SDK)
     assert result.status is None
     assert result.code == "network_error"
-    assert recorder.errors == ["[mothtrap] The batch did not reach the server: refused"]
+    assert recorder.errors == [
+        "[mothtrap] The send to errors.example.com failed. "
+        "The cause is a network error (refused). The SDK drops all events for 60 seconds."
+    ]
 
 
 def test_a_5xx_with_retry_after_waits_for_it() -> None:
@@ -255,8 +257,9 @@ def test_an_answer_that_is_not_json_drops_the_batch() -> None:
     [result] = transport(FakeHttp(answer), recorder).send([item()], SDK)
     assert result.status == 200
     assert recorder.errors == [
-        "[mothtrap] The server answered 200 with a body that is not JSON. "
-        "The SDK dropped the batch."
+        "[mothtrap] The send to errors.example.com failed. "
+        "The cause is the answer 200, which is not from Mothtrap. "
+        "The SDK drops all events for 60 seconds."
     ]
 
 
@@ -302,8 +305,11 @@ def test_retry_after_values() -> None:
     assert retry_after(None) is None
     assert retry_after(" ") is None
     assert retry_after("3") == 3.0
-    assert retry_after("-4") == 0.0
-    assert retry_after("99999") == MAX_BLOCK_SECONDS
+    # With no Mothtrap error code, 1 hour is the limit.
+    assert retry_after("99999") == MAX_FOREIGN_WAIT_SECONDS == 3600
+    assert retry_after("99999", "rate_limited") == 99999
+    for bad in ("-5", "1.5", "nan", "inf", "1e3", "\u0663", "soon"):
+        assert retry_after(bad) is None, bad
     assert retry_after("soon") is None
     future = email.utils.formatdate(time.time() + 20, usegmt=True)
     value = retry_after(future)

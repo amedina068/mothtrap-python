@@ -4,6 +4,13 @@ PROTOCOL.md, section 9: the serializer stops at depth 5, at 1,024 characters
 for each string, at 100 keys for each object, and at a total number of
 values. It never walks more of the input than the budget allows, so a very
 large object graph costs little memory.
+
+The ``repr()`` of an object is code of the app, and it can be slow. Thus all
+the ``repr()`` calls of one event share a time budget. When the budget is
+over, the other objects become ``[Truncated]``.
+
+The scrubber filters a value by the name of its key. Thus, when the name of a
+key is not known, its value does not go into the event.
 """
 
 from __future__ import annotations
@@ -12,15 +19,68 @@ import dataclasses
 import datetime
 import enum
 import math
+import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
+
+from mothtrap._marks import Marks
 
 MAX_DEPTH = 5
 MAX_STRING = 1024
 MAX_KEYS = 100
 MAX_NODES = 2500
 TRUNCATED = "[Truncated]"
+# The total time of the repr() and str() calls of one event, in seconds.
+MAX_REPR_SECONDS = 0.1
+# The str() of these keys is code of Python and it is fast, so it needs no budget.
+_FAST_KEYS = (type(None), bool, int, float, uuid.UUID, datetime.datetime, datetime.date)
+
+
+class _Budget:
+    """The time that the repr() calls of one event used."""
+
+    __slots__ = ("__weakref__", "seconds")
+
+    def __init__(self) -> None:
+        self.seconds = 0.0
+
+    def call(self, convert: Callable[..., str], *args: Any) -> str | None:
+        """Calls a function that runs code of the app. None when the budget is over."""
+        if self.seconds >= MAX_REPR_SECONDS:
+            return None
+        started = time.monotonic()
+        try:
+            return convert(*args)
+        finally:
+            self.seconds += time.monotonic() - started
+
+
+# A weak reference for each thread, for the reasons that _logger.Work gives.
+_active: Marks[_Budget] = Marks()
+
+
+@contextmanager
+def repr_budget() -> Iterator[None]:
+    """All the serialize() calls in the block share one time budget."""
+    budget = _Budget()
+    old = _active.set(budget)
+    try:
+        yield
+    finally:
+        _active.restore(old)
+
+
+def _budget() -> _Budget:
+    """The budget of the current event, or a new one outside an event."""
+    return _active.get() or _Budget()
+
+
+def in_budget(convert: Callable[..., str], *args: Any) -> str:
+    """Calls a function that runs code of the app, in the budget of the event."""
+    found = _budget().call(convert, *args)
+    return TRUNCATED if found is None else found
 
 
 def cut(text: str, max_length: int) -> str:
@@ -43,7 +103,7 @@ def safe_repr(value: object, max_length: int = MAX_STRING) -> str:
     """The repr() of a value. A repr() that fails gives the type name."""
     try:
         return cut(repr(value), max_length)
-    except Exception:
+    except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
 
@@ -51,7 +111,7 @@ def safe_str(value: object, max_length: int = MAX_STRING) -> str:
     """The str() of a value. A str() that fails gives the type name."""
     try:
         return cut(str(value), max_length)
-    except Exception:
+    except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
 
@@ -66,6 +126,12 @@ class _Serializer:
         self.max_string = max_string
         self.nodes = 0
         self.path: set[int] = set()
+        self.budget = _budget()
+
+    def text(self, convert: Callable[..., str], value: Any, *args: Any) -> str:
+        """Calls safe_repr() or safe_str(), when the time budget is not over."""
+        found = self.budget.call(convert, value, *args)
+        return TRUNCATED if found is None else found
 
     def value(self, value: Any, depth: int) -> Any:
         self.nodes += 1
@@ -93,7 +159,7 @@ class _Serializer:
         if isinstance(value, (uuid.UUID, datetime.timedelta)):
             return str(value)
         if isinstance(value, BaseException):
-            return cut(f"{type_name(value)}: {safe_str(value)}", self.max_string)
+            return cut(f"{type_name(value)}: {self.text(safe_str, value)}", self.max_string)
         if _hides_key(value):
             return f"[{type_name(value)}]"
         if depth > self.max_depth:
@@ -117,7 +183,7 @@ class _Serializer:
                 field.name: getattr(value, field.name, None) for field in dataclasses.fields(value)
             }
             return {"__class": type_name(value), **self._mapping(fields, depth)}
-        return safe_repr(value, self.max_string)
+        return self.text(safe_repr, value, self.max_string)
 
     def _mapping(self, value: Mapping[Any, Any], depth: int) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -127,11 +193,25 @@ class _Serializer:
                 if count >= MAX_KEYS:
                     out["..."] = f"[{total - count} more keys]"
                     break
-                name = key if isinstance(key, str) else safe_str(key)
-                out[cut(name, 200)] = self.value(item, depth + 1)
+                name = key if isinstance(key, str) else self.key(key)
+                if name is None:
+                    out[TRUNCATED] = TRUNCATED
+                else:
+                    out[cut(name, 200)] = self.value(item, depth + 1)
         except Exception:
             out["..."] = TRUNCATED
         return out
+
+    def key(self, key: Any) -> str | None:
+        """The name of a key that is not a string, or None when it is not known."""
+        try:
+            if type(key) in _FAST_KEYS:
+                return str(key)
+            if type(key) is bytes:
+                return repr(key[:200])
+            return self.budget.call(str, key)
+        except (Exception, SystemExit):
+            return None
 
     def _sequence(self, value: Any, depth: int) -> list[Any]:
         out: list[Any] = []

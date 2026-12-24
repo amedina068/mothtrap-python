@@ -9,7 +9,9 @@ Add the app and the middleware in ``settings.py``:
 The app config calls ``mothtrap.init(**settings.MOTHTRAP)`` and listens to
 the signal ``got_request_exception``. The middleware gives each request its
 own scope, the route as the transaction, and the request data. The user id
-comes from ``request.user`` at capture time.
+comes from ``request.user`` at capture time, when the app already loaded the
+user. The SDK never starts a database query: the database can be the cause of
+the error.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from collections.abc import Callable
 from typing import Any
 
 from mothtrap import _request
+from mothtrap.options import Options
 from mothtrap.scope import isolation_scope, writable_scope
 
 DJANGO_MECHANISM = {"type": "django", "handled": False}
@@ -57,8 +60,23 @@ class MothtrapMiddleware:
 
     def process_exception(self, request: Any, exception: BaseException) -> None:
         client = _client()
-        if client is not None:
+        if client is not None and not is_client_error(exception):
             client.capture_exception(exception, mechanism=DJANGO_MECHANISM)
+
+
+def is_client_error(exception: BaseException) -> bool:
+    """True for an exception that Django turns into a 400, 403 or 404 answer."""
+    try:
+        from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
+        from django.http import Http404
+        from django.http.multipartparser import MultiPartParserError
+
+        return isinstance(
+            exception,
+            (Http404, PermissionDenied, SuspiciousOperation, BadRequest, MultiPartParserError),
+        )
+    except Exception:
+        return False
 
 
 def on_request_exception(sender: Any = None, request: Any = None, **kwargs: Any) -> None:
@@ -87,7 +105,7 @@ def request_factory(request: Any) -> Callable[[], _request.RequestInfo | None]:
             remote_addr=remote if isinstance(remote, str) else None,
             read=lambda limit: _body(request, limit),
         )
-        info.user = _user(request)
+        info.user = _user(request, client.options)
         return info
 
     return build
@@ -112,21 +130,46 @@ def _body(request: Any, limit: int) -> bytes | None:
         return None
 
 
-def _user(request: Any) -> dict[str, Any] | None:
-    user = getattr(request, "user", None)
+def _user(request: Any, options: Options) -> dict[str, Any] | None:
+    """The user of the request, when no database query is necessary to read it."""
     try:
+        user = _loaded_user(request)
         if user is None or not getattr(user, "is_authenticated", False):
             return None
         out: dict[str, Any] = {"id": str(user.pk)}
-        email = getattr(user, "email", None)
-        if isinstance(email, str) and email:
-            out["email"] = email
+        if options.send_user_email and _is_loaded(user, "email"):
+            email = getattr(user, "email", None)
+            if isinstance(email, str) and email:
+                out["email"] = email
         get_username = getattr(user, "get_username", None)
-        if callable(get_username):
-            out["username"] = str(get_username())
+        if options.send_user_name and callable(get_username):
+            field = getattr(user, "USERNAME_FIELD", "username")
+            if _is_loaded(user, field):
+                out["username"] = str(get_username())
         return out
     except Exception:
         return None
+
+
+def _loaded_user(request: Any) -> Any:
+    """``request.user``, or None when it is a lazy object that is not loaded.
+
+    ``AuthenticationMiddleware`` sets a lazy object. The first read of it does
+    one query for the session and one query for the user.
+    """
+    from django.utils.functional import LazyObject, empty
+
+    user = getattr(request, "user", None)
+    if isinstance(user, LazyObject) and user.__dict__.get("_wrapped", empty) is empty:
+        # request.auser() keeps its result here.
+        return getattr(request, "_acached_user", None) or getattr(request, "_cached_user", None)
+    return user
+
+
+def _is_loaded(user: Any, field: str) -> bool:
+    """False for a field that the app deferred. The read of it does a query."""
+    get_deferred_fields = getattr(user, "get_deferred_fields", None)
+    return not callable(get_deferred_fields) or field not in get_deferred_fields()
 
 
 def _transaction(request: Any) -> str | None:

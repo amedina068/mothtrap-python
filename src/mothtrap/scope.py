@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from mothtrap._collector import is_collecting
+
 if TYPE_CHECKING:
     from mothtrap._request import RequestInfo
 
@@ -66,7 +68,7 @@ class Scope:
         scope = Scope()
         scope.user = dict(self.user) if self.user is not None else None
         scope.tags = dict(self.tags)
-        scope.contexts = {name: dict(value) for name, value in self.contexts.items()}
+        scope.contexts = {name: dict(value) for name, value in list(self.contexts.items())}
         scope.extra = dict(self.extra)
         scope.fingerprint = list(self.fingerprint) if self.fingerprint is not None else None
         scope.level = self.level
@@ -164,29 +166,54 @@ def get_global_scope() -> Scope:
     return _global
 
 
+def _store(scope: Scope) -> Scope:
+    """Makes the scope the current one, except when that can crash the interpreter.
+
+    In a collection, only code such as a ``__del__`` runs. Its change is lost, for
+    example the breadcrumb of its log line, when the context has no own scope.
+    """
+    if not is_collecting():
+        _current.set(scope)
+    return scope
+
+
+def read_scope() -> Scope:
+    """The current scope, or an empty one. It never sets the context variable."""
+    return _current.get() or Scope()
+
+
 def get_current_scope() -> Scope:
     """The scope of the current thread, task or request. Read it only.
 
     To change it, use the module functions (for example
     ``mothtrap.set_tag()``) or ``new_scope()``.
     """
-    scope = _current.get()
-    if scope is None:
-        scope = Scope()._claim()
-        _current.set(scope)
-    return scope
+    return _current.get() or _store(Scope()._claim())
 
 
 def writable_scope() -> Scope:
     """The current scope, or a copy of it when another thread or task owns it."""
     scope = _current.get()
     if scope is None:
-        scope = Scope()._claim()
-        _current.set(scope)
-    elif not scope._is_owned():
-        scope = scope.copy()._claim()
-        _current.set(scope)
+        return _store(Scope()._claim())
+    if not scope._is_owned():
+        return _store(scope.copy()._claim())
     return scope
+
+
+@contextmanager
+def _activate(scope: Scope) -> Iterator[Scope]:
+    if is_collecting():
+        yield scope
+        return
+    # With a scope from before, reset() never removes the variable. On old Python
+    # versions, a removal can leave a dead scope in the cache of the variable.
+    get_current_scope()
+    token = _current.set(scope)
+    try:
+        yield scope
+    finally:
+        _current.reset(token)
 
 
 @contextmanager
@@ -195,12 +222,8 @@ def new_scope() -> Iterator[Scope]:
 
     The changes go away at the end of the block.
     """
-    scope = get_current_scope().copy()._claim()
-    token = _current.set(scope)
-    try:
+    with _activate(get_current_scope().copy()._claim()) as scope:
         yield scope
-    finally:
-        _current.reset(token)
 
 
 @contextmanager
@@ -210,11 +233,8 @@ def use_scope(scope: Scope) -> Iterator[Scope]:
     A WSGI response iterator uses it, because it runs after the request
     scope ended.
     """
-    token = _current.set(scope)
-    try:
+    with _activate(scope):
         yield scope
-    finally:
-        _current.reset(token)
 
 
 @contextmanager
@@ -228,8 +248,5 @@ def isolation_scope() -> Iterator[Scope]:
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
-    token = _current.set(scope._claim())
-    try:
+    with _activate(scope._claim()):
         yield scope
-    finally:
-        _current.reset(token)
