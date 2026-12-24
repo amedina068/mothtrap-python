@@ -63,7 +63,7 @@ def wsgi(text, query="", content_type="application/json"):
 memory = mothtrap.MemoryTransport()
 mothtrap.init(
     transport=memory, request_body="always",
-    logging_event_level="ERROR", logging_breadcrumb_level="INFO",
+    logging_event_level=logging.ERROR, logging_breadcrumb_level=logging.INFO,
 )
 """
 
