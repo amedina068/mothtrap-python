@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import FrameType, SimpleNamespace
 from typing import Any
@@ -742,7 +742,24 @@ def test_the_linear_rules_hide_the_same_text() -> None:
     assert hidden > 10_000
 
 
-@pytest.mark.parametrize("unit", ["a", "a.", "0f", "-eyJ", "a-", "eyJa.", "a@", "a://", "a://b:"])
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "a",
+        "a.",
+        "0f",
+        "-eyJ",
+        "a-",
+        "eyJa.",
+        "a@",
+        "a://",
+        "a://b:",
+        "sk-",
+        "ghp_",
+        "xoxb-",
+        "sk-ant-",
+    ],
+)
 def test_a_long_run_of_characters_is_not_slow(unit: str) -> None:
     # The rules of v0.1.0 took a time that grew with the square of the length. The
     # start of the text has the characters that turn on all the rules.
@@ -822,3 +839,74 @@ def test_a_key_that_fails_to_become_text_does_not_send_its_value() -> None:
 def test_the_name_of_a_key_stays_the_same(key: Any) -> None:
     """The scrubber sees the text that it saw in v0.1.0."""
     assert list(serialize({key: 1})) == [str(key)]
+
+
+class ClassFails:
+    @property
+    def __class__(self) -> Any:
+        raise RuntimeError("no class")
+
+    @__class__.setter
+    def __class__(self, value: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize("make", [lambda: 10**5000, ClassFails])
+def test_one_bad_value_does_not_remove_the_event(
+    memory: mothtrap.MemoryTransport, make: Callable[[], Any]
+) -> None:
+    value = make()
+    mothtrap.init(transport=memory, include_frame_vars=True, register_error_handlers=False)
+    mothtrap.set_extra("order", {"bad": value, "good": 1})
+    try:
+        raise ValueError("one")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    event = only_event(memory)
+    assert event["extra"]["order"]["good"] == 1
+    assert str(event["extra"]["order"]["bad"]).startswith("[")
+
+
+class SlowMapping(Mapping[str, int]):
+    def __len__(self) -> int:
+        return 100
+
+    def __iter__(self) -> Iterator[str]:
+        return (str(number) for number in range(100))
+
+    def __getitem__(self, key: str) -> int:
+        time.sleep(0.02)
+        return 1
+
+
+def test_a_slow_mapping_shares_the_repr_budget() -> None:
+    started = time.monotonic()
+    with repr_budget():
+        out = serialize({"slow": SlowMapping(), "good": 1})
+    assert time.monotonic() - started < MAX_REPR_SECONDS + 0.5
+    assert out["slow"]["0"] == 1
+    assert out["slow"]["..."] == serializer.TRUNCATED
+    assert out["good"] == 1
+
+
+def test_a_log_event_has_the_frame_of_its_log_call(log_sdk: mothtrap.MemoryTransport) -> None:
+    def helper() -> None:
+        logging.getLogger("tests.place").error("one", stacklevel=2)
+
+    def caller() -> None:
+        helper()
+        logging.getLogger("tests.place").error("two", stack_info=True)
+
+    caller()
+    one, two = events(log_sdk)
+    [frame] = one["stacktrace"]["frames"]
+    assert frame["function"].endswith("caller")
+    assert frame["file"] == "tests/test_app_safety.py"
+    assert two["stacktrace"]["frames"][0]["function"].endswith("caller")
+    assert len(two["stacktrace"]["frames"]) > 1
+
+
+def test_a_log_event_from_another_thread_has_no_frame(log_sdk: mothtrap.MemoryTransport) -> None:
+    record = logging.LogRecord("tests.queue", logging.ERROR, "/app/other.py", 5, "one", (), None)
+    logging.getLogger("tests.queue").handle(record)
+    assert "stacktrace" not in only_event(log_sdk)

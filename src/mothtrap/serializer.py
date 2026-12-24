@@ -19,11 +19,12 @@ import dataclasses
 import datetime
 import enum
 import math
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 from mothtrap._marks import Marks
 
@@ -32,10 +33,17 @@ MAX_STRING = 1024
 MAX_KEYS = 100
 MAX_NODES = 2500
 TRUNCATED = "[Truncated]"
-# The total time of the repr() and str() calls of one event, in seconds.
+# The total time of the repr() and str() calls and of the reads of the mappings of one
+# event, in seconds.
 MAX_REPR_SECONDS = 0.1
 # The str() of these keys is code of Python and it is fast, so it needs no budget.
 _FAST_KEYS = (type(None), bool, int, float, uuid.UUID, datetime.datetime, datetime.date)
+
+
+_PLAIN_TYPES = frozenset((type(None), bool, int, float, str, dict, list, tuple))
+_END: Any = object()
+
+T = TypeVar("T")
 
 
 class _Budget:
@@ -46,7 +54,7 @@ class _Budget:
     def __init__(self) -> None:
         self.seconds = 0.0
 
-    def call(self, convert: Callable[..., str], *args: Any) -> str | None:
+    def call(self, convert: Callable[..., T], *args: Any) -> T | None:
         """Calls a function that runs code of the app. None when the budget is over."""
         if self.seconds >= MAX_REPR_SECONDS:
             return None
@@ -93,7 +101,10 @@ def cut(text: str, max_length: int) -> str:
 
 
 def type_name(value: object) -> str:
-    cls = type(value)
+    return type_name_of(type(value))
+
+
+def type_name_of(cls: type) -> str:
     module = getattr(cls, "__module__", "")
     name = getattr(cls, "__qualname__", cls.__name__)
     return name if module in ("builtins", "", None) else f"{module}.{name}"
@@ -134,9 +145,21 @@ class _Serializer:
         return TRUNCATED if found is None else found
 
     def value(self, value: Any, depth: int) -> Any:
+        """The JSON value. A value that fails gives its type name, and the others stay."""
+        try:
+            return self._value(value, depth)
+        except Exception:
+            return f"[{type_name(value)}]"
+
+    def _value(self, value: Any, depth: int) -> Any:
         self.nodes += 1
         if self.nodes > MAX_NODES:
             return TRUNCATED
+        if type(value) not in _PLAIN_TYPES:
+            # Before the first isinstance(), because it loads a lazy object of Django.
+            value, name = _without_query(value)
+            if name is not None:
+                return name
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, int):
@@ -187,9 +210,19 @@ class _Serializer:
 
     def _mapping(self, value: Mapping[Any, Any], depth: int) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        # The read of another mapping is code of the app, and it can be slow.
+        read = next if isinstance(value, dict) else self._next
         try:
             total = len(value)
-            for count, (key, item) in enumerate(value.items()):
+            items = iter(value.items())
+            for count in range(MAX_KEYS + 1):
+                pair = read(items, _END)
+                if pair is _END:
+                    break
+                if pair is None:
+                    out["..."] = TRUNCATED
+                    break
+                key, item = pair
                 if count >= MAX_KEYS:
                     out["..."] = f"[{total - count} more keys]"
                     break
@@ -202,6 +235,10 @@ class _Serializer:
             out["..."] = TRUNCATED
         return out
 
+    def _next(self, items: Iterator[Any], end: object) -> Any:
+        """The next item, in the time budget. None when the budget is over."""
+        return self.budget.call(next, items, end)
+
     def key(self, key: Any) -> str | None:
         """The name of a key that is not a string, or None when it is not known."""
         try:
@@ -209,6 +246,9 @@ class _Serializer:
                 return str(key)
             if type(key) is bytes:
                 return repr(key[:200])
+            key, name = _without_query(key)
+            if name is not None:
+                return name
             return self.budget.call(str, key)
         except (Exception, SystemExit):
             return None
@@ -225,6 +265,33 @@ class _Serializer:
         except Exception:
             out.append(TRUNCATED)
         return out
+
+
+def _without_query(value: Any) -> tuple[Any, str | None]:
+    """The value, or a text for an object of Django that starts a database query.
+
+    The ``repr()`` of a ``QuerySet`` does a query. The ``__str__()`` of a model does one
+    when it reads a relation or a deferred field. A ``LazyObject``, for example
+    ``request.user``, loads its object when the SDK reads its class. The database can
+    be the cause of the error.
+    """
+    functional = sys.modules.get("django.utils.functional")
+    if functional is not None and issubclass(type(value), functional.LazyObject):
+        wrapped = value.__dict__.get("_wrapped", functional.empty)
+        if wrapped is functional.empty:
+            return value, f"[{type_name(value)}]"
+        value = wrapped
+    query = sys.modules.get("django.db.models.query")
+    if query is not None and issubclass(type(value), query.QuerySet):
+        return value, f"[{type(value).__name__} of {type_name_of(value.model)}]"
+    base = sys.modules.get("django.db.models.base")
+    if base is not None and issubclass(type(value), base.Model):
+        # The primary key comes from the __dict__, because the read of a deferred field
+        # does a query. A key of another type can be a secret, for example a token.
+        key = value.__dict__.get(type(value)._meta.pk.attname)
+        text = f" {cut(str(key), 128)}" if type(key) in (int, uuid.UUID) else ""
+        return value, f"[{type_name(value)}{text}]"
+    return value, None
 
 
 def _hides_key(value: object) -> bool:

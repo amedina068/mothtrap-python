@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 import logging
@@ -12,6 +13,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from wsgiref.util import FileWrapper
 
 import pytest
 
@@ -365,6 +367,24 @@ def test_wsgi_does_not_capture_a_system_exit(sdk: mothtrap.MemoryTransport) -> N
     assert events(sdk) == []
 
 
+def test_wsgi_keeps_a_result_that_runs_no_code_of_the_app(sdk: mothtrap.MemoryTransport) -> None:
+    """The server sends a file with sendfile, or sets Content-Length, from the object."""
+
+    def call(result: Any, environ: dict[str, Any]) -> Any:
+        return MothtrapWSGIMiddleware(lambda environ, start: result)(environ, no_start)
+
+    class Lines(list[bytes]):
+        pass
+
+    environ = wsgi_environ(**{"wsgi.file_wrapper": FileWrapper})
+    for result in ([b"one"], (b"one",), FileWrapper(io.BytesIO(b"one"))):
+        assert call(result, environ) is result
+    lines = Lines([b"one"])
+    assert call(lines, environ) is not lines
+    wrapper = FileWrapper(io.BytesIO(b"one"))
+    assert call(wrapper, wsgi_environ()) is not wrapper
+
+
 # The ASGI middleware, Starlette and FastAPI
 
 
@@ -489,6 +509,395 @@ def test_asgi_body_reasons_and_other_scope_types(memory: mothtrap.MemoryTranspor
     assert first["request"]["body_omitted"] == "too_large"
     assert second["request"]["body_omitted"] == "not_read"
     assert calls == ["lifespan", "http", "http"]
+
+
+def asgi_client(app: Any, **options: Any) -> Any:
+    from starlette.testclient import TestClient
+
+    return TestClient(app, raise_server_exceptions=False, **options)
+
+
+def test_the_transaction_has_the_prefixes_of_routers_and_mounts(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import APIRouter, FastAPI
+
+    router = APIRouter(prefix="/users")
+    app, mounted = FastAPI(), FastAPI()
+
+    @router.get("/{uid}")
+    async def user(uid: int) -> None:
+        raise ValueError("user")
+
+    @mounted.get("/items/{item}")
+    async def item(item: str) -> None:
+        raise ValueError("item")
+
+    app.include_router(router, prefix="/api/v1")
+    app.mount("/shops/{shop}", mounted)
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = asgi_client(app)
+    client.get("/api/v1/users/5")
+    client.get("/shops/shops/items/5")
+    # The prefix of a proxy is not a part of the route.
+    asgi_client(app, root_path="/proxy").get("/api/v1/users/6")
+    assert [event["transaction"] for event in events(sdk)] == [
+        "GET /api/v1/users/{uid}",
+        "GET /shops/{shop}/items/{item}",
+        "GET /api/v1/users/{uid}",
+    ]
+
+
+def test_a_mount_never_puts_a_value_of_the_url_in_the_transaction(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.routing import Host, Mount, Route
+
+    async def fails(request: Request) -> None:
+        raise ValueError("one")
+
+    def inner(path: str) -> list[Any]:
+        return [Route(path, fails)]
+
+    async def raises(scope: Any, receive: Any, send: Any) -> None:
+        raise ValueError("one")
+
+    twice = Starlette(routes=inner("/x"))
+    hidden = Starlette(routes=inner("/x"))
+    app = Starlette(
+        routes=[
+            Mount("/reset/{token}", routes=inner("/{token_kind}")),
+            Mount("/u/{id}", routes=inner("/items/{id}")),
+            Mount("/n/{n:int}", routes=inner("/x")),
+            Mount("/f/{p:path}/z", routes=inner("/x")),
+            Mount("/a/{a}", routes=[Mount("/b/{b}", routes=inner("/x"))]),
+            Mount("/first/{one}", app=twice),
+            Mount("/second/{two}", app=twice),
+            Mount("/wrapped/{key}", app=lambda *args: hidden(*args)),
+            Mount("/raw/{key}", app=raises),
+            Host("{shop}.example.com", app=Starlette(routes=inner("/host"))),
+        ]
+    )
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = asgi_client(app)
+    found = {}
+    for url in (
+        "/reset/secret/email",
+        "/u/secret/items/5",
+        "/n/007/x",
+        "/f/secret/private/z/x",
+        "/a/secret/b/secret/x",
+        "/first/secret/x",
+        "/second/secret/x",
+        "/wrapped/secret/x",
+        "/raw/secret/x",
+        "http://secret.example.com/host",
+    ):
+        client.get(url)
+        found[url] = events(sdk)[-1]["transaction"]
+    assert found == {
+        "/reset/secret/email": "GET /reset/{token}/{token_kind}",
+        "/u/secret/items/5": "GET /u/{id}/items/{id}",
+        "/n/007/x": "GET /n/{n:int}/x",
+        "/f/secret/private/z/x": "GET /f/{p:path}/z/x",
+        "/a/secret/b/secret/x": "GET /a/{a}/b/{b}/x",
+        # The place of the app is not certain.
+        "/first/secret/x": "GET /x",
+        "/second/secret/x": "GET /x",
+        "/wrapped/secret/x": "GET /x",
+        "/raw/secret/x": "GET /raw/{key}",
+        "http://secret.example.com/host": "GET /host",
+    }
+
+
+def test_a_mount_in_a_router_with_a_prefix(sdk: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import APIRouter, FastAPI
+
+    inner = FastAPI()
+    inner_router = APIRouter(prefix="/items")
+
+    @inner_router.get("/{item}")
+    async def item(item: str) -> None:
+        raise ValueError("item")
+
+    inner.include_router(inner_router)
+    outer, router = FastAPI(), APIRouter()
+    router.mount("/shops/{shop}", inner)
+    outer.include_router(router, prefix="/api")
+    outer.mount("/direct/{shop}", FastAPI(routes=inner.routes))
+    outer.add_middleware(MothtrapASGIMiddleware)
+    client = asgi_client(outer)
+    client.get("/api/shops/secret/items/5")
+    client.get("/direct/secret/items/5")
+    for event in events(sdk):
+        assert "secret" not in event["transaction"]
+        assert event["transaction"].endswith("/items/{item}")
+        assert event["transaction"] != "GET /shops/{shop}/items/{item}"
+
+
+def test_the_end_of_a_connection_is_not_an_error(sdk: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("starlette")
+    from starlette.requests import ClientDisconnect
+    from starlette.websockets import WebSocketDisconnect
+
+    ends = [asyncio.CancelledError(), GeneratorExit(), ClientDisconnect(), WebSocketDisconnect()]
+
+    async def one(error: BaseException) -> None:
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            raise error
+
+        with pytest.raises(type(error)):
+            await MothtrapASGIMiddleware(app)(http_scope("/"), receiver([]), ignore)
+
+    for error in ends:
+        coroutine = one(error)
+        with pytest.raises(StopIteration):
+            coroutine.send(None)
+    assert events(sdk) == []
+
+
+def test_an_error_handler_with_the_status_500_sends_the_error(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def fails(request: Request) -> JSONResponse:
+        raise KeyError("shop") if request.path_params["kind"] == "known" else ValueError("other")
+
+    async def answer(request: Request, error: Exception) -> JSONResponse:
+        return JSONResponse({}, 404 if request.query_params else 500)
+
+    app = MothtrapASGIMiddleware(
+        Starlette(routes=[Route("/{kind}", fails)], exception_handlers={KeyError: answer})
+    )
+    client = asgi_client(app)
+    assert client.get("/known").status_code == 500
+    assert client.get("/known?expected=1").status_code == 404
+    assert client.get("/other").status_code == 500
+    known, other = events(sdk)
+    assert known["transaction"] == "GET /{kind}"
+    assert known["exceptions"][0]["mechanism"] == {"type": "asgi", "handled": True}
+    assert known["exceptions"][0]["frames"][0]["function"].endswith("fails")
+    # The error handler of Starlette for all errors raises the error again.
+    assert other["exceptions"][0]["mechanism"] == {"type": "asgi", "handled": False}
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_an_unhandled_error_is_never_handled_first(wrapped: bool) -> None:
+    """Starlette answers 500 and then raises the error again. The answer can be slow."""
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.routing import Route
+
+    sent: list[str] = []
+
+    class Copies:
+        def send(self, items: Any, sdk: Any) -> list[Any]:
+            sent.extend(json.dumps(item["data"]) for item in items)
+            return []
+
+    mothtrap.init(transport=Copies(), register_error_handlers=False)
+
+    async def fails(request: Request) -> None:
+        raise ValueError("one")
+
+    inner: Any = Starlette(routes=[Route("/", fails)])
+    if not wrapped:
+        inner.add_middleware(MothtrapASGIMiddleware)
+    app = MothtrapASGIMiddleware(inner) if wrapped else inner
+
+    async def send(message: Any) -> None:
+        # The batch leaves in the middle of the answer.
+        await asyncio.to_thread(mothtrap.flush)
+
+    async def main() -> None:
+        scope = {**http_scope("/"), "method": "GET", "root_path": ""}
+        with pytest.raises(ValueError, match="one"):
+            await app(scope, receiver([]), send)
+
+    asyncio.run(main())
+    mothtrap.flush()
+    [event] = [json.loads(text) for text in sent]
+    [found] = event["exceptions"]
+    assert found["mechanism"] == {"type": "asgi", "handled": False}
+
+
+@pytest.mark.parametrize("chain", ["from", "context", "none"])
+def test_a_logged_cause_and_its_http_exception_send_one_event(
+    memory: mothtrap.MemoryTransport, chain: str
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI, HTTPException
+
+    mothtrap.init(
+        transport=memory, logging_event_level=logging.ERROR, register_error_handlers=False
+    )
+    app = FastAPI()
+    shared = KeyError("database")
+
+    @app.get("/{log}")
+    def view(log: int) -> None:
+        try:
+            raise shared
+        except KeyError as error:
+            if log:
+                logging.getLogger("tests.shop").exception("no database")
+            if chain == "from":
+                raise HTTPException(500) from error
+            if chain == "none":
+                raise HTTPException(500) from None
+            raise HTTPException(500)  # noqa: B904
+
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = asgi_client(app)
+    assert client.get("/1").status_code == 500
+    assert only_event(memory)["exceptions"][0]["type"] == "KeyError"
+    # The mark of an older request does not hide a new failure.
+    assert client.get("/0").status_code == 500
+    assert events(memory)[1]["exceptions"][0]["type"] == "HTTPException"
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenError(Exception):
+    code: int = 1
+
+
+class HostileError(Exception):
+    """Its class code fails when the SDK reads or writes the traceback or the cause."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in ("__traceback__", "__cause__", "__context__", "__class__"):
+            raise RuntimeError(name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise RuntimeError(name)
+
+
+def answers_500(error: BaseException, seen: list[Any], later: BaseException | None = None) -> Any:
+    async def fails() -> None:
+        raise error
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await fails()
+        except BaseException:
+            seen.append(sys.exc_info()[2])
+            await send({"type": "http.response.start", "status": 500})
+        if later is not None:
+            raise later
+
+    return MothtrapASGIMiddleware(app)
+
+
+async def one_request(app: Any) -> None:
+    await app(http_scope("/"), receiver([]), ignore)
+
+
+def test_a_frozen_exception_with_the_answer_500_stays_in_the_middleware(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    error = FrozenError()
+    seen: list[Any] = []
+    asyncio.run(one_request(answers_500(error, seen)))
+    [found] = only_event(sdk)["exceptions"]
+    assert found["type"].endswith("FrozenError")
+    assert found["frames"][0]["function"].endswith("fails")
+    # The app gets its exception back with the traceback that it had.
+    assert error.__traceback__ is seen[0]
+
+
+@pytest.mark.parametrize("fault", ["was_cause_captured", "capture_exception", "class"])
+def test_no_fault_after_the_answer_500_leaves_the_middleware(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    def fails(*args: Any, **options: Any) -> None:
+        raise RuntimeError("a fault of the SDK")
+
+    if fault != "class":
+        monkeypatch.setattr(mothtrap.Client, fault, fails)
+    error = HostileError() if fault == "class" else FrozenError()
+    # The exception that the app raises after its answer is still the one that leaves.
+    for later in (None, FrozenError(2)):
+        # Not pytest.raises(): pytest cannot print a HostileError.
+        left: list[Any] = [None]
+        try:
+            asyncio.run(one_request(answers_500(error, [], later)))
+        except Exception as raised:
+            left = [type(raised).__name__, raised is later]
+        assert left == ([None] if later is None else ["FrozenError", True])
+
+
+def test_a_strange_mounted_app_does_not_remove_the_transactions(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.routing import Mount, Route
+
+    async def fails(request: Request) -> None:
+        raise ValueError("one")
+
+    class Method:
+        def routes(self) -> None:
+            pass
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            pass
+
+    class Raises(Method):
+        @property
+        def routes(self) -> Any:
+            raise RuntimeError("no routes yet")
+
+    for strange in (Method(), Raises()):
+        app = Starlette(routes=[Mount("/odd", app=strange), Route("/items/{item}", fails)])
+        app.add_middleware(MothtrapASGIMiddleware)
+        asgi_client(app).get("/items/5")
+        assert events(sdk)[-1]["transaction"] == "GET /items/{item}"
+
+
+def test_a_frozen_exception_of_a_wsgi_app_leaves_it_unchanged(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    def fails(environ: Any, start_response: Any) -> Any:
+        raise FrozenError()
+
+    def later(environ: Any, start_response: Any) -> Iterator[bytes]:
+        yield b"a"
+        raise FrozenError()
+
+    for app in (fails, later):
+        with pytest.raises(FrozenError):
+            list(MothtrapWSGIMiddleware(app)({"REQUEST_METHOD": "GET"}, lambda *args: None))
+    assert len(events(sdk)) == 2
+
+
+def test_an_answer_500_inside_an_older_error_sends_nothing(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 500})
+
+    async def main() -> None:
+        try:
+            raise KeyError("of the server")
+        except KeyError:
+            await MothtrapASGIMiddleware(app)(http_scope("/"), receiver([]), ignore)
+
+    asyncio.run(main())
+    assert events(sdk) == []
 
 
 # The Flask integration

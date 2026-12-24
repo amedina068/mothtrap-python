@@ -14,12 +14,13 @@ The global scope applies to all events of the process, in all threads.
 
 from __future__ import annotations
 
+import itertools
 import sys
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ContextDecorator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +32,10 @@ if TYPE_CHECKING:
 MAX_BREADCRUMBS = 100
 
 RequestFactory = Callable[[], "RequestInfo | None"]
+
+# The order of the isolation scopes and of the captured exceptions. With it, the
+# client knows if a request started after an exception object was captured.
+sequence = itertools.count(1)
 
 
 def _owner() -> tuple[int, weakref.ref[Any] | None]:
@@ -61,6 +66,8 @@ class Scope:
         self.transaction: str | None = None
         self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory: RequestFactory | None = None
+        # The place in ``sequence`` of the isolation scope that this scope comes from.
+        self.started = 0
         self._thread: int | None = None
         self._task: weakref.ref[Any] | None = None
 
@@ -75,6 +82,7 @@ class Scope:
         scope.transaction = self.transaction
         scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
         scope.request_factory = self.request_factory
+        scope.started = self.started
         return scope
 
     def set_user(self, user: dict[str, Any] | None) -> None:
@@ -201,52 +209,79 @@ def writable_scope() -> Scope:
     return scope
 
 
-@contextmanager
-def _activate(scope: Scope) -> Iterator[Scope]:
-    if is_collecting():
-        yield scope
-        return
-    # With a scope from before, reset() never removes the variable. On old Python
-    # versions, a removal can leave a dead scope in the cache of the variable.
-    get_current_scope()
-    token = _current.set(scope)
-    try:
-        yield scope
-    finally:
-        _current.reset(token)
+class _Block(ContextDecorator):
+    """Runs a block with a scope, and puts the old scope back at the end.
+
+    It is not a ``contextlib.contextmanager``. That one sets ``__traceback__`` on the
+    exception of the block, and a frozen dataclass refuses it. The app then gets a
+    ``FrozenInstanceError`` in place of its own exception.
+    """
+
+    def __init__(self, make: Callable[[], Scope]) -> None:
+        self._make = make
+
+    def __enter__(self) -> Scope:
+        scope = self._make()
+        if not is_collecting():
+            before = get_current_scope()
+            # A block that ended in another context leaves its entry here.
+            entries = [entry for entry in _entries.get() if entry[0]() is not None]
+            _entries.set((*entries, (weakref.ref(self), before)))
+            _current.set(scope)
+        return scope
+
+    def __exit__(self, *error: object) -> None:
+        if is_collecting():
+            return
+        entries = _entries.get()
+        for index in reversed(range(len(entries))):
+            block, before = entries[index]
+            if block() is self:
+                _entries.set(entries[:index] + entries[index + 1 :])
+                _current.set(before)
+                return
+        # The block ends in another context than it started in, and this context has no
+        # copy of its scope. A dependency of FastAPI with ``yield`` does that, and an
+        # async generator that another task closes.
 
 
-@contextmanager
-def new_scope() -> Iterator[Scope]:
+# The blocks that started in this context, with the scope from before each one. They are
+# not in the block object, because threads and tasks can use one object at the same time.
+_entries: ContextVar[tuple[tuple[weakref.ref[_Block], Scope], ...]] = ContextVar(
+    "mothtrap_blocks", default=()
+)
+
+
+def new_scope() -> _Block:
     """Runs the block with a copy of the current scope.
 
     The changes go away at the end of the block.
     """
-    with _activate(get_current_scope().copy()._claim()) as scope:
-        yield scope
+    return _Block(lambda: get_current_scope().copy()._claim())
 
 
-@contextmanager
-def use_scope(scope: Scope) -> Iterator[Scope]:
+def use_scope(scope: Scope) -> _Block:
     """Runs the block with a scope that an integration made before.
 
     A WSGI response iterator uses it, because it runs after the request
     scope ended.
     """
-    with _activate(scope):
-        yield scope
+    return _Block(lambda: scope)
 
 
-@contextmanager
-def isolation_scope() -> Iterator[Scope]:
+def isolation_scope() -> _Block:
     """Runs the block with a new scope for one request, job or task.
 
     The new scope is a copy of the current scope with no breadcrumbs, no user
     and no request. The framework integrations use it for each request.
     """
+    return _Block(_isolated)
+
+
+def _isolated() -> Scope:
     scope = get_current_scope().copy()
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
-    with _activate(scope._claim()):
-        yield scope
+    scope.started = next(sequence)
+    return scope._claim()

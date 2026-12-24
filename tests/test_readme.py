@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import signal
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -47,6 +48,13 @@ def clean_logging() -> Iterator[None]:
     logging.getLogger("billing").handlers.clear()
 
 
+@pytest.fixture
+def clean_signals() -> Iterator[None]:
+    before = signal.getsignal(signal.SIGTERM)
+    yield
+    signal.signal(signal.SIGTERM, before)
+
+
 def names() -> dict[str, Any]:
     """The names that the examples take from the app."""
     return {
@@ -66,7 +74,7 @@ def test_the_readme_has_examples() -> None:
     assert len(EXAMPLES) >= 11
 
 
-@pytest.mark.usefixtures("clean_logging")
+@pytest.mark.usefixtures("clean_logging", "clean_signals")
 @pytest.mark.parametrize("code", EXAMPLES, ids=[str(n) for n in range(len(EXAMPLES))])
 def test_an_example_runs(code: str, sdk: mothtrap.MemoryTransport) -> None:
     for framework in ("flask", "fastapi"):
@@ -107,3 +115,51 @@ def test_the_handler_example_keeps_the_console_output(
     )
     assert "low" in result.stderr, result.stderr
     assert result.stdout.count("SENT") == 1
+
+
+@pytest.mark.usefixtures("clean_logging")
+def test_the_error_handler_example_with_an_http_middleware(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from starlette.exceptions import HTTPException
+
+    from mothtrap.integrations.asgi import MothtrapASGIMiddleware
+
+    [code] = [code for code in EXAMPLES if "exception_handler(HTTPException)" in code]
+    found: dict[str, Any] = {}
+    exec(compile(code, "README.md", "exec"), found)  # noqa: S102
+    app = found["app"]
+    mothtrap.init(
+        transport=memory, logging_event_level=logging.ERROR, register_error_handlers=False
+    )
+
+    async def outer(request: Any, call_next: Any) -> Any:
+        return await call_next(request)
+
+    async def view(status: int) -> None:
+        raise HTTPException(status)
+
+    async def logged() -> None:
+        try:
+            raise KeyError("database")
+        except KeyError as error:
+            logging.getLogger("tests.shop").exception("no database")
+            raise HTTPException(500) from error
+
+    app.get("/logged")(logged)
+    app.get("/{status}")(view)
+    app.middleware("http")(outer)
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert [client.get(f"/{status}").status_code for status in (404, 500)] == [404, 500]
+    assert mothtrap.flush(5)
+    [event] = memory.events
+    assert event["exceptions"][0]["type"] == "HTTPException"
+    assert event["request"]["url"].endswith("/500")
+    # The log line already sent the cause.
+    assert client.get("/logged").status_code == 500
+    assert mothtrap.flush(5)
+    [_, event] = memory.events
+    assert event["exceptions"][0]["type"] == "KeyError"

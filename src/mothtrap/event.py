@@ -7,6 +7,7 @@ import datetime
 import logging
 import platform
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -207,8 +208,15 @@ _BASE_EXCEPTION_GROUP: type[BaseException] | None = getattr(builtins, "BaseExcep
 
 
 def is_exception_group(error: BaseException) -> bool:
-    """True for a ``BaseExceptionGroup``. Python 3.10 has no such class."""
-    return _BASE_EXCEPTION_GROUP is not None and isinstance(error, _BASE_EXCEPTION_GROUP)
+    """True for a ``BaseExceptionGroup``.
+
+    Python 3.10 has no such class. There, anyio and other packages use the class of the
+    package ``exceptiongroup``.
+    """
+    group = _BASE_EXCEPTION_GROUP
+    if group is None:
+        group = getattr(sys.modules.get("exceptiongroup"), "BaseExceptionGroup", None)
+    return group is not None and isinstance(error, group)
 
 
 def exception_tree(

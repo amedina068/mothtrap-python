@@ -538,12 +538,21 @@ class BackgroundWorker:
         self._unsent = 0
         self._thread: threading.Thread | None = None
         self._starting_until = 0.0
+        # How long the end of the process waited for the send that runs now.
+        self._waited = 0.0
+        # True at the end of a child process, where the events cannot wait for a batch.
+        self.sends_at_once = False
         # The last line: another thread that sees the new pid also sees the new lock.
         self._pid = os.getpid()
 
     @property
     def pending(self) -> int:
         return self._pending
+
+    @property
+    def has_unsent(self) -> bool:
+        """True when an event waits, or when the SDK dropped one with no log line."""
+        return self._pid == os.getpid() and (self._pending > 0 or self._unsent > 0)
 
     def is_full(self) -> bool:
         """True when the queue takes no more items. It never waits for a lock."""
@@ -623,6 +632,17 @@ class BackgroundWorker:
         self._queue.put(("flush", done))
         return done.wait(max(0.0, timeout))
 
+    def flush_before_exit(self, timeout: float) -> bool:
+        """``flush()`` for the end of the process.
+
+        A server can call it when it stops, and the exit handler of the SDK calls it again
+        after that. All the waits for one send share the time limit.
+        """
+        started = time.monotonic()
+        flushed = self.flush(timeout - self._waited)
+        self._waited = 0.0 if flushed else self._waited + time.monotonic() - started
+        return flushed
+
     def close(self, timeout: float) -> bool:
         """Sends the queued items, then stops the thread.
 
@@ -639,7 +659,7 @@ class BackgroundWorker:
             self._state.is_closing = True
             if self._state.is_paused():
                 timeout = 0.0
-        flushed = self.flush(timeout)
+        flushed = self.flush_before_exit(timeout)
         self._closed = True
         if self._thread is not None:
             self._queue.put(("stop",))
@@ -743,7 +763,8 @@ class BackgroundWorker:
         size = 0
         first = 0.0
         while True:
-            timeout = None if not batch else max(0.0, first + WORKER_MAX_SECONDS - time.monotonic())
+            wait = 0.0 if self.sends_at_once else WORKER_MAX_SECONDS
+            timeout = None if not batch else max(0.0, first + wait - time.monotonic())
             try:
                 message = own_queue.get(timeout=timeout)
             except queue.Empty:
@@ -788,6 +809,7 @@ class BackgroundWorker:
             self._logger.failure("The transport", error)
         finally:
             self._release(len(batch), size, taken)
+            self._waited = 0.0
 
 
 # All the workers of the process, for the log line at the exit.
@@ -795,8 +817,11 @@ _workers: weakref.WeakSet[BackgroundWorker] = weakref.WeakSet()
 
 
 def _report_all() -> None:
-    for worker in list(_workers):
-        worker.report_unsent()
+    try:
+        for worker in list(_workers):
+            worker.report_unsent()
+    except (KeyboardInterrupt, SystemExit):
+        pass  # A signal handler of the app raised it here. The process ends already.
 
 
 # The exit handler of api.py is registered later, so Python calls it first. It waits

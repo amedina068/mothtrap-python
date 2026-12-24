@@ -98,6 +98,13 @@ class MothtrapWSGIMiddleware:
             except BaseException as error:
                 _capture(error)
                 raise
+        # These results run no code of the app. The server needs the original object to
+        # send a file with sendfile, or to set Content-Length.
+        file_wrapper = environ.get("wsgi.file_wrapper")
+        if type(result) in (list, tuple) or (
+            isinstance(file_wrapper, type) and isinstance(result, file_wrapper)
+        ):
+            return result
         return _ResponseIterator(result, scope)
 
 

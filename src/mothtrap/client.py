@@ -5,6 +5,7 @@ Each public method catches its own errors: the SDK never throws into the app.
 
 from __future__ import annotations
 
+import decimal
 import json
 import random
 import sys
@@ -22,13 +23,27 @@ from mothtrap.scope import (
     Scope,
     get_global_scope,
     read_scope,
+    sequence,
     writable_scope,
 )
 from mothtrap.scrubber import FILTERED, Scrubber
-from mothtrap.serializer import MAX_DEPTH, MAX_KEYS, cut, repr_budget, safe_str, serialize
+from mothtrap.serializer import (
+    MAX_DEPTH,
+    MAX_KEYS,
+    cut,
+    in_budget,
+    repr_budget,
+    safe_str,
+    serialize,
+    type_name_of,
+)
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
+# The longest search in a chain of exceptions.
+MAX_CAUSES = 50
+# The types of a user id, in addition to str and int.
+_ID_TYPES = (uuid.UUID, decimal.Decimal)
 CAPTURED_MARKER = "__mothtrap_captured__"
 BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
 
@@ -36,6 +51,15 @@ Event = dict[str, Any]
 Hint = dict[str, Any]
 EventProcessor = Callable[[Event, Hint], "Event | None"]
 Fields = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
+
+
+class _Mark(int):
+    """The mark on a captured exception object: its place in ``scope.sequence``."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # An exception that goes to another process loses its mark. The plain 0 needs
+        # no import of the SDK there.
+        return int, ()
 
 
 class Client:
@@ -106,7 +130,8 @@ class Client:
 
         With no exception, it captures the exception that the current
         ``except`` block handles. A second capture of the same exception
-        object does nothing. ``fields`` can be a function: the client calls it only
+        object does nothing, unless a new request started after the first one.
+        ``fields`` can be a function: the client calls it only
         when it builds the event.
         """
         try:
@@ -114,15 +139,13 @@ class Client:
                 error = sys.exc_info()[1]
                 if error is None:
                     return None
-            if not self.options.enabled or getattr(error, CAPTURED_MARKER, False):
+            if not self.options.enabled:
                 return None
-            # The mark comes before the sample rate, so that each later capture
-            # of this object does not get one more chance.
-            try:
-                setattr(error, CAPTURED_MARKER, True)
-            except Exception:
-                pass
-            return self._capture(self._exception_event, error, level, mechanism, fields)
+            if _mark_of(error) is not None:
+                return None
+            return self._capture(
+                self._exception_event, error, level, mechanism, fields, marked=error
+            )
         except Exception as failure:
             # Near the recursion limit, also the logger can fail.
             try:
@@ -133,7 +156,23 @@ class Client:
 
     def was_captured(self, error: BaseException) -> bool:
         """True when the SDK already captured this exception object."""
-        return bool(getattr(error, CAPTURED_MARKER, False))
+        return _mark_of(error) is not None
+
+    def was_cause_captured(self, error: BaseException) -> bool:
+        """True when the SDK captured an exception that caused this one, in this request."""
+        waiting, seen = [error], {id(error)}
+        try:
+            while waiting and len(seen) <= MAX_CAUSES:
+                item = waiting.pop()
+                for cause in (item.__cause__, item.__context__):
+                    if cause is not None and id(cause) not in seen:
+                        if self.was_captured(cause):
+                            return True
+                        seen.add(id(cause))
+                        waiting.append(cause)
+        except Exception:
+            pass  # The class of the exception can fail here.
+        return False
 
     def capture_message(
         self,
@@ -169,12 +208,21 @@ class Client:
                 pass
             return None
 
-    def _capture(self, build: Callable[..., tuple[Event, Hint] | None], *args: Any) -> str | None:
+    def _capture(
+        self,
+        build: Callable[..., tuple[Event, Hint] | None],
+        *args: Any,
+        marked: BaseException | None = None,
+    ) -> str | None:
         """Builds an event and gives it to the worker.
 
         The cheap checks come first. When the SDK drops the event in any case
         (an outage pause, a rate limit, a full queue, the sample rate), the
         app does not pay for the frames and the scrub.
+
+        ``marked`` is the exception that gets the mark. The mark comes before the sample
+        rate, so that a later capture of this object does not get one more chance. If no
+        event comes out, for example because ``before_send`` dropped it, the mark goes away.
         """
         if is_busy():
             return None
@@ -184,6 +232,8 @@ class Client:
             worker = self._worker
             if worker is None or not self.options.enabled:
                 return None
+            if marked is not None:
+                _attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
             rate = self.options.sample_rate
             if rate < 1.0 and random.random() >= rate:
                 return None
@@ -193,9 +243,14 @@ class Client:
             if worker.is_full():
                 worker.refuse("event")
                 return None
-            with repr_budget():
-                built = build(*args)
-                prepared = self._prepare(*built) if built is not None else None
+            prepared = None
+            try:
+                with repr_budget():
+                    built = build(*args)
+                    prepared = self._prepare(*built) if built is not None else None
+            finally:
+                if prepared is None and marked is not None:
+                    _attributes(marked).pop(CAPTURED_MARKER, None)
             if prepared is None:
                 return None
             data, size = prepared
@@ -293,6 +348,37 @@ class Client:
             except Exception:
                 pass
             return False
+
+    def flush_before_exit(self) -> None:
+        """Sends the queued events when a server stops, for up to ``shutdown_timeout``.
+
+        The process can end with a signal after that. Then Python calls no exit handler,
+        so a loss gives its log line here.
+        """
+        try:
+            worker = self._worker
+            if worker is not None and not worker.flush_before_exit(self.options.shutdown_timeout):
+                worker.report_unsent()
+        except Exception as failure:
+            self.logger.failure("flush", failure)
+
+    def finish_child(self) -> None:
+        """``close()`` for a child process of ``multiprocessing``, but the client stays open.
+
+        On Python 3.12 and earlier, the threads of the child can still run after this call.
+        Their events go out at once, because no code can wait for them later.
+        """
+        worker = self._worker
+        if worker is None:
+            return
+        try:
+            worker.sends_at_once = True
+            if worker.has_unsent:
+                self.flush_before_exit()
+                if worker.pending == 0:
+                    worker.report_unsent()
+        except Exception as failure:
+            self.logger.failure("flush", failure)
 
     def close(self, timeout: float | None = None) -> bool:
         """Sends the queued events, then stops the client."""
@@ -435,11 +521,22 @@ class Client:
             event.pop("user", None)
             return event
         out: dict[str, Any] = {}
-        user_id = user.get("id")
-        if isinstance(user_id, str) and user_id:
-            out["id"] = cut(user_id, 128)
-        elif isinstance(user_id, int) and not isinstance(user_id, bool):
-            out["id"] = user_id if -(2**63) <= user_id < 2**63 else str(user_id)[:128]
+        user_id: Any = user.get("id")
+        # Not isinstance(): it loads a lazy object of Django, and that starts a query.
+        id_type = type(user_id)
+        if issubclass(id_type, str):
+            if user_id:
+                out["id"] = cut(user_id, 128)
+        elif issubclass(id_type, int) and id_type is not bool:
+            out["id"] = user_id if -(2**63) <= user_id < 2**63 else safe_str(user_id, 128)
+        elif issubclass(id_type, _ID_TYPES) or id_type.__name__ == "ObjectId":
+            out["id"] = in_budget(safe_str, user_id, 128)
+        elif user_id is not None:
+            # The text of another object can have an email, a token or a password hash.
+            self.logger.error(
+                f"The id of the user has the type {type_name_of(id_type)}. The SDK does not "
+                "send it. Pass the id, for example `user.id`."
+            )
         options = self.options
         if options.send_user_email and isinstance(user.get("email"), str):
             out["email"] = cut(user["email"], 256)
@@ -532,7 +629,7 @@ class Client:
             event["request"] = self._scrub_request(dict(request))
         for name in ("extra", "contexts"):
             if name in event:
-                event[name] = scrubber.scrub(event[name])
+                event[name] = scrubber.scrub_deep(event[name])
         tags = event.get("tags")
         if isinstance(tags, dict):
             event["tags"] = {
@@ -545,7 +642,7 @@ class Client:
             event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))
         user = event.get("user")
         if isinstance(user, dict) and "data" in user:
-            event["user"] = {**user, "data": scrubber.scrub(user["data"])}
+            event["user"] = {**user, "data": scrubber.scrub_deep(user["data"])}
         crumbs = event.get("breadcrumbs")
         if isinstance(crumbs, list):
             event["breadcrumbs"] = [self._scrub_breadcrumb(crumb) for crumb in crumbs]
@@ -609,7 +706,7 @@ class Client:
         crumb = dict(crumb)
         scrubber = self.scrubber
         if "data" in crumb:
-            data = scrubber.scrub(crumb["data"])
+            data = scrubber.scrub_deep(crumb["data"])
             if isinstance(data, dict) and isinstance(data.get("url"), str):
                 data["url"] = scrubber.scrub_url(data["url"])
             crumb["data"] = data
@@ -625,7 +722,8 @@ class Client:
             item["message"] = self.scrubber.scrub_text(item["message"])
         mechanism = item.get("mechanism")
         if isinstance(mechanism, dict) and "data" in mechanism:
-            item["mechanism"] = {**mechanism, "data": self.scrubber.scrub(mechanism["data"])}
+            data = self.scrubber.scrub_deep(mechanism["data"])
+            item["mechanism"] = {**mechanism, "data": data}
         if isinstance(item.get("frames"), list):
             item["frames"] = [self._scrub_frame(frame) for frame in item["frames"]]
         return item
@@ -636,7 +734,7 @@ class Client:
         frame = dict(frame)
         scrubber = self.scrubber
         if "vars" in frame:
-            frame["vars"] = scrubber.scrub(frame["vars"])
+            frame["vars"] = scrubber.scrub_deep(frame["vars"])
         context = frame.get("context")
         if isinstance(context, dict):
             context = dict(context)
@@ -715,6 +813,26 @@ class Client:
             outage_pause=options.outage_pause,
             state=self.state,
         )
+
+
+def _attributes(error: BaseException) -> dict[str, Any]:
+    """The ``__dict__`` of an exception, with no code of its class.
+
+    ``getattr()`` calls a ``__getattr__`` of the app, which can raise or have a value for
+    each name. ``setattr()`` fails for a frozen dataclass.
+    """
+    found: dict[str, Any] = object.__getattribute__(error, "__dict__")
+    return found
+
+
+def _mark_of(error: BaseException) -> _Mark | None:
+    """The mark, or None when a new request started after the capture.
+
+    An app can raise one exception object again in each request, for example from a
+    connection pool.
+    """
+    mark = _attributes(error).get(CAPTURED_MARKER)
+    return mark if isinstance(mark, _Mark) and mark > read_scope().started else None
 
 
 def _read_fields(fields: Fields | None) -> Mapping[str, Any]:

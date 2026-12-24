@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import uuid
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -254,3 +256,120 @@ def test_the_app_can_still_send_a_client_error(memory: mothtrap.MemoryTransport)
     mothtrap.capture_exception(PermissionDenied("call"))
     found = [event["exceptions"][0]["message"] for event in events(memory)]
     assert found == ["log", "call"]
+
+
+def test_the_sdk_does_no_query_for_a_query_set(memory: mothtrap.MemoryTransport) -> None:
+    from django.db.models.query import QuerySet
+
+    class Order:
+        pass
+
+    class Orders(QuerySet):  # type: ignore[misc]
+        def __init__(self) -> None:
+            self.model = Order
+
+        def __iter__(self) -> Any:
+            raise AssertionError("a query")
+
+        __repr__ = __len__ = __iter__
+
+    loads: list[str] = []
+
+    def load() -> FakeUser:
+        loads.append("query")
+        return FakeUser()
+
+    loaded = SimpleLazyObject(lambda: "Ana")
+    assert str(loaded) == "Ana"
+    mothtrap.init(transport=memory, include_frame_vars=True, register_error_handlers=False)
+    orders, user = Orders(), SimpleLazyObject(load)
+    mothtrap.set_extra("page", {"orders": orders, "user": user, "loaded": loaded})
+    try:
+        raise ValueError("one")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    event = only_event(memory)
+    page = event["extra"]["page"]
+    assert page["orders"].startswith("[Orders of ")
+    assert page["orders"].endswith(".Order]")
+    assert page["user"] == "[django.utils.functional.SimpleLazyObject]"
+    assert page["loaded"] == "Ana"
+    found = event["exceptions"][0]["frames"][0]["vars"]
+    assert found["orders"] == page["orders"]
+    assert loads == []
+
+
+def test_a_model_is_its_class_and_its_key(memory: mothtrap.MemoryTransport) -> None:
+    from django.db import models
+
+    class Customer(models.Model):  # type: ignore[misc]
+        email = models.TextField()
+
+        class Meta:
+            app_label = "shop"
+
+        def __str__(self) -> str:
+            raise AssertionError("The SDK read the model.")
+
+    deferred = Customer.from_db("default", ["email"], ["ana@example.com"])
+    assert "id" in deferred.get_deferred_fields()
+    loaded = SimpleLazyObject(lambda: Customer(id=8))
+    assert loaded.pk == 8
+    mothtrap.init(transport=memory, include_frame_vars=True, register_error_handlers=False)
+    customer = Customer(id=7, email="ana@example.com")
+    mothtrap.set_extra(
+        "shop",
+        {"one": customer, "new": Customer(), "part": deferred, "lazy": loaded, customer: "key"},
+    )
+    try:
+        raise ValueError("one")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    event = only_event(memory)
+    name = event["extra"]["shop"]["new"].strip("[]")
+    assert name.endswith("Customer")
+    assert event["extra"]["shop"] == {
+        "one": f"[{name} 7]",
+        "new": f"[{name}]",
+        "part": f"[{name}]",
+        "lazy": f"[{name} 8]",
+        f"[{name} 7]": "key",
+    }
+    assert event["exceptions"][0]["frames"][0]["vars"]["customer"] == f"[{name} 7]"
+
+
+def test_a_lazy_user_as_the_id_starts_no_query(memory: mothtrap.MemoryTransport) -> None:
+    def load() -> FakeUser:
+        raise AssertionError("a query")
+
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    mothtrap.set_user({"id": SimpleLazyObject(load)})
+    mothtrap.capture_message("one")
+    assert "user" not in only_event(memory)
+
+
+def test_a_key_of_a_model_that_can_be_a_secret_is_never_sent(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    from django.db import models
+
+    class Invite(models.Model):  # type: ignore[misc]
+        token = models.CharField(max_length=64, primary_key=True)
+
+        class Meta:
+            app_label = "shop"
+
+    class Upload(models.Model):  # type: ignore[misc]
+        id = models.UUIDField(primary_key=True)
+
+        class Meta:
+            app_label = "shop"
+
+    key = uuid.UUID("0b9f3c1e-5d7a-4e2b-9c8d-a1f2e3d4c5b6")
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    mothtrap.capture_message("%s and %s", params=[Invite(token="tok-secret"), Upload(id=key)])
+    event = only_event(memory)
+    assert "tok-secret" not in json.dumps(event["message"]["params"])
+    invite, upload = event["message"]["params"]
+    assert invite.endswith("Invite]")
+    assert upload.endswith(f"Upload {key}]")

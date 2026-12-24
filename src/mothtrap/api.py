@@ -153,6 +153,7 @@ def init(
     # The integrations import this module, so the imports are here.
     from mothtrap.integrations import excepthook
     from mothtrap.integrations import logging as logging_integration
+    from mothtrap.integrations import multiprocessing as multiprocessing_integration
 
     if options.register_error_handlers:
         excepthook.install()
@@ -162,6 +163,10 @@ def init(
         excepthook.uninstall()
     if logging_integration.install(options.logging_breadcrumb_level, options.logging_event_level):
         client.add_integration("logging")
+    try:
+        multiprocessing_integration.connect()
+    except Exception as error:
+        client.logger.failure("The multiprocessing integration", error)
     return client
 
 
@@ -170,15 +175,31 @@ def get_client() -> Client | None:
     return _client
 
 
-def _shutdown() -> None:
-    """Sends the queued events at exit. All the clients share one time limit."""
+def _shutdown(close: bool = True) -> None:
+    """Sends the queued events at exit. All the clients share one time limit.
+
+    With ``close`` false, the client stays open for the threads that still run.
+    """
+    try:
+        _finish(close)
+    except (KeyboardInterrupt, SystemExit):
+        # A signal handler of the app raised it here, or the user pressed Ctrl+C. The
+        # process ends already, so the SDK only stops its wait. Else Python writes a
+        # traceback, because it ignores an exception of an exit handler.
+        pass
+
+
+def _finish(close: bool) -> None:
     client = _client
     newest = client or (_replaced[-1] if _replaced else None)
     if newest is None:
         return
     deadline = time.monotonic() + newest.options.shutdown_timeout
     if client is not None:
-        client.close()
+        if close:
+            client.close()
+        else:
+            client.finish_child()
     for old in _replaced:
         old.join(max(0.0, deadline - time.monotonic()))
 
@@ -192,7 +213,8 @@ def capture_exception(
     """Sends an exception. Returns the event id, or None.
 
     With no argument, it sends the exception of the current ``except`` block.
-    A second capture of the same exception object does nothing.
+    A second capture of the same exception object does nothing, unless a new
+    request started after the first one.
     """
     client = _client
     if client is None:

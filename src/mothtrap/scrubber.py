@@ -10,6 +10,8 @@ rules are the same as the rules of mothtrap-php:
 - Value patterns in free text: an email address, a bearer token, a JSON Web
   Token, a Mothtrap key, a bcrypt or Argon2 hash, the password of a URL, and
   key=value with a sensitive key.
+- The API keys of common services that have a fixed prefix. Only this SDK has
+  this rule.
 - A part of a URL path that looks like a token.
 
 Each text rule takes a time that grows in proportion to the length of the
@@ -70,6 +72,32 @@ KEY_WORDS = frozenset(("code", "key"))
 _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # A Mothtrap key: mts_ and mtp_, or rbs_ and rbp_ from before the rename.
     (re.compile(r"\b(?:mt|rb)[sp]_[0-9a-f]{32}\b"), FILTERED),
+)
+
+# The API keys of common services. Each form has a fixed prefix and a minimum length.
+_API_KEY_MARKS = (
+    "sk_",
+    "rk_",
+    "whsec_",
+    "sk-",
+    "gh",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xox",
+    "AIza",
+    "glpat-",
+)
+_API_KEY = re.compile(
+    r"\b(?:"
+    r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{16,}"  # Stripe
+    r"|sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]{20,}|sk-[A-Za-z0-9]{40,}"  # AI services
+    r"|gh[oprsu]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"  # GitHub
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}\b"  # AWS
+    r"|xox[abeoprs]-[A-Za-z0-9\-]{10,}"  # Slack
+    r"|AIza[A-Za-z0-9_\-]{35}"  # Google
+    r"|glpat-[A-Za-z0-9_\-]{20,}"  # GitLab
+    r")"
 )
 
 # These rules run after the rule of the JSON Web Tokens. The order is important:
@@ -266,6 +294,8 @@ class Scrubber:
         return _CARD.sub(_card_replacement, text)
 
     def _scrub_values(self, text: str) -> str:
+        if any(mark in text for mark in _API_KEY_MARKS):
+            text = _API_KEY.sub(FILTERED, text)
         lower = text.lower()
         if not any(mark in text for mark in "@=:$") and not any(
             mark in lower for mark in ("eyj", "rb", "mt", "bearer")
