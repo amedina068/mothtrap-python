@@ -14,6 +14,7 @@ The global scope applies to all events of the process, in all threads.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import sys
 import threading
@@ -22,7 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import ContextDecorator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from mothtrap._collector import is_collecting
 
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from mothtrap._request import RequestInfo
 
 MAX_BREADCRUMBS = 100
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 RequestFactory = Callable[[], "RequestInfo | None"]
 TransactionFactory = Callable[[], str | None]
@@ -287,6 +291,23 @@ def isolation_scope() -> _Block:
     and no request. The framework integrations use it for each request.
     """
     return _Block(lambda: isolated_copy(get_current_scope()))
+
+
+def bind_scope(function: Callable[P, T]) -> Callable[P, T]:
+    """Gives the current scope to a function that runs in another thread.
+
+    A new thread starts with an empty scope. ``bind_scope()`` copies the scope when you
+    call it. Each run of the function changes its own copy only. An asyncio task does not
+    need it, and an ``async def`` function cannot use it.
+    """
+    bound = read_scope().copy()
+
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with use_scope(bound.copy()._claim()):
+            return function(*args, **kwargs)
+
+    return run
 
 
 def isolated_copy(scope: Scope) -> Scope:

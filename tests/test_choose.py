@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -512,3 +514,21 @@ def test_an_empty_url_keeps_the_sdk_off(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("MOTHTRAP_KEY", SERVER_KEY)
     assert mothtrap.init().is_enabled() is True
     assert mothtrap.init(url="", key="").is_enabled() is False
+
+
+@pytest.mark.parametrize(
+    ("options", "count"), [({"has_threads": 0}, 1), ({"has_threads": 1}, 0), ({}, 0)]
+)
+def test_uwsgi_with_no_threads_logs_one_line(
+    memory: mothtrap.MemoryTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, int],
+    count: int,
+) -> None:
+    lines: list[str] = []
+    monkeypatch.setitem(sys.modules, "uwsgi", SimpleNamespace(**options))
+    mothtrap.init(transport=memory, logger=lines.append)
+    assert len([line for line in lines if "enable-threads = true" in line]) == count
+    lines.clear()
+    mothtrap.init(transport=memory, logger=lines.append, enabled=False)
+    assert lines == []

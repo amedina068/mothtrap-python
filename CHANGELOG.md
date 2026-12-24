@@ -28,6 +28,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - A child process of Celery sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
 
 - An asyncio task that fails and that no code awaits makes one event, with the mechanism `asyncio` and `handled` false. The event has the global scope only, because Python tells about the task later. The option `asyncio_task_errors=False` turns it off. The SDK does not change the exception handler of the loop.
+- `bind_scope(function)` gives the current scope to a function that runs in another thread.
+- `init()` logs one line if uWSGI runs with no threads, because no event can go out before the process stops.
 
 ### Changed
 

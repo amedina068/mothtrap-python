@@ -394,3 +394,40 @@ def test_a_block_changes_nothing_in_a_collection(sdk: mothtrap.MemoryTransport) 
         gc.collect()
         assert seen == [scope, scope]
         assert get_current_scope() is scope
+
+
+def test_bind_scope_gives_the_scope_to_a_thread(sdk: mothtrap.MemoryTransport) -> None:
+    def work(name: str, *, fail: bool = False) -> str:
+        """The text of work."""
+        before = dict(mothtrap.get_current_scope().tags)
+        mothtrap.set_tag("work", name)
+        mothtrap.capture_message(name)
+        if fail:
+            raise ValueError(name)
+        return f"{name} {before}"
+
+    with mothtrap.isolation_scope():
+        mothtrap.set_user({"id": 1})
+        mothtrap.set_tag("request", "one")
+        bound = mothtrap.bind_scope(work)
+        mothtrap.set_tag("later", "yes")
+    assert (bound.__name__, bound.__doc__) == ("work", "The text of work.")
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(bound, "a").result() == "a {'request': 'one'}"
+        with pytest.raises(ValueError, match="b"):
+            pool.submit(bound, "b", fail=True).result()
+        # The next job of the same thread has none of the data.
+        assert pool.submit(work, "c").result() == "c {}"
+    first, second, third = events(sdk)
+    assert first["tags"] == {"request": "one", "work": "a"}
+    assert second["tags"] == {"request": "one", "work": "b"}
+    assert first["user"] == second["user"] == {"id": 1}
+    assert third["tags"] == {"work": "c"}
+    assert "user" not in third
+
+
+def test_bind_scope_keeps_the_scope_of_the_caller(sdk: mothtrap.MemoryTransport) -> None:
+    bound = mothtrap.bind_scope(lambda: mothtrap.set_tag("inner", "yes"))
+    mothtrap.set_tag("outer", "yes")
+    bound()
+    assert mothtrap.get_current_scope().tags == {"outer": "yes"}

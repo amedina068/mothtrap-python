@@ -202,7 +202,22 @@ def init(
         multiprocessing_integration.connect()
     except Exception as error:
         client.logger.failure("The multiprocessing integration", error)
+    _warn_uwsgi(client)
     return client
+
+
+def _warn_uwsgi(client: Client) -> None:
+    """An old uWSGI runs no threads by default, and the SDK sends from a thread."""
+    uwsgi = sys.modules.get("uwsgi")
+    if uwsgi is None or getattr(uwsgi, "has_threads", True) or not client.is_enabled():
+        return
+    monkey = sys.modules.get("gevent.monkey")
+    if monkey is not None and monkey.is_module_patched("threading"):
+        return
+    client.logger.error(
+        "uWSGI runs with no threads. The SDK can send no event until the process stops. "
+        "Add enable-threads = true to the configuration of uWSGI."
+    )
 
 
 def get_client() -> Client | None:

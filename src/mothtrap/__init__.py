@@ -28,6 +28,7 @@ from mothtrap.client import Client
 from mothtrap.options import Options
 from mothtrap.scope import (
     Scope,
+    bind_scope,
     get_current_scope,
     get_global_scope,
     isolation_scope,
@@ -49,6 +50,7 @@ __all__ = [
     "Transport",
     "__version__",
     "add_breadcrumb",
+    "bind_scope",
     "capture_event",
     "capture_exception",
     "capture_message",
