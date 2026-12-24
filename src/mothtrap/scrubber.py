@@ -246,6 +246,10 @@ _STRONG_WORDS = (
     "credentials",
 )
 
+# The largest number of JSON texts in one another, and the largest growth of a JSON text.
+_JSON_LEVELS = 4
+_JSON_GROWTH = 4
+
 # The end of the key can be missing, because the text was cut.
 _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
@@ -332,7 +336,8 @@ class Scrubber:
         return self.rule(key, parent) == SENSITIVE
 
     def rule(self, key: str, parent: str = "") -> int:
-        found = self._rule(key)
+        # A long name is not a key of the app. The cache must not keep it.
+        found = self._rule(key) if len(key) <= 200 else self._find_rule(key)
         if (
             found == SENSITIVE
             and parent
@@ -363,25 +368,27 @@ class Scrubber:
         split = _NORMAL_SPLIT_WORDS.sub("_", split)
         return SENSITIVE if _has_sensitive_word(normal, split, spare=True) else SPARED
 
-    def scrub_item(self, key: Any, item: Any, parent: str = "", deep: bool = True) -> Any:
+    def scrub_item(
+        self, key: Any, item: Any, parent: str = "", deep: bool = True, level: int = 0
+    ) -> Any:
         """The value of a key. ``deep`` applies the text rules to the value of a normal key."""
         rule = self.rule(key, parent) if isinstance(key, str) else NORMAL
         if rule == SENSITIVE:
             return FILTERED
         name = key if isinstance(key, str) else parent
         if rule == SPARED:
-            return self._scrub_spared(item, name)
-        return self.scrub_deep(item, name) if deep else self.scrub(item, name)
+            return self._scrub_spared(item, name, level)
+        return self.scrub_deep(item, name, level) if deep else self.scrub(item, name)
 
-    def _scrub_spared(self, item: Any, name: str) -> Any:
+    def _scrub_spared(self, item: Any, name: str, level: int) -> Any:
         """The value of a key that looks like a secret, but is not one."""
         if isinstance(item, str) and _BEARER.match(item):
             return f"Bearer {FILTERED}"
         if type(item) is int:
             return FILTERED if _luhn(str(item)) else item
         if isinstance(item, list):
-            return [self._scrub_spared(value, name) for value in item]
-        return self.scrub_deep(item, name)
+            return [self._scrub_spared(value, name, level) for value in item]
+        return self.scrub_deep(item, name, level)
 
     def scrub(self, value: Any, parent: str = "") -> Any:
         """Applies the key rules at all depths, and the card rule to strings."""
@@ -395,17 +402,20 @@ class Scrubber:
             return [self.scrub(item, parent) for item in value]
         return value
 
-    def scrub_deep(self, value: Any, parent: str = "") -> Any:
+    def scrub_deep(self, value: Any, parent: str = "", level: int = 0) -> Any:
         """Applies the key rules to the keys and the text rules to the strings.
 
         The JSON text of a dict or a list gets the same rules as the dict or the list.
+        ``level`` is the number of JSON texts around the value.
         """
         if isinstance(value, str):
-            return self._scrub_string(value, parent)
+            return self._scrub_string(value, parent, level)
         if isinstance(value, dict):
-            return {key: self.scrub_item(key, item, parent) for key, item in value.items()}
+            return {
+                key: self.scrub_item(key, item, parent, level=level) for key, item in value.items()
+            }
         if isinstance(value, list):
-            return [self.scrub_deep(item, parent) for item in value]
+            return [self.scrub_deep(item, parent, level) for item in value]
         return value
 
     def scrub_text(self, text: str) -> str:
@@ -495,20 +505,26 @@ class Scrubber:
             return self.scrub_query_string(body)
         return self.scrub_text(body)
 
-    def _scrub_string(self, text: str, parent: str) -> str:
+    def _scrub_string(self, text: str, parent: str, level: int = 0) -> str:
         if not _is_json_like(text):
             return self.scrub_text(text)
         if type(text) is CutText:
-            return self._scrub_cut(text, functools.partial(self._scrub_string, parent=parent))
-        out, is_changed = self._scrub_json(text, parent)
+            rule = functools.partial(self._scrub_string, parent=parent, level=level)
+            return self._scrub_cut(text, rule)
+        out, is_changed = self._scrub_json(text, parent, level)
         return out if is_changed else text
 
-    def _scrub_json(self, text: str, parent: str = "") -> tuple[str, bool]:
+    def _scrub_json(self, text: str, parent: str = "", level: int = 0) -> tuple[str, bool]:
         """The JSON text with the rules, and True when a rule changed it.
 
         The rules for the values read the keys and the numbers also. They do not read the
         full text at one time, because ``"author":"Ann"`` looks like a key with a secret.
+
+        Each level of JSON in JSON doubles the backslashes of the text in it. A small text
+        can hide them as ``\\u005c``, so the levels and the size of the result have a limit.
         """
+        if level >= _JSON_LEVELS:
+            return FILTERED, True
         repeated = False
 
         def make(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -525,8 +541,11 @@ class Scrubber:
                 # The key can have each of its lines in its own string.
                 hidden = _PRIVATE_KEY.sub(FILTERED, before)
                 if hidden != before:
-                    return self._scrub_json(hidden, parent)[0], True
-            out = _JSON_TOKEN.sub(self._json_token, _to_json(self.scrub_deep(decoded, parent)))
+                    return self._scrub_json(hidden, parent, level)[0], True
+            out = _to_json(self.scrub_deep(decoded, parent, level + 1))
+            if len(out) > _JSON_GROWTH * len(text) + 1000:
+                return FILTERED, True
+            out = _JSON_TOKEN.sub(self._json_token, out)
             return out, repeated or out != before
         except (ValueError, RecursionError):
             # The text is not JSON, or it has too many levels.
@@ -618,8 +637,19 @@ class Scrubber:
             if not self.is_sensitive(match.group(2)):
                 continue
             out.append(text[done:searched] + FILTERED)
-            done = searched = _find_escaped_end(text, searched, len(text), match.group(1) + '"')[0]
+            end, after = _find_escaped_end(text, searched, len(text), match.group(1) + '"')
+            if end == after and self._has_kept_secret(text, end):
+                # The value has no end of its own, so this text can also be in it.
+                end = len(text)
+            done = searched = end
         return "".join(out) + text[done:] if out else text
+
+    def _has_kept_secret(self, text: str, start: int) -> bool:
+        """True for "secret: 'value'", which the other rules keep because it is often prose."""
+        return any(
+            match.group(1) == "" and ":" in match.group(3) and self.is_sensitive(match.group(2))
+            for match in _KEY.finditer(text, start)
+        )
 
     def _colon_replacement(self, match: re.Match[str]) -> str:
         """Filters "password: value" when the value is not a usual word."""

@@ -660,6 +660,8 @@ def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -
         (r"log=login password=\"hunter2", r"log=login password=\"{}"),
         # Another quote in the value, or a missing quote around it.
         (r'"{\"password\":\"hun"ter2\"}"', r'"{\"password\":\"{}\"}"'),
+        # The end is not certain, and the other rules keep "secret: 'value'".
+        (r""""{\"token\":\"x"} secret: 'hunter2'""", r'"{\"token\":\"{}'),
         ('body: \\"password="hunter2"\\"', 'body: \\"password="{}"\\"'),
         ('url="password=\'hunter2" ok', 'url="password=\'{}" ok'),
     ],

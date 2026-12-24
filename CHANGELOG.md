@@ -11,10 +11,11 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ### Fixed
 
+- **Security:** a small text could fill the memory of the app. The scrubber of 0.4.0 reads JSON in JSON, and each level doubles the backslashes of the result. A text of 1,990 characters with 20 levels needed 165 MB, for example in `set_extra()` or in `extra` of `logging`. The scrubber now reads 4 levels, and a deeper JSON text becomes `[Filtered]`. The size of the result also has a limit. Versions before 0.4.0 do not have this fault.
 - The scrubber reads the value of a key that is not sensitive. Before, a URL kept its secrets in a text such as `url='https://host/?api_key=value'`, `{"url": "..."}` or JSON in JSON. The text of such an event changes, so it can make a new issue.
 - The scrubber keeps these usual keys: `className`, `businessName`, `accessNumber`, `goodsName`, `authentic`, `possession`, `assessId`, `secretary` and their similar forms. Before, it found `ssn`, `dsn`, `auth`, `session`, `sessid` or `secret` in them.
 - A captured exception and its local variables no longer stay in memory until the garbage collector runs.
-- The default worker of RQ ends its child process with `os._exit()`, and the events of the job were lost. The child now sends them first. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
+- The default worker of RQ ends its child process with `os._exit()`, and the events of the job were lost. The child now sends them first. When Mothtrap is down and the main process of the worker calls `init()`, only the first child waits, for `shutdown_timeout` or less.
 - The SDK no longer stops the time limit of an RQ job. Before, a call of the SDK caught the exception of the time limit when it came at that moment, and the job did not end.
 - With `logging_event_level`, the log line of RQ about a failed job no longer makes an event, because the integration sends the exception. This is a new issue. The line had the arguments of the job in `extra`. The lines of `rq.worker` with these arguments also give no breadcrumb.
 - An uncaught exception makes an event when a library replaces `sys.excepthook` after `init()`, as Typer and `rich.traceback` do. The SDK captures it at the exit.

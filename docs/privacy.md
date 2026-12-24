@@ -44,6 +44,8 @@ These rules apply to each text of the event, also to the log messages, the sourc
 - The value in `password: value1`, when it has 6 or more characters with a letter and a digit.
 - The value of a placeholder with a sensitive name, for example `{password}`.
 
+The scrubber reads JSON in JSON to 4 levels. A deeper JSON text becomes `[Filtered]`.
+
 A secret with no known form stays in the text. Remove it in `before_send`.
 
 The Mothtrap server applies its own rules to each event.
