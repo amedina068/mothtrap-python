@@ -24,6 +24,7 @@ from celery.exceptions import Ignore, Reject, Retry
 from celery.utils.log import get_task_logger
 
 import mothtrap
+from mothtrap._outage import SharedOutage
 from mothtrap.integrations import celery as integration
 from mothtrap.scope import get_current_scope
 
@@ -545,7 +546,7 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
             return self.answer
 
     client = Client()
-    outage = integration._Outage()
+    outage = SharedOutage()
     outage.share()
     monkeypatch.setattr(integration, "_outage", outage)
     monkeypatch.setattr(integration, "_client", lambda: client)

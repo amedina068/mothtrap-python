@@ -82,6 +82,8 @@ class MothtrapHandler(logging.Handler):
         try:
             if is_busy() or record.name.split(".", 1)[0] == LOGGER_NAME:
                 return
+            if _has_job_arguments(record):
+                return
             level = record.levelno
             if (_task_errors and _is_task_failure(record)) or (
                 self.event_level is not None
@@ -193,6 +195,12 @@ def _is_celery_failure(record: logging.LogRecord) -> bool:
     """True for a line of Celery about a failed task. The Celery integration sends it."""
     integration = sys.modules.get("mothtrap.integrations.celery")
     return integration is not None and bool(integration.is_failure_record(record))
+
+
+def _has_job_arguments(record: logging.LogRecord) -> bool:
+    """True for a line of RQ that has the arguments of a job. They never go out."""
+    integration = sys.modules.get("mothtrap.integrations.rq")
+    return integration is not None and bool(integration.is_private_record(record))
 
 
 def _fields(record: logging.LogRecord) -> dict[str, Any]:
