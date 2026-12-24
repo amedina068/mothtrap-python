@@ -897,18 +897,51 @@ def test_the_id_of_a_user_can_have_other_types(
     assert lines == []
 
 
-def test_an_id_of_a_user_that_is_not_one_value_gives_a_log_line(
-    memory: mothtrap.MemoryTransport,
+class ObjectId:
+    def __str__(self) -> str:
+        return "65f0c0ffee"
+
+
+def test_the_id_of_a_user_can_be_an_object_id(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user({"id": ObjectId()})
+    mothtrap.capture_message("one")
+    assert only_event(sdk)["user"] == {"id": "65f0c0ffee"}
+
+
+@dataclasses.dataclass
+class Account:
+    id: int
+    email: str
+
+    def __str__(self) -> str:
+        raise AssertionError("The SDK read the object.")
+
+    __repr__ = __str__
+
+
+@pytest.mark.parametrize(
+    ("make", "name"),
+    [
+        (lambda: Account(7, "ana@example.com"), "tests.test_client.Account"),
+        (lambda: ["ana"], "list"),
+        (lambda: b"session", "bytes"),
+        (lambda: True, "bool"),
+    ],
+)
+def test_an_id_of_a_user_of_another_type_is_never_sent(
+    memory: mothtrap.MemoryTransport, make: Callable[[], Any], name: str
 ) -> None:
     lines: list[str] = []
-    mothtrap.init(transport=memory, logger=lines.append, register_error_handlers=False)
-    mothtrap.set_user({"id": ["ana"]})
+    mothtrap.init(
+        transport=memory, logger=lines.append, send_user_email=True, register_error_handlers=False
+    )
+    mothtrap.set_user({"id": make(), "email": "bob@example.com"})
     mothtrap.capture_message("one")
     mothtrap.capture_message("two")
-    assert [event.get("user") for event in events(memory)] == [None, None]
+    assert [event["user"] for event in events(memory)] == [{"email": "bob@example.com"}] * 2
     assert lines == [
-        "[mothtrap] The id of the user has the type list. "
-        "The SDK does not send it. Give a text, a number or a UUID."
+        f"[mothtrap] The id of the user has the type {name}. The SDK does not send it. "
+        "Pass the id, for example `user.id`."
     ]
 
 
@@ -968,20 +1001,15 @@ def test_a_dropped_event_leaves_no_mark(memory: mothtrap.MemoryTransport) -> Non
     only_event(memory)
 
 
-def test_an_error_that_the_app_logs_and_raises_again_is_unhandled(
-    sdk: mothtrap.MemoryTransport,
-) -> None:
+def test_a_second_capture_does_not_change_the_event(sdk: mothtrap.MemoryTransport) -> None:
+    """The first event can be on its way, so ``handled`` never depends on the time."""
     active = mothtrap.get_client()
     assert active is not None
     error = ValueError("one")
-    error.__cause__ = KeyError("two")
     mothtrap.capture_exception(error)
     active.capture_exception(error, mechanism={"type": "excepthook", "handled": False})
-    found = [item["mechanism"] for item in only_event(sdk)["exceptions"]]
-    assert [(item["type"], item["handled"]) for item in found] == [
-        ("excepthook", False),
-        ("chained", False),
-    ]
+    [found] = only_event(sdk)["exceptions"]
+    assert found["mechanism"] == {"type": "generic", "handled": True}
 
 
 def test_an_exception_loses_its_mark_in_another_process(sdk: mothtrap.MemoryTransport) -> None:

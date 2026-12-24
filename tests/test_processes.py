@@ -21,8 +21,14 @@ from typing import Any
 
 import pytest
 
+import mothtrap
+from mothtrap import api, transport
+from mothtrap.integrations import multiprocessing as multiprocessing_integration
+from mothtrap.transport import BackgroundWorker
+
 from .conftest import ROOT, SERVER_KEY
 from .test_outage import tcp_server
+from .test_readme import EXAMPLES
 from .test_transport import accepted
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals and fork")
@@ -59,19 +65,17 @@ def mothtrap_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
         server.server_close()
 
 
-def run(tmp_path: Path, script: str, url: str) -> tuple[subprocess.CompletedProcess[str], float]:
+def run(tmp_path: Path, script: str, url: str) -> subprocess.CompletedProcess[str]:
     path = tmp_path / "app.py"
     start = f"mothtrap.init({url!r}, {SERVER_KEY!r}, shutdown_timeout=1.0)"
     path.write_text(script.replace("INIT", start), encoding="utf-8")
-    started = time.monotonic()
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-W", "ignore", str(path)],
         capture_output=True,
         text=True,
         timeout=60,
         cwd=ROOT,
     )
-    return result, time.monotonic() - started
 
 
 def messages(found: list[dict[str, Any]]) -> list[str]:
@@ -86,7 +90,10 @@ def messages(found: list[dict[str, Any]]) -> list[str]:
 # uvicorn stops this way: the shutdown of the lifespan, then the signal with its default
 # action. The process then runs no exit handler.
 ASGI_SERVER = """
-import asyncio, os, signal, time
+import asyncio, atexit, os, signal, time
+
+# Python calls this one after the exit handlers of the SDK.
+atexit.register(lambda: print("exit %.2f" % (time.monotonic() - started), flush=True))
 import mothtrap
 from mothtrap.integrations.asgi import MothtrapASGIMiddleware
 
@@ -132,7 +139,7 @@ if WITH_SIGNAL:
 @posix_only
 def test_a_server_that_ends_with_sigterm_sends_the_last_events(tmp_path: Path) -> None:
     with mothtrap_server() as (url, found):
-        result, _ = run(tmp_path, ASGI_SERVER.replace("WITH_SIGNAL", "True"), url)
+        result = run(tmp_path, ASGI_SERVER.replace("WITH_SIGNAL", "True"), url)
     assert result.returncode == -signal.SIGTERM, result.stderr
     assert messages(found) == ["last request"]
     assert "lifespan.shutdown.complete" in result.stdout
@@ -148,22 +155,16 @@ def test_a_server_stops_in_time_when_mothtrap_hangs(tmp_path: Path, end: str) ->
         time.sleep(20)
 
     with tcp_server(hang) as url:
-        result, seconds = run(tmp_path, script, url)
+        result = run(tmp_path, script, url)
     assert result.returncode == (-signal.SIGTERM if end == "signal" else 0), result.stderr
     [done] = [line for line in result.stdout.splitlines() if line.startswith("lifespan")]
     assert 0.8 < float(done.split()[1]) < 1.8
     assert result.stdout.count("tick") >= 5
-    # Without the shared limit, the exit needs more than 2 seconds.
-    assert seconds < 1.0 + 0.9 + start_time(), result.stderr
+    if end == "exit":
+        # Without the shared limit, the exit needs more than 2 seconds.
+        [last] = [line for line in result.stdout.splitlines() if line.startswith("exit")]
+        assert float(last.split()[1]) < 1.9
     assert result.stderr.count("The SDK stopped before it sent 1 event") == 1
-
-
-def start_time() -> float:
-    started = time.monotonic()
-    subprocess.run(
-        [sys.executable, "-c", "import asyncio, mothtrap.integrations.asgi"], check=True, cwd=ROOT
-    )
-    return time.monotonic() - started
 
 
 CHILDREN = """
@@ -204,7 +205,7 @@ METHODS = ["spawn"] if sys.platform == "win32" else ["fork", "spawn", "forkserve
 @pytest.mark.parametrize("method", METHODS)
 def test_a_child_process_sends_its_events_one_time(tmp_path: Path, method: str) -> None:
     with mothtrap_server() as (url, found):
-        result, _ = run(tmp_path, children(method, "(crash, leave, capture)"), url)
+        result = run(tmp_path, children(method, "(crash, leave, capture)"), url)
     assert result.stdout.strip() == "[1, 3, 0]", result.stderr
     assert messages(found) == ["crash", "message", "parent"]
     [crash] = [event for event in found if "exceptions" in event]
@@ -215,17 +216,30 @@ def test_a_child_process_sends_its_events_one_time(tmp_path: Path, method: str) 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_a_child_process_waits_one_time_when_mothtrap_hangs(tmp_path: Path, method: str) -> None:
+    script = """
+import multiprocessing, time
+import mothtrap
+
+INIT
+
+def child(started):
+    mothtrap.capture_message("one")
+    started.value = time.monotonic()
+
+if __name__ == "__main__":
+    mothtrap.capture_message("parent")
+    context = multiprocessing.get_context(METHOD)
+    started = context.Value("d")
+    process = context.Process(target=child, args=(started,))
+    process.start()
+    process.join()
+    print(process.exitcode, time.monotonic() - started.value)
+"""
     with tcp_server(lambda connection: time.sleep(20)) as url:
-        script = children(method, "(capture,)").replace(
-            "process.start()", "process.start(); import time; started = time.monotonic()"
-        )
-        script = script.replace(
-            "process.join()", "process.join(); print('%.2f' % (time.monotonic() - started))"
-        )
-        result, _ = run(tmp_path, script, url)
-    lines = result.stdout.splitlines()
-    assert lines[-1] == "[0]", result.stderr
-    assert float(lines[0]) < 1.0 + 0.9 + start_time() * 2
+        result = run(tmp_path, script.replace("METHOD", repr(method)), url)
+    code, seconds = result.stdout.split()
+    assert code == "0", result.stderr
+    assert 0.9 < float(seconds) < 1.9
     # One line of the child and one line of the parent.
     assert result.stderr.count("The SDK stopped before it sent 1 event") == 2
 
@@ -246,7 +260,7 @@ if __name__ == "__main__":
 """
     for method in METHODS:
         with mothtrap_server() as (url, found):
-            result, _ = run(tmp_path, script.replace("METHOD", repr(method)), url)
+            result = run(tmp_path, script.replace("METHOD", repr(method)), url)
         assert (method, messages(found)) == (method, ["child"]), result.stderr
 
 
@@ -272,6 +286,120 @@ if __name__ == "__main__":
             assert mothtrap.capture_exception(error) is not None
 """
     with mothtrap_server() as (url, found):
-        result, _ = run(tmp_path, script, url)
+        result = run(tmp_path, script, url)
     assert result.returncode == 0, result.stderr
     assert messages(found) == ["job", "job"]
+
+
+THREADS = """
+import multiprocessing, threading, time
+import mothtrap
+
+INIT
+
+def work():
+    time.sleep(0.5)
+    mothtrap.capture_message("thread")
+    # A server on another computer needs some time.
+    time.sleep(1.0)
+
+def child():
+    mothtrap.capture_message("target")
+    threading.Thread(target=work).start()
+
+if __name__ == "__main__":
+    process = multiprocessing.get_context(METHOD).Process(target=child)
+    process.start()
+    process.join()
+    print(process.exitcode)
+"""
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_the_threads_of_a_child_can_still_capture(tmp_path: Path, method: str) -> None:
+    """Python 3.12 and earlier call the finalizers before the end of these threads."""
+    with mothtrap_server() as (url, found):
+        result = run(tmp_path, THREADS.replace("METHOD", repr(method)), url)
+    assert (result.stdout.strip(), result.stderr) == ("0", "")
+    assert messages(found) == ["target", "thread"]
+
+
+POOL = """
+import multiprocessing
+import mothtrap
+
+INIT
+
+SNIPPET
+
+def job(number):
+    mothtrap.capture_message(f"job {number}")
+    return number
+
+if __name__ == "__main__":
+    with multiprocessing.get_context(METHOD).Pool(2) as pool:
+        assert pool.map(job, range(4)) == [0, 1, 2, 3]
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("method", METHODS)
+def test_the_signal_example_of_the_readme_with_a_pool(tmp_path: Path, method: str) -> None:
+    [snippet] = [code for code in EXAMPLES if "SIGTERM" in code]
+    script = POOL.replace("SNIPPET", snippet).replace("METHOD", repr(method))
+    for _ in range(3):
+        with mothtrap_server() as (url, found):
+            result = run(tmp_path, script, url)
+        assert (result.returncode, result.stderr) == (0, "")
+        # The end of the pool stops the workers. The example sends their events first.
+        assert len(found) == 4
+
+
+@posix_only
+def test_the_signal_example_of_the_readme_in_a_script(tmp_path: Path) -> None:
+    [snippet] = [code for code in EXAMPLES if "SIGTERM" in code]
+    script = f"""
+import os, time
+import mothtrap
+
+INIT
+
+{snippet}
+
+mothtrap.capture_message("last")
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(10)
+"""
+    with mothtrap_server() as (url, found):
+        result = run(tmp_path, script, url)
+    assert (result.returncode, result.stderr) == (-signal.SIGTERM, "")
+    assert messages(found) == ["last"]
+
+
+@pytest.mark.parametrize("error", [SystemExit(143), KeyboardInterrupt()])
+def test_a_signal_handler_that_raises_in_the_exit_writes_no_traceback(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """Python prints an exception of an exit handler, with the frames of the SDK."""
+    mothtrap.capture_message("one")
+
+    def interrupted(*args: Any) -> bool:
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BackgroundWorker, "flush", interrupted)
+        multiprocessing_integration._end_child()
+        api._shutdown()
+        patch.setattr(BackgroundWorker, "report_unsent", interrupted)
+        transport._report_all()
+
+
+def test_the_end_of_a_child_does_nothing_with_an_empty_queue(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(BackgroundWorker, "flush", lambda *args: calls.append("flush"))
+    monkeypatch.setattr(BackgroundWorker, "report_unsent", lambda *args: calls.append("report"))
+    multiprocessing_integration._end_child()
+    monkeypatch.undo()
+    assert calls == []

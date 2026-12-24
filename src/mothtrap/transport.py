@@ -540,12 +540,19 @@ class BackgroundWorker:
         self._starting_until = 0.0
         # How long the end of the process waited for the send that runs now.
         self._waited = 0.0
+        # True at the end of a child process, where the events cannot wait for a batch.
+        self.sends_at_once = False
         # The last line: another thread that sees the new pid also sees the new lock.
         self._pid = os.getpid()
 
     @property
     def pending(self) -> int:
         return self._pending
+
+    @property
+    def has_unsent(self) -> bool:
+        """True when an event waits, or when the SDK dropped one with no log line."""
+        return self._pid == os.getpid() and (self._pending > 0 or self._unsent > 0)
 
     def is_full(self) -> bool:
         """True when the queue takes no more items. It never waits for a lock."""
@@ -756,7 +763,8 @@ class BackgroundWorker:
         size = 0
         first = 0.0
         while True:
-            timeout = None if not batch else max(0.0, first + WORKER_MAX_SECONDS - time.monotonic())
+            wait = 0.0 if self.sends_at_once else WORKER_MAX_SECONDS
+            timeout = None if not batch else max(0.0, first + wait - time.monotonic())
             try:
                 message = own_queue.get(timeout=timeout)
             except queue.Empty:
@@ -808,15 +816,17 @@ class BackgroundWorker:
 _workers: weakref.WeakSet[BackgroundWorker] = weakref.WeakSet()
 
 
-def report_all() -> None:
-    """Each worker with unsent events writes one line."""
-    for worker in list(_workers):
-        worker.report_unsent()
+def _report_all() -> None:
+    try:
+        for worker in list(_workers):
+            worker.report_unsent()
+    except (KeyboardInterrupt, SystemExit):
+        pass  # A signal handler of the app raised it here. The process ends already.
 
 
 # The exit handler of api.py is registered later, so Python calls it first. It waits
 # for the last sends. This one tells what is left.
-atexit.register(report_all)
+atexit.register(_report_all)
 
 
 def _taken(results: list[SendResult]) -> int:

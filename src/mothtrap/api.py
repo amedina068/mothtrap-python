@@ -175,15 +175,31 @@ def get_client() -> Client | None:
     return _client
 
 
-def _shutdown() -> None:
-    """Sends the queued events at exit. All the clients share one time limit."""
+def _shutdown(close: bool = True) -> None:
+    """Sends the queued events at exit. All the clients share one time limit.
+
+    With ``close`` false, the client stays open for the threads that still run.
+    """
+    try:
+        _finish(close)
+    except (KeyboardInterrupt, SystemExit):
+        # A signal handler of the app raised it here, or the user pressed Ctrl+C. The
+        # process ends already, so the SDK only stops its wait. Else Python writes a
+        # traceback, because it ignores an exception of an exit handler.
+        pass
+
+
+def _finish(close: bool) -> None:
     client = _client
     newest = client or (_replaced[-1] if _replaced else None)
     if newest is None:
         return
     deadline = time.monotonic() + newest.options.shutdown_timeout
     if client is not None:
-        client.close()
+        if close:
+            client.close()
+        else:
+            client.finish_child()
     for old in _replaced:
         old.join(max(0.0, deadline - time.monotonic()))
 

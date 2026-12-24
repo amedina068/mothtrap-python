@@ -20,7 +20,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
+from types import TracebackType
 from typing import Any
 
 from mothtrap import _request
@@ -99,22 +100,48 @@ class MothtrapASGIMiddleware:
             recorder = _BodyRecorder(receive, limit)
             receive = recorder
         before = sys.exc_info()[1]
+        answered: list[tuple[BaseException, TracebackType | None]] = []
         with isolation_scope() as current:
             current.set_request_factory(_factory(scope, recorder))
 
             async def watch(message: Message) -> None:
                 # An exception handler of Starlette sends its answer in its except block.
+                # Starlette can raise the exception again after the answer. Thus only the
+                # end of the app tells if the exception is handled.
                 if message.get("type") == "http.response.start" and message.get("status") == 500:
                     error = sys.exc_info()[1]
                     if error is not None and error is not before:
-                        _capture(error, scope, current, handled=True)
+                        answered.append((error, error.__traceback__))
                 await send(message)
 
             try:
                 await self.app(scope, receive, watch)
             except BaseException as error:
+                if answered and answered[0][0] is not error:
+                    _capture_answered(*answered[0], scope, current)
                 _capture(error, scope, current, handled=False)
                 raise
+            else:
+                if answered:
+                    _capture_answered(*answered[0], scope, current)
+            finally:
+                answered.clear()  # The traceback has the frame that has this list.
+
+
+def _capture_answered(
+    error: BaseException, trace: TracebackType | None, scope: Scope, current: Any
+) -> None:
+    """Captures an exception that a handler answered with the status 500."""
+    client = _client()
+    # The app logged the cause, for example, and raised an HTTPException from it.
+    if client is None or client.was_cause_captured(error):
+        return
+    # Starlette removes the traceback after the answer.
+    left, error.__traceback__ = error.__traceback__, trace
+    try:
+        _capture(error, scope, current, handled=True)
+    finally:
+        error.__traceback__ = left
 
 
 def _capture(error: BaseException, scope: Scope, current: Any, handled: bool) -> None:
@@ -218,20 +245,45 @@ def _transaction(scope: Scope) -> str | None:
     path = getattr(route, "path", None) or getattr(route, "path_format", None)
     if not isinstance(path, str) or not path:
         return None
-    path = _mount_path(scope, path) + path
+    path = _mount_path(scope) + path
     method = scope.get("method")
     return f"{method} {path}" if isinstance(method, str) else path
 
 
-def _mount_path(scope: Scope, route_path: str) -> str:
-    """The path of the mounts around the route, with the names of their parameters."""
-    base = scope.get("app_root_path")  # Only a mount sets it.
-    root = scope.get("root_path")
-    if not isinstance(base, str) or not isinstance(root, str) or not root.startswith(base):
+def _mount_path(scope: Scope) -> str:
+    """The templates of the mounts around the route, for example ``/shops/{shop}``.
+
+    They come from the routes of the outer app, never from the URL, because the URL can
+    have a secret. If the mounts are not certain, the result is empty. This occurs when an
+    app is mounted two times, or when a mounted app does not show its routes.
+    """
+    routing: Any = sys.modules.get("starlette.routing")
+    if routing is None:
         return ""
-    parts = root[len(base) :].split("/")
-    for name, value in reversed((scope.get("path_params") or {}).items()):
-        if "{" + name not in route_path and str(value) in parts:
-            # The last part with this value: a parameter comes after its fixed name.
-            parts[len(parts) - 1 - parts[::-1].index(str(value))] = "{" + name + "}"
-    return "/".join(parts)
+    routes = getattr(scope.get("router"), "routes", None)
+    found = set(_prefixes(routes, scope["route"], "", routing.Mount))
+    path = found.pop() if len(found) == 1 else None
+    return path or ""
+
+
+def _prefixes(
+    routes: Any,
+    route: Any,
+    prefix: str | None,
+    mount: type[Any],
+    in_router: bool = False,
+    depth: int = 0,
+) -> Iterator[str | None]:
+    """The prefix of each place that has the route. None is a prefix that is not known."""
+    for item in (routes or ()) if depth < 10 else ():
+        if item is route:
+            yield prefix
+        elif isinstance(item, mount):
+            # The path of a mount does not have the prefix of the FastAPI router around it.
+            inner = None if prefix is None or in_router else prefix + item.path
+            yield from _prefixes(item.routes, route, inner, mount, False, depth + 1)
+        else:
+            router = getattr(item, "original_router", None)
+            children = getattr(item if router is None else router, "routes", None)
+            in_child = in_router or router is not None
+            yield from _prefixes(children, route, prefix, mount, in_child, depth + 1)

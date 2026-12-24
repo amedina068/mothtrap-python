@@ -115,3 +115,32 @@ def test_the_handler_example_keeps_the_console_output(
     )
     assert "low" in result.stderr, result.stderr
     assert result.stdout.count("SENT") == 1
+
+
+def test_the_error_handler_example_with_an_http_middleware(sdk: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from starlette.exceptions import HTTPException
+
+    from mothtrap.integrations.asgi import MothtrapASGIMiddleware
+
+    [code] = [code for code in EXAMPLES if "exception_handler(HTTPException)" in code]
+    found: dict[str, Any] = {}
+    exec(compile(code, "README.md", "exec"), found)  # noqa: S102
+    app = found["app"]
+
+    async def outer(request: Any, call_next: Any) -> Any:
+        return await call_next(request)
+
+    async def view(status: int) -> None:
+        raise HTTPException(status)
+
+    app.get("/{status}")(view)
+    app.middleware("http")(outer)
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert [client.get(f"/{status}").status_code for status in (404, 500)] == [404, 500]
+    assert mothtrap.flush(5)
+    [event] = sdk.events
+    assert event["exceptions"][0]["type"] == "HTTPException"
+    assert event["request"]["url"].endswith("/500")

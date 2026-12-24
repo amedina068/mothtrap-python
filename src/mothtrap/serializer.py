@@ -246,6 +246,9 @@ class _Serializer:
                 return str(key)
             if type(key) is bytes:
                 return repr(key[:200])
+            key, name = _without_query(key)
+            if name is not None:
+                return name
             return self.budget.call(str, key)
         except (Exception, SystemExit):
             return None
@@ -267,7 +270,8 @@ class _Serializer:
 def _without_query(value: Any) -> tuple[Any, str | None]:
     """The value, or a text for an object of Django that starts a database query.
 
-    The ``repr()`` of a ``QuerySet`` does a query. A ``LazyObject``, for example
+    The ``repr()`` of a ``QuerySet`` does a query. The ``__str__()`` of a model does one
+    when it reads a relation or a deferred field. A ``LazyObject``, for example
     ``request.user``, loads its object when the SDK reads its class. The database can
     be the cause of the error.
     """
@@ -280,6 +284,13 @@ def _without_query(value: Any) -> tuple[Any, str | None]:
     query = sys.modules.get("django.db.models.query")
     if query is not None and issubclass(type(value), query.QuerySet):
         return value, f"[{type(value).__name__} of {type_name_of(value.model)}]"
+    base = sys.modules.get("django.db.models.base")
+    if base is not None and issubclass(type(value), base.Model):
+        # The primary key comes from the __dict__, because the read of a deferred field
+        # does a query. Only these types: the text of another key can run code of the app.
+        key = value.__dict__.get(type(value)._meta.pk.attname)
+        text = f" {cut(str(key), 128)}" if type(key) in (int, str, uuid.UUID) else ""
+        return value, f"[{type_name(value)}{text}]"
     return value, None
 
 

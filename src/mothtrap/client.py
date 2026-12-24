@@ -5,6 +5,7 @@ Each public method catches its own errors: the SDK never throws into the app.
 
 from __future__ import annotations
 
+import decimal
 import json
 import random
 import sys
@@ -34,10 +35,15 @@ from mothtrap.serializer import (
     repr_budget,
     safe_str,
     serialize,
+    type_name_of,
 )
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
+# The longest search in a chain of exceptions.
+MAX_CAUSES = 50
+# The types of a user id, in addition to str and int.
+_ID_TYPES = (uuid.UUID, decimal.Decimal)
 CAPTURED_MARKER = "__mothtrap_captured__"
 BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
 
@@ -48,13 +54,7 @@ Fields = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
 
 
 class _Mark(int):
-    """The mark on a captured exception object: its place in ``scope.sequence``.
-
-    It keeps the mechanisms of the event, so a later capture can still tell that no
-    code handled the exception. The event waits in the queue for up to 5 seconds.
-    """
-
-    mechanisms: list[dict[str, Any]]
+    """The mark on a captured exception object: its place in ``scope.sequence``."""
 
     def __reduce__(self) -> tuple[Any, ...]:
         # An exception that goes to another process loses its mark. The plain 0 needs
@@ -141,10 +141,7 @@ class Client:
                     return None
             if not self.options.enabled:
                 return None
-            mark = _mark_of(error)
-            if mark is not None:
-                if mechanism is not None and mechanism.get("handled") is False:
-                    _set_unhandled(mark, mechanism)
+            if _mark_of(error) is not None:
                 return None
             return self._capture(
                 self._exception_event, error, level, mechanism, fields, marked=error
@@ -160,6 +157,19 @@ class Client:
     def was_captured(self, error: BaseException) -> bool:
         """True when the SDK already captured this exception object."""
         return _mark_of(error) is not None
+
+    def was_cause_captured(self, error: BaseException) -> bool:
+        """True when the SDK captured an exception that caused this one, in this request."""
+        waiting, seen = [error], {id(error)}
+        while waiting and len(seen) <= MAX_CAUSES:
+            item = waiting.pop()
+            for cause in (item.__cause__, item.__context__):
+                if cause is not None and id(cause) not in seen:
+                    if self.was_captured(cause):
+                        return True
+                    seen.add(id(cause))
+                    waiting.append(cause)
+        return False
 
     def capture_message(
         self,
@@ -219,10 +229,8 @@ class Client:
             worker = self._worker
             if worker is None or not self.options.enabled:
                 return None
-            mark = _Mark(next(sequence))
             if marked is not None:
-                mark.mechanisms = []
-                _attributes(marked)[CAPTURED_MARKER] = mark
+                _attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
             rate = self.options.sample_rate
             if rate < 1.0 and random.random() >= rate:
                 return None
@@ -243,8 +251,6 @@ class Client:
             if prepared is None:
                 return None
             data, size = prepared
-            if marked is not None:
-                mark.mechanisms = _mechanisms(data)
             event_id = str(uuid.uuid4())
             if not worker.submit({"type": "event", "id": event_id, "data": data}, size):
                 return None
@@ -350,6 +356,24 @@ class Client:
             worker = self._worker
             if worker is not None and not worker.flush_before_exit(self.options.shutdown_timeout):
                 worker.report_unsent()
+        except Exception as failure:
+            self.logger.failure("flush", failure)
+
+    def finish_child(self) -> None:
+        """``close()`` for a child process of ``multiprocessing``, but the client stays open.
+
+        On Python 3.12 and earlier, the threads of the child can still run after this call.
+        Their events go out at once, because no code can wait for them later.
+        """
+        worker = self._worker
+        if worker is None:
+            return
+        try:
+            worker.sends_at_once = True
+            if worker.has_unsent:
+                self.flush_before_exit()
+                if worker.pending == 0:
+                    worker.report_unsent()
         except Exception as failure:
             self.logger.failure("flush", failure)
 
@@ -494,20 +518,22 @@ class Client:
             event.pop("user", None)
             return event
         out: dict[str, Any] = {}
-        user_id = user.get("id")
-        if isinstance(user_id, str):
+        user_id: Any = user.get("id")
+        # Not isinstance(): it loads a lazy object of Django, and that starts a query.
+        id_type = type(user_id)
+        if issubclass(id_type, str):
             if user_id:
                 out["id"] = cut(user_id, 128)
-        elif isinstance(user_id, int) and not isinstance(user_id, bool):
+        elif issubclass(id_type, int) and id_type is not bool:
             out["id"] = user_id if -(2**63) <= user_id < 2**63 else safe_str(user_id, 128)
-        elif isinstance(user_id, (bool, Mapping, list, tuple, set, frozenset)):
-            self.logger.error(
-                f"The id of the user has the type {type(user_id).__name__}. "
-                "The SDK does not send it. Give a text, a number or a UUID."
-            )
-        elif user_id is not None:
-            # For example a UUID, a Decimal or an ObjectId.
+        elif issubclass(id_type, _ID_TYPES) or id_type.__name__ == "ObjectId":
             out["id"] = in_budget(safe_str, user_id, 128)
+        elif user_id is not None:
+            # The text of another object can have an email, a token or a password hash.
+            self.logger.error(
+                f"The id of the user has the type {type_name_of(id_type)}. The SDK does not "
+                "send it. Pass the id, for example `user.id`."
+            )
         options = self.options
         if options.send_user_email and isinstance(user.get("email"), str):
             out["email"] = cut(user["email"], 256)
@@ -804,25 +830,6 @@ def _mark_of(error: BaseException) -> _Mark | None:
     """
     mark = _attributes(error).get(CAPTURED_MARKER)
     return mark if isinstance(mark, _Mark) and mark > read_scope().started else None
-
-
-def _mechanisms(event: Event) -> list[dict[str, Any]]:
-    exceptions = event.get("exceptions")
-    found = [
-        item.get("mechanism")
-        for item in (exceptions if isinstance(exceptions, list) else [])
-        if isinstance(item, dict)
-    ]
-    return [mechanism for mechanism in found if isinstance(mechanism, dict)]
-
-
-def _set_unhandled(mark: _Mark, mechanism: Mapping[str, Any]) -> None:
-    """Changes the waiting event of an exception that the app logged and raised again."""
-    found = mark.mechanisms
-    if found and found[0].get("handled") is True:
-        for item in found:
-            item["handled"] = False
-        found[0]["type"] = mechanism.get("type", "generic")
 
 
 def _read_fields(fields: Fields | None) -> Mapping[str, Any]:

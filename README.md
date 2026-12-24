@@ -45,14 +45,24 @@ The extras `django`, `flask`, `fastapi` and `starlette` install a supported vers
 
 If a hook of your app ends the process with `os._exit()`, Python runs no exit handler. Call `mothtrap.flush()` in that hook first.
 
-Python also runs no exit handler when a signal such as `SIGTERM` ends the process. The ASGI middleware sends the queued events when the server stops (see [FastAPI and Starlette](#fastapi-and-starlette)). In a script or a worker with no signal handler, change `SIGTERM` into a normal exit:
+Python also runs no exit handler when a signal such as `SIGTERM` ends the process. The ASGI middleware sends the queued events when the server stops (see [FastAPI and Starlette](#fastapi-and-starlette)). In a script or a worker with no signal handler, send the events first and then end the process with the same signal:
 
 ```python
 import signal
-import sys
 
-signal.signal(signal.SIGTERM, lambda *args: sys.exit(143))
+import mothtrap
+
+
+def stop(signum, frame):
+    mothtrap.flush()
+    signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)
+
+
+signal.signal(signal.SIGTERM, stop)
 ```
+
+Do not call `sys.exit()` in the handler when the app uses a `multiprocessing.Pool`. The pool stops its workers with `SIGTERM`, and the `SystemExit` can stop a worker at any line.
 
 CAUTION: Do not use this code in a module that a web server imports. It replaces the signal handler of the server.
 
@@ -124,14 +134,15 @@ The global scope applies to all events in all threads. Change it at startup, bef
 mothtrap.get_global_scope().set_tag("service", "billing")
 ```
 
-The id of `set_user()` can be a text, a number, a UUID or another object with a `str()`. The SDK does not send a `bool`, a list or a dict as the id, and logs one line.
+The id of `set_user()` can be a `str`, an `int`, a `uuid.UUID`, a `decimal.Decimal` or an `ObjectId`. The SDK does not read or send another object as the id, and logs one line. Give it `user.id`, not `user`.
 
 ## multiprocessing
 
 A child process of `multiprocessing` or of a `ProcessPoolExecutor` sends its queued events before it ends, for up to `shutdown_timeout`. The SDK also captures the exception that ends a `Process`. Call `init()` when Python imports the main module, and not only under `if __name__ == "__main__"`. The start methods `spawn` and `forkserver` import the main module again in the child, and the child needs its own `init()`.
 
 - An exception that a pool task raises goes to the parent. The SDK captures it only when your code calls `capture_exception()`. If the task and the parent both capture it, you get two events.
-- `Pool.terminate()`, and the end of a `with Pool()` block, stop the workers with `SIGTERM`. The events of the last 5 seconds can be lost. Call `mothtrap.flush()` at the end of the task, or call `pool.close()` and `pool.join()` before the end of the block.
+- `Pool.terminate()`, and the end of a `with Pool()` block, stop the workers with `SIGTERM`. The events of the last 5 seconds can be lost. Call `mothtrap.flush()` at the end of the task, use the signal handler of the [Quick start](#quick-start), or call `pool.close()` and `pool.join()` before the end of the block.
+- On Python 3.12 and earlier, Python tells the SDK about the end of the child before the other threads of the child end. The SDK then sends their later events at once. An event of the last milliseconds of such a thread can be lost.
 - After `os.fork()`, call `mothtrap.flush()` before `os._exit()`.
 
 ## Logging
@@ -147,7 +158,7 @@ mothtrap.init(logging_event_level=logging.ERROR)
 
 - Without this option, an error that your code catches and logs with `logger.exception()` sends no event. It is only a breadcrumb. The same applies to an asyncio task that fails and that no code awaits: the logger `asyncio` writes "Task exception was never retrieved".
 - With this option, the two cases send an event. Its `handled` is `true`. The event of an asyncio task can come late, and it can have the request data of another request or none, because Python logs it when it removes the task.
-- A record with `exc_info`, for example from `logger.exception()`, sends the exception. If the SDK already captured that exception object, the record sends nothing more. If your code then raises the exception again and nothing handles it, the waiting event becomes unhandled.
+- A record with `exc_info`, for example from `logger.exception()`, sends the exception. If the SDK already captured that exception object, the record sends nothing more. This also applies when your code raises the exception again and nothing handles it. The event then keeps `handled` true.
 - A record with no exception has the frame of its log call. With `stack_info=True`, it has the full stack.
 - The event keeps the `%s` template of the record and its arguments, so Mothtrap groups the events of one log call.
 - The level of each logger of your app applies first. A record that its logger drops does not reach the SDK. A disabled logger sends nothing.
@@ -189,7 +200,7 @@ MOTHTRAP = {
 
 - The app config calls `mothtrap.init(**settings.MOTHTRAP)` when the SDK has no client. It listens to the signal `got_request_exception`.
 - The middleware gives each request its own scope. The transaction is the route, for example `POST /orders/<int:order_id>/`.
-- The user comes from `request.user` at capture time. The SDK never starts a database query, because the database can be the cause of the error. Thus an event has a user only when your app read `request.user` before the error. The SDK sends only the id, unless the options allow the email and the user name.
+- The user comes from `request.user` at capture time. The SDK starts no database query to find the user, because the database can be the cause of the error. Thus an event has a user only when your app read `request.user` before the error. The SDK sends only the id, unless the options allow the email and the user name.
 - The SDK does not send the exceptions that Django turns into an answer `400`, `403` or `404`: `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`. With `logging_event_level`, the SDK also does not send them from the loggers of Django, for example `django.security.DisallowedHost`. To send one, call `mothtrap.capture_exception(error)` in your view or in your error handler.
 - The middleware is sync only. Django runs it in a thread for an async view.
 
@@ -225,10 +236,28 @@ app.add_middleware(MothtrapASGIMiddleware)
 Add the Mothtrap middleware last. Starlette puts the last middleware around the others, so the SDK also sees their errors. You can also wrap the app at the end of the module: `app = MothtrapASGIMiddleware(app)`.
 
 - The middleware captures the exceptions that the app does not handle.
-- It also captures an exception that an error handler answers with the status 500, for example `HTTPException(500)`. Its `handled` is `true`. An exception with another status, for example `HTTPException(404)`, is not an error, so the SDK does not send it. A middleware of the type `BaseHTTPMiddleware` or `@app.middleware("http")` inside the Mothtrap middleware hides the exception of the handler. In that case, call `mothtrap.capture_exception(error)` in the handler.
+- It also captures an exception that an error handler answers with the status 500, for example `HTTPException(500)`. Its `handled` is `true`. An exception with another status, for example `HTTPException(404)`, is not an error, so the SDK does not send it. If the SDK already captured a cause of the exception in the same request, it sends nothing more.
 - It does not capture the end of a connection (`ClientDisconnect`, `WebSocketDisconnect`) or a cancelled request.
-- The transaction is the route template with the prefixes of its routers and mounts, for example `GET /api/orders/{order_id}`.
+- The transaction is the route template with the prefixes of its routers and mounts, for example `GET /api/orders/{order_id}`. If the prefix of a mount is not certain, the transaction has only the route template of the mounted app. This occurs when you mount one app two times, or when another middleware wraps the mounted app.
 - When the server stops, the middleware sends the queued events for up to `shutdown_timeout`. It does this at the end of the ASGI lifespan, before the server ends the process. A server or an app with no lifespan, for example Django on uvicorn, can lose the events of the last 5 seconds at a `SIGTERM`.
+
+A middleware with `@app.middleware("http")` or of the type `BaseHTTPMiddleware` hides the exception of an error handler from the Mothtrap middleware. If your app has one, `HTTPException(500)` sends no event. Then capture it in the handler, with the condition for the status:
+
+```python
+import mothtrap
+from fastapi import FastAPI
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException
+
+app = FastAPI()
+
+
+@app.exception_handler(HTTPException)
+async def on_http_exception(request, error):
+    if error.status_code == 500:
+        mothtrap.capture_exception(error)
+    return await http_exception_handler(request, error)
+```
 
 ## Other WSGI and ASGI apps
 
@@ -254,7 +283,7 @@ Each request gets its own scope and its request data. The middleware captures th
 | `dist` | `None` | The build of the release. |
 | `server_name` | the host name | The `server_name` of the events. |
 | `sample_rate` | `1.0` | The share of the events that the SDK sends, from 0 to 1. |
-| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. If the function raises, the SDK drops the event. |
+| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. After a drop, a second capture of the same exception calls the function again, for example when a log line and a middleware both see the error. To send a random share of the events, use `sample_rate`. It decides one time for each exception. If the function raises, the SDK drops the event. |
 | `before_breadcrumb` | `None` | `fn(breadcrumb, hint) -> breadcrumb or None`. Changes the breadcrumb, or returns `None` to drop it. If the function raises, the SDK drops the breadcrumb. |
 | `ignore_exceptions` | `()` | Classes, or class names such as `"PermissionError"` or `"myapp.errors.Expected"`. The SDK drops an exception of these classes and their subclasses. |
 | `max_breadcrumbs` | `50` | The number of breadcrumbs in an event (0 to 100). |
@@ -344,7 +373,7 @@ The scrubber has the same rules as mothtrap-php, in addition to the default PII 
 - The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
 - If `before_send`, `before_breadcrumb` or an event processor raises, the SDK drops the data, because the function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
 - A breadcrumb keeps a serialized copy of its data, not the live objects.
-- The SDK never starts a database query of Django. A `QuerySet` becomes a text such as `[QuerySet of shop.models.Order]`. A lazy object that the app did not load becomes the name of its type.
+- An object of Django in the event data starts no database query. A `QuerySet` becomes `[QuerySet of shop.models.Order]`. A model becomes its class and its primary key, for example `[shop.models.Order 7]`. A lazy object that the app did not load becomes the name of its type. The SDK cannot stop a query in your own code: the `repr()` of your class, a `%s` in a log message, a placeholder in `capture_message()`, `set_tag()` or the `str()` of an exception.
 - A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse. The SDK also drops a capture from a `__del__` method or a signal handler that interrupts the SDK, or that runs on the background thread of the SDK.
 
 ## Sending and retries

@@ -78,8 +78,12 @@ def _capture(error: BaseException) -> None:
 
 
 def _end_child() -> None:
-    from mothtrap.api import _shutdown
-    from mothtrap.transport import report_all
+    """Sends the queued events, and does not close the SDK.
 
-    _shutdown()
-    report_all()
+    On Python 3.12 and earlier, ``multiprocessing`` calls this before it waits for the
+    threads of the child, and these threads can still capture. The SDK does not wait for
+    them here: a thread can wait for a later finalizer, for example of a queue.
+    """
+    from mothtrap.api import _shutdown
+
+    _shutdown(close=False)

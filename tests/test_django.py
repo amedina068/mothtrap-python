@@ -295,3 +295,52 @@ def test_the_sdk_does_no_query_for_a_query_set(memory: mothtrap.MemoryTransport)
     found = event["exceptions"][0]["frames"][0]["vars"]
     assert found["orders"] == page["orders"]
     assert loads == []
+
+
+def test_a_model_is_its_class_and_its_key(memory: mothtrap.MemoryTransport) -> None:
+    from django.db import models
+
+    class Customer(models.Model):  # type: ignore[misc]
+        email = models.TextField()
+
+        class Meta:
+            app_label = "shop"
+
+        def __str__(self) -> str:
+            raise AssertionError("The SDK read the model.")
+
+    deferred = Customer.from_db("default", ["email"], ["ana@example.com"])
+    assert "id" in deferred.get_deferred_fields()
+    loaded = SimpleLazyObject(lambda: Customer(id=8))
+    assert loaded.pk == 8
+    mothtrap.init(transport=memory, include_frame_vars=True, register_error_handlers=False)
+    customer = Customer(id=7, email="ana@example.com")
+    mothtrap.set_extra(
+        "shop",
+        {"one": customer, "new": Customer(), "part": deferred, "lazy": loaded, customer: "key"},
+    )
+    try:
+        raise ValueError("one")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    event = only_event(memory)
+    name = event["extra"]["shop"]["new"].strip("[]")
+    assert name.endswith("Customer")
+    assert event["extra"]["shop"] == {
+        "one": f"[{name} 7]",
+        "new": f"[{name}]",
+        "part": f"[{name}]",
+        "lazy": f"[{name} 8]",
+        f"[{name} 7]": "key",
+    }
+    assert event["exceptions"][0]["frames"][0]["vars"]["customer"] == f"[{name} 7]"
+
+
+def test_a_lazy_user_as_the_id_starts_no_query(memory: mothtrap.MemoryTransport) -> None:
+    def load() -> FakeUser:
+        raise AssertionError("a query")
+
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    mothtrap.set_user({"id": SimpleLazyObject(load)})
+    mothtrap.capture_message("one")
+    assert "user" not in only_event(memory)
