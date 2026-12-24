@@ -67,6 +67,7 @@ def names() -> dict[str, Any]:
         "application": lambda environ, start_response: [],
         "app": lambda scope, receive, send: None,
         "checkout": checkout,
+        "send_mail": lambda order_id: None,
     }
 
 

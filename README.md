@@ -2,7 +2,7 @@
 
 Mothtrap is a self-hosted error tracker. This package is the Python SDK of [Mothtrap](https://mothtrap.amedina.me). It is on [PyPI](https://pypi.org/project/mothtrap/). It sends errors and log messages with the Mothtrap ingest protocol v1.
 
-The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, WSGI and ASGI integrations import their framework only when your app uses them.
+The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, Celery, WSGI and ASGI integrations import their framework only when your app uses them.
 
 ## Support
 
@@ -22,7 +22,7 @@ pip install mothtrap
 uv add mothtrap
 ```
 
-The extras `django`, `flask`, `fastapi` and `starlette` install a supported version of the framework. The SDK does not need them.
+The extras `django`, `flask`, `fastapi`, `starlette` and `celery` install a supported version of the framework. The SDK does not need them.
 
 ## Quick start
 
@@ -114,6 +114,58 @@ Each function does nothing before `init()`. A second `init()` replaces the clien
 
 The levels are `debug`, `info`, `warning`, `error`, `critical` and `fatal`. A function that takes a level also takes a `logging` number, for example `logging.ERROR`.
 
+## Choose what to report
+
+These options of `init()` choose the events. All of them are off by default.
+
+| Option | Drops |
+|---|---|
+| `ignore_exceptions` | The exceptions of these classes and of their subclasses. An entry is a class or a class name, for example `"myapp.errors.Expected"`. |
+| `ignore_messages` | The events with one of these texts in the message, also in the message of an exception. |
+| `ignore_transactions` | The events of these transactions, for example `"GET /health"`. `*` is a wildcard. |
+| `ignore_loggers` | The events and the breadcrumbs of these loggers and of their children. `*` is a wildcard. |
+| `min_level` | The events below this level: `debug`, `info`, `warning`, `error` or `fatal`. It only removes events. `logging_event_level` decides first which log lines are events. |
+
+A pattern can also be a compiled `re.Pattern`. The rules apply to each capture, also to `capture_exception()`. An ignored event costs almost nothing. For a rule of your own, use `before_send`. With `debug=True`, the SDK logs why an event did not go out.
+
+```python
+import logging
+import re
+
+import mothtrap
+
+mothtrap.init(
+    ignore_messages=["Broken pipe", re.compile(r"^Timeout after \d+ ms")],
+    ignore_transactions=["GET /health", "* /internal/*"],
+    ignore_loggers=["urllib3"],
+    logging_event_level=logging.ERROR,
+)
+```
+
+`before_send` gets the exception in `hint["exception"]` and the `logging.LogRecord` in `hint["log_record"]`:
+
+```python
+import mothtrap
+
+
+def before_send(event, hint):
+    record = hint.get("log_record")
+    if record is not None and getattr(record, "expected", False):
+        return None
+    return event
+
+
+mothtrap.init(before_send=before_send)
+```
+
+If the scrubber filters a key that is not a secret, give its name to `scrub_allow`. The name applies everywhere: in the request, `extra`, the tags and the other data. Do not give it the name of a credential.
+
+```python
+import mothtrap
+
+mothtrap.init(scrub_allow=["session_type"], tags={"service": "billing"})
+```
+
 ## Scopes, threads and asyncio
 
 The scope holds the user, the tags, the contexts, the extra data, the fingerprint, the transaction and the breadcrumbs of the next events. The SDK keeps the scope in a `contextvars.ContextVar`:
@@ -132,11 +184,18 @@ def run_job(job):
         job.run()
 ```
 
-The global scope applies to all events in all threads. Change it at startup, before the app starts its threads:
+A new thread starts with an empty scope. To give it the scope of the request, wrap the function with `bind_scope()`. It copies the scope at this moment, and each run changes its own copy only. It works with a plain function, not with `async def`:
 
 ```python
-mothtrap.get_global_scope().set_tag("service", "billing")
+from concurrent.futures import ThreadPoolExecutor
+
+with ThreadPoolExecutor() as pool:
+    pool.submit(mothtrap.bind_scope(send_mail), order.id)
 ```
+
+The global scope applies to all events in all threads. Change it at startup, before the app starts its threads, with `mothtrap.get_global_scope()`. For tags, use the option `tags`.
+
+An asyncio task that fails and that no code awaits makes one event, with `handled` false. It comes when Python removes the task. Another request can be active then, so the event has only the data of the global scope. To turn it off, use `asyncio_task_errors=False`. If your app has its own exception handler on the loop, Python calls only that handler. Then capture the exception there.
 
 The id of `set_user()` can be a `str`, an `int`, a `uuid.UUID`, a `decimal.Decimal` or an `ObjectId`. The SDK does not read or send another object as the id, and logs one line. Give it `user.id`, not `user`.
 
@@ -160,8 +219,8 @@ import mothtrap
 mothtrap.init(logging_event_level=logging.ERROR)
 ```
 
-- Without this option, an error that your code catches and logs with `logger.exception()` sends no event. It is only a breadcrumb. The same applies to an asyncio task that fails and that no code awaits: the logger `asyncio` writes "Task exception was never retrieved".
-- With this option, the two cases send an event. Its `handled` is `true`. The event of an asyncio task can come late, and it can have the request data of another request or none, because Python logs it when it removes the task.
+- Without this option, an error that your code catches and logs with `logger.exception()` sends no event. It is only a breadcrumb. With this option, it sends an event with `handled` true.
+- The values in `extra=` of the log call go into `extra` of the event.
 - A record with `exc_info`, for example from `logger.exception()`, sends the exception. If the SDK already captured that exception object, the record sends nothing more. This also applies when your code raises the exception again and nothing handles it. The event then keeps `handled` true.
 - A record with no exception has the frame of its log call. With `stack_info=True`, it has the full stack.
 - The event keeps the `%s` template of the record and its arguments, so Mothtrap groups the events of one log call.
@@ -266,6 +325,20 @@ async def on_http_exception(request, error):
     return await http_exception_handler(request, error)
 ```
 
+## Celery
+
+`init()` turns the integration on when your app imported Celery before. If `init()` runs first, add one line: `from mothtrap.integrations import celery; celery.setup()`.
+
+The integration works with Celery 5.3 and later, and with the pools prefork, threads, solo and gevent.
+
+- A failed task makes one event. The transaction is the task name, and the tag `celery_task_id` has its id. The SDK never sends the arguments of the task.
+- `Retry`, `Ignore`, `Reject` and the exceptions in `throws` make no event. A task with retries makes one event, when no retry is left.
+- Each task starts with a clean scope. It has the tags that your app set at the start of the worker.
+- The events of a time limit and of a lost child process have the task name as their group. Celery tells about a killed child process 10 seconds later.
+- A child process sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` at most.
+- If your app sets a tag in its own receiver of `task_prerun`, connect the receiver after `init()`.
+- In the pools threads, solo and gevent, a task that calls `sys.exit()` makes no event, because Celery sends no signal for it.
+
 ## Other WSGI and ASGI apps
 
 ```python
@@ -278,25 +351,29 @@ app = MothtrapASGIMiddleware(app)  # ASGI
 
 Each request gets its own scope and its request data. The middleware captures the exception, then raises it again. The ASGI middleware does all that "FastAPI and Starlette" tells.
 
+Before version 2.0.27, uWSGI runs no threads by default, and then the SDK sends no event before the process stops. Add `enable-threads = true` to its configuration. `init()` logs one line about it.
+
 ## Options
 
 | Option | Default | Effect |
 |---|---|---|
 | `url` | `MOTHTRAP_URL` | The base URL of the Mothtrap server. It must start with `https://`. The SDK accepts `http://` only for an internal host (see [HTTPS and internal hosts](#https-and-internal-hosts)). A URL with a user name or a password is not valid. If the URL is not valid, the SDK logs one error and sends nothing. |
 | `key` | `MOTHTRAP_KEY` | The server key of the project (`mts_...`). A key from before the rename starts with `rbs_` and stays valid. The `repr()` of the options does not show the key. If the key has a space, a control character or a non-ASCII character, the SDK logs one error and sends nothing. The key never goes into a log line. |
-| `enabled` | `True` | `False` turns off all sends. Use it in tests. |
+| `enabled` | `MOTHTRAP_ENABLED`, else `True` | `False` turns off all sends. Use it in tests. |
 | `environment` | `MOTHTRAP_ENVIRONMENT`, else `production` | The environment of the events. |
 | `release` | `MOTHTRAP_RELEASE`, else the commit of `.git/HEAD` | The release of the events. The SDK reads the git files and runs no command. |
 | `dist` | `None` | The build of the release. |
 | `server_name` | the host name | The `server_name` of the events. |
 | `sample_rate` | `1.0` | The share of the events that the SDK sends, from 0 to 1. |
-| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. `hint["exception"]` is the exception. After a drop, a second capture of the same exception calls the function again, for example when a log line and a middleware both see the error. To send a random share of the events, use `sample_rate`. It decides one time for each exception. If the function raises, the SDK drops the event. |
+| `before_send` | `None` | `fn(event, hint) -> event or None`. Changes the event, or returns `None` to drop it. After a drop, a second capture of the same exception calls the function again, for example when a log line and a middleware both see the error. To send a random share of the events, use `sample_rate`. It decides one time for each exception. If the function raises, the SDK drops the event. |
 | `before_breadcrumb` | `None` | `fn(breadcrumb, hint) -> breadcrumb or None`. Changes the breadcrumb, or returns `None` to drop it. If the function raises, the SDK drops the breadcrumb. |
-| `ignore_exceptions` | `()` | Classes, or class names such as `"PermissionError"` or `"myapp.errors.Expected"`. The SDK drops an exception of these classes and their subclasses. |
+| `ignore_exceptions`, `ignore_messages`, `ignore_transactions`, `ignore_loggers`, `min_level` | none | See [Choose what to report](#choose-what-to-report). |
+| `tags` | `None` | A dict with the tags of all the events. A tag of the scope wins. |
 | `max_breadcrumbs` | `50` | The number of breadcrumbs in an event (0 to 100). |
 | `send_user_email` | `False` | Sends `user.email`. |
 | `send_user_name` | `False` | Sends `user.username` and `user.name`. |
 | `send_user_ip` | `False` | Sends `user.ip_address` (the client address of a request) and the header `X-Forwarded-For`. |
+| `send_exception_properties` | `False` | Sends all the fields of an exception, not only the small ones of "What the SDK sends". It never sends a request, a response or a config. |
 | `in_app_include`, `in_app_exclude` | `()` | Module prefixes such as `"myapp"`, or path prefixes. A frame that matches an entry gets `in_app`. An exclude entry wins. A frame that matches no entry has no `in_app`, and the server decides. |
 | `project_root` | the current folder | Frame paths are relative to this folder. |
 | `context_lines` | `5` | The source lines before and after each frame line (0 to 5). |
@@ -306,6 +383,7 @@ Each request gets its own scope and its request data. The middleware captures th
 | `request_headers` | `()` | More header names to send. The default allow list is `Accept`, `Accept-Language`, `Content-Type`, `Content-Length`, `Host`, `Origin`, `Referer`, `User-Agent`, `X-Request-Id` and `X-Forwarded-For`. The SDK sends `X-Forwarded-For` only when `send_user_ip` is `True` or when this option has the name. |
 | `scrub` | `True` | Removes secrets before the send. The rules are the default PII rules of the server, plus the rules of "Privacy defaults". |
 | `scrub_fields` | `()` | More key words to remove. |
+| `scrub_allow` | `()` | Key names that the key rules do not filter. Upper case, `-` and `_` do not count. `scrub_fields` wins. The rules for the values still apply, for example for a card number. |
 | `timeout` | `5.0` | The time limit of one full request in seconds, from the connect to the last byte of the answer. The maximum is 10. The request runs in the background thread. |
 | `max_retries` | `3` | The retries of one batch. |
 | `max_retry_wait` | `10.0` | The longest `Retry-After` that the SDK waits for before a retry. For a longer value, the SDK drops the batch and does not retry. |
@@ -314,10 +392,11 @@ Each request gets its own scope and its request data. The middleware captures th
 | `max_queue_bytes` | `10485760` (10 MiB) | The size of the events that the SDK holds, as JSON. When the queue is full, the SDK drops the new event. |
 | `outage_pause` | `60.0` | The length of an outage pause, in seconds. The minimum is 1. |
 | `shutdown_timeout` | `2.0` | The longest wait at exit to send the queued events, in seconds. It is the total for the process, also after an uncaught exception. |
-| `register_error_handlers` | `True` | Installs `sys.excepthook` and `threading.excepthook`. |
+| `register_error_handlers` | `True` | Installs `sys.excepthook` and `threading.excepthook`, and connects Celery. |
 | `logging_breadcrumb_level` | `logging.INFO` | The lowest level of a record that becomes a breadcrumb. `None` turns it off. |
 | `logging_event_level` | `None` | The lowest level of a record that becomes an event. `None` turns it off. |
-| `debug` | `False` | Logs the debug messages of the SDK, for example a full queue, to stderr. |
+| `asyncio_task_errors` | `True` | Captures a failed asyncio task that no code awaits. It needs `register_error_handlers`. |
+| `debug` | `MOTHTRAP_DEBUG`, else `False` | Logs the debug messages of the SDK to stderr, for example the cause for each event that does not go out. |
 | `logger` | the `mothtrap` logger | `fn(message: str) -> None`. The SDK logs its own problems here, one time for each message. An outage pause and a rate limit have one line each time that they start. These lines never become events. |
 | `transport` | the HTTP transport | An object with `send(items, sdk)`. `MemoryTransport` keeps the events for the tests of an app. |
 
@@ -354,14 +433,15 @@ The SDK never follows a redirect, so the key never goes to another host.
 
 The SDK sends little personal data by default:
 
-- `user` has only `id`. The email, the name and the IP address need an option.
+- The email, the name and the IP address of the user need an option. This also applies to a custom field such as `first_name` or `last_login_ip`. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key. Another custom field, for example `plan`, goes out in `user.data`.
 - `request.headers` has only the allow list. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are never sent unless you add them by name.
 - No request body, no cookies, no environment variables and no local variables.
 - The scrubber puts `[Filtered]` in place of the value of each sensitive key (`password`, `token`, `secret`, `session`, `cookie` and more) and of each card number.
 
 The scrubber has the same rules as mothtrap-php, in addition to the default PII rules of the server:
 
-- More key words. A key that contains `signature`, `jwt`, `bearer`, `sessid` or `dsn` is sensitive. `sig`, `otp`, `pin` and `sid` must be a whole part of the key, for example `otp_code`. `code` and `key` must be the whole key or its last part, for example `user[code]`. So `status_code` and `cache_key_count` stay.
+- More key words. A key that contains `signature`, `jwt`, `bearer`, `sessid`, `dsn`, `credential`, `cvc`, `passcode` or `access_code` is sensitive. `sig`, `otp`, `pin` and `sid` must be a whole part of the key, for example `otp_code`. `pass` must be the last word. `code` and `key` must be the whole key or its last part, for example `user[code]`. So `status_code` and `cache_key_count` stay. The file [`tests/keys.json`](https://github.com/amedina068/mothtrap-python/blob/main/tests/keys.json) has more examples.
+- Usual keys stay, for example `author`, `token_count`, `session_minutes`, `error.code` and `sort[key]`.
 - Value patterns for free text. These values become `[Filtered]`: an email address, a `Bearer` token, a JSON Web Token, a Mothtrap key (`mts_`, `mtp_`, `rbs_` or `rbp_`), a bcrypt or Argon2 hash, the password in `scheme://user:password@host`, and the value of `key=value` or `"key": "value"` with a sensitive key.
 - The API keys of common services: Stripe (`sk_live_`, `rk_live_`, `whsec_` and the test keys), OpenAI and Anthropic (`sk-`), GitHub (`ghp_`, `github_pat_` and more), AWS (`AKIA`, `ASIA`), Slack (`xoxb-` and more), Google (`AIza`) and GitLab (`glpat-`). Only this SDK has this rule. A secret with no known form stays in the text. Remove it in `before_send`.
 - The free text is the exception messages, `message.formatted`, `message.params`, the breadcrumb messages, the tag values, the transaction, a request body that is a string, the query values and the source lines of the frames. It is also each text in `extra`, the contexts, the data of the user and of the breadcrumbs, and the local variables.
@@ -376,8 +456,9 @@ The scrubber has the same rules as mothtrap-php, in addition to the default PII 
 - The SDK reads the source lines only for an in-app frame. When a frame matches no entry, the SDK decides locally: a frame in `site-packages`, `dist-packages` or the standard library is not in-app. The SDK does not send this local decision as `in_app`.
 - The SDK sends the linked exceptions with the rules of protocol 1.3. It walks the tree depth first: an exception, then each member of its group in order, then its cause. It follows `__cause__` first, then `__context__` unless `__suppress_context__` is true. The list has at most 10 exceptions, and each exception goes in one time only.
 - With more than one exception, the first exception has `mechanism.exception_id` 0. Each other exception has `mechanism.type` `chained`, `exception_id` (its position in the list), `parent_id` and `source`. `source` is `__cause__`, `__context__` or `exceptions[<index>]` for a member of a group. With one exception, the SDK sends none of these fields.
+- The context `exception` has the small fields of the exception: `code`, `errno`, `syscall`, `status`, `statusCode`, `status_code`, `sqlstate` and `pgcode`. The notes of `add_note()` are in `extra.notes`. The SDK runs no code of your class to read them.
 - An `ExceptionGroup` or a `BaseExceptionGroup` gets `mechanism.is_exception_group` true, also with no member. Python 3.10 has no exception groups. There, the SDK knows the groups of the package `exceptiongroup`, which anyio uses.
-- The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
+- The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK first removes the data that it found itself, for example the fields and the notes of the exception. Then it removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
 - If `before_send`, `before_breadcrumb` or an event processor raises, the SDK drops the data, because the function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
 - A breadcrumb keeps a serialized copy of its data, not the live objects.
 - An object of Django in the event data starts no database query. A `QuerySet` becomes `[QuerySet of shop.models.Order]`. A model becomes its class and its primary key, for example `[shop.models.Order 7]`. The key is there only when its type is `int` or `uuid.UUID`, because a text key can be a secret. A lazy object that the app did not load becomes the name of its type. The SDK cannot stop a query in your own code: the `repr()` of your class, a `%s` in a log message, a placeholder in `capture_message()`, `set_tag()` or the `str()` of an exception.
@@ -474,7 +555,9 @@ The SDK logs one line for each problem, with the prefix `[mothtrap]`, to the Pyt
 | "The queue of the SDK is full" (debug) | The app captures events faster than the server accepts them. | Lower `sample_rate`, or raise `max_queue_size` or `max_queue_bytes`. |
 | "The send to ... failed" | Mothtrap or the network is down, or a proxy answers in place of Mothtrap. An outage pause started. | Read the cause in the line. Look at the server and at `MOTHTRAP_URL`. The SDK tries again after the pause. |
 | A Django event has no user | The app did not read `request.user` before the error. | Read `request.user.pk` in a middleware, or call `mothtrap.set_user()`. |
-| No event for `logger.exception()` or for a failed asyncio task | `logging_event_level` is not set. | Use `mothtrap.init(logging_event_level=logging.ERROR)`, or call `mothtrap.capture_exception()`. |
+| No event for `logger.exception()` | `logging_event_level` is not set. | Use `mothtrap.init(logging_event_level=logging.ERROR)`, or call `mothtrap.capture_exception()`. |
+| An event is missing | An option, the sample rate, a limit or an outage pause dropped it. | Set `debug=True`, or `MOTHTRAP_DEBUG=1`, and read the cause. |
+| No event for a failed Celery task | `init()` ran before the import of Celery. | See [Celery](#celery). |
 | No breadcrumbs from `logging.info()` | The level of the logger of the app is `WARNING`, the default of the root logger. | Set the level of the logger to `INFO`, for example with `logging.basicConfig(level=logging.INFO)`. |
 | No event for an uncaught exception | Another library replaced `sys.excepthook` after `init()`. | Call `init()` after that library, or capture the exception in your code. |
 
