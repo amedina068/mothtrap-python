@@ -532,6 +532,32 @@ def test_the_table_of_contact_fields(memory: mothtrap.MemoryTransport, scrub: bo
     }
 
 
+def test_a_nested_name_is_the_name_of_a_person(sdk: mothtrap.MemoryTransport) -> None:
+    stay = {
+        "current_team": {"name": "Blue", "id": 1},
+        "teams": [{"name": "Blue"}, {"name": "Red"}],
+        "company": {"name": "Acme"},
+        "companies": [{"name": "Acme"}],
+        "organisation": {"name": "Acme", "plan": {"name": "Pro"}},
+    }
+    names = {
+        "profile": {"name": "Ana", "age": 3},
+        "emergency_contact": {"name": "Ana"},
+        "team_owner": {"name": "Ana"},
+        "teams_x": [{"nombre": "Ana"}],
+        "company": {**stay["company"], "owner": {"name": "Ana"}},  # type: ignore[dict-item]
+    }
+    mothtrap.set_user({**stay, **names})
+    mothtrap.capture_message("x")
+    data = only_event(sdk)["user"]["data"]
+    assert "Ana" not in json.dumps(data)
+    assert data["profile"] == {"age": 3}
+    assert data["company"] == {"name": "Acme", "owner": {}}
+    assert {key: data[key] for key in stay if key != "company"} == {
+        key: value for key, value in stay.items() if key != "company"
+    }
+
+
 def test_usual_user_fields_stay(sdk: mothtrap.MemoryTransport) -> None:
     fields = {
         "email_verified": True,

@@ -58,8 +58,13 @@ _NOT_PRIVATE = (
     r"(?!(?:.*_)?(?:ids?|count|type|status|verified|confirmed|enabled|subscribed|provider"
     r"|domain|frequency|app|os|version|[a-z]+_at)$)"
 )
-# Only on the first level: a nested name is often the name of a plan or of a team.
-_FIRST_LEVEL_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)\d*\Z")
+# A name alone. Under one of the parents below, it is not the name of a person: the name in
+# "current_team" stays, and the name in "team_owner" does not.
+_LONE_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)\d*\Z")
+_NO_PERSON = re.compile(
+    r"(?:\A|_)(?:team|plan|company|companie|organi[sz]ation|tenant|role|group|project|store|shop)"
+    r"s?\Z"
+)
 _PERSON_NAME = re.compile(
     r"(?:\A|_)(?:(?:first|middle|last|full|given|family|display|maiden|legal|preferred|real"
     r"|screen|nick|user|sur|fore)_?names?|apellidos?)\d*(?:_|\Z)"
@@ -196,36 +201,41 @@ def custom_user_fields(
     )
     allowed = frozenset(squash_key(name) for name in options.scrub_allow)
 
-    def clean(value: Any, is_first: bool = False) -> Any:
+    def clean(value: Any, parent: str = "") -> Any:
         if isinstance(value, list):
-            return [clean(item) for item in value]
+            return [clean(item, parent) for item in value]
         if not isinstance(value, dict):
             return value
         out: dict[str, Any] = {}
         for key, item in value.items():
-            option = None if isinstance(item, bool) else _option_of(key, is_first)
+            option = None if isinstance(item, bool) else _option_of(key, parent)
             if option == "scrub_allow":
                 out[key] = item if squash_key(key) in allowed else FILTERED
             elif option is None:
-                out[key] = clean(item)
+                out[key] = clean(item, key)
             elif getattr(options, option):
                 out[key] = item
             else:
                 removed.add(option)
         return out
 
-    found: dict[Any, Any] = clean(moved, is_first=True)
+    found: dict[Any, Any] = clean(moved)
     return found, removed
 
 
-def _option_of(key: str, is_first: bool) -> str | None:
-    """The option that a private field of the user needs, or None for another field."""
+def _option_of(key: str, parent: str) -> str | None:
+    """The option that a private field of the user needs, or None for another field.
+
+    ``parent`` is the key of the outer dict. A list gives its own key to its items.
+    """
     words = _words(key)
     if is_email_key(key):
         return "send_user_email"
     if _IP.search(words):
         return "send_user_ip"
-    if _PERSON_NAME.search(words) or (is_first and _FIRST_LEVEL_NAME.match(words)):
+    if _PERSON_NAME.search(words) or (
+        _LONE_NAME.match(words) and not _NO_PERSON.search(_words(parent))
+    ):
         return "send_user_name"
     return "scrub_allow" if _CONTACT.search(words) else None
 
