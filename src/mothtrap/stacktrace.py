@@ -6,12 +6,14 @@ A Python traceback already names each frame that way.
 
 from __future__ import annotations
 
+import inspect
 import linecache
 import logging
 import os
 import sys
 import sysconfig
 import traceback
+from collections.abc import Mapping
 from types import FrameType, TracebackType
 from typing import Any
 
@@ -189,7 +191,7 @@ class StacktraceBuilder:
     def variables(self, frame: FrameType) -> dict[str, Any]:
         out: dict[str, Any] = {}
         try:
-            items = list(frame.f_locals.items())
+            items = list(frame_locals(frame).items())
         except _logger.time_limits:
             raise
         except Exception:
@@ -200,6 +202,25 @@ class StacktraceBuilder:
                 break
             out[cut(str(name), 200)] = serialize(value, max_depth=3)
         return out
+
+
+def frame_locals(frame: FrameType) -> Mapping[str, Any]:
+    """The local variables of a frame.
+
+    Before Python 3.13, a frame keeps the dict of its last ``f_locals``. The dict can have
+    the exception, and the exception has the frame. This cycle holds the memory of the app
+    until the garbage collector runs, so this function empties the dict.
+    """
+    found = frame.f_locals
+    # In a module or a class, the dict is the real namespace, and not a copy.
+    if sys.version_info >= (3, 13) or not frame.f_code.co_flags & inspect.CO_OPTIMIZED:
+        return found
+    out = dict(found)
+    # The frame, "found" and the argument have the dict. More than that is the app, which
+    # called locals(). A trace function can write the dict back to the frame.
+    if sys.getrefcount(found) == 3 and sys.gettrace() is None:
+        found.clear()
+    return out
 
 
 def function_name(frame: FrameType) -> str:
@@ -215,7 +236,7 @@ def function_name(frame: FrameType) -> str:
     name = code.co_name
     try:
         if code.co_argcount > 0 and code.co_varnames[0] in ("self", "cls"):
-            owner = frame.f_locals.get(code.co_varnames[0])
+            owner = frame_locals(frame).get(code.co_varnames[0])
             if owner is not None:
                 # Not isinstance(): it loads a lazy object of Django.
                 cls = owner if issubclass(type(owner), type) else type(owner)

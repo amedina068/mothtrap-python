@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import gc
 import inspect
 import logging
 import os
@@ -18,7 +20,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import FrameType, SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -27,6 +29,7 @@ from mothtrap import _logger, serializer
 from mothtrap import scrubber as scrubber_module
 from mothtrap._logger import SdkLogger
 from mothtrap.integrations.logging import MothtrapHandler
+from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
 from mothtrap.options import build_options
 from mothtrap.scrubber import FILTERED, Scrubber
 from mothtrap.serializer import MAX_REPR_SECONDS, repr_budget, serialize
@@ -951,3 +954,77 @@ assert mothtrap.get_current_scope().breadcrumbs[-1]["message"] == "after"
     command = [sys.executable, "-c", script, os.devnull]
     result = subprocess.run(command, capture_output=True, text=True, timeout=100, check=False)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+class Local:
+    """An object that a weak reference can follow."""
+
+    seen: ClassVar[list[weakref.ref[Local]]] = []
+
+    def fail(self) -> None:
+        local = Local()
+        Local.seen.append(weakref.ref(local))
+        raise ValueError("x")
+
+
+@pytest.fixture
+def no_collector() -> Iterator[None]:
+    Local.seen.clear()
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def is_gone() -> bool:
+    assert mothtrap.flush()
+    return bool(Local.seen) and all(ref() is None for ref in Local.seen)
+
+
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("include_frame_vars", [False, True])
+def test_a_captured_exception_does_not_stay_in_memory(
+    include_frame_vars: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The coverage tool has a trace function that does not write to the frames.
+    monkeypatch.setattr(sys, "gettrace", lambda: None)
+    memory = mothtrap.MemoryTransport()
+    mothtrap.init(transport=memory, include_frame_vars=include_frame_vars)
+
+    class App:
+        """Python 3.10 reads "self" for the name of the function."""
+
+        def chained(self) -> None:
+            try:
+                try:
+                    Local().fail()
+                except ValueError as inner:
+                    raise KeyError("y") from inner
+            except KeyError as error:
+                mothtrap.capture_exception(error)
+
+        def __call__(self, environ: Any, start_response: Any) -> list[bytes]:
+            Local().fail()
+            return []
+
+    App().chained()
+    # Not pytest.raises(), because it keeps the exception.
+    with contextlib.suppress(ValueError):
+        list(MothtrapWSGIMiddleware(App())({"PATH_INFO": "/"}, lambda *_: None))
+    assert len(Local.seen) == 2
+    assert is_gone()
+    assert len(memory.events) == 2
+
+
+def test_the_sdk_keeps_the_dict_that_locals_gave_to_the_app(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    mothtrap.init(transport=sdk, include_frame_vars=True)
+    value = 7
+    mine = locals()
+    try:
+        raise ValueError("x")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    assert mine["value"] == value
+    assert sdk is mine["sdk"]
