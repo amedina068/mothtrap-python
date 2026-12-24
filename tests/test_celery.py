@@ -733,10 +733,18 @@ def wait_for(condition: Any, process: subprocess.Popen[bytes] | None = None) -> 
 
 def send(folder: Path, kinds: list[str], **options: Any) -> None:
     app = Celery("sender", broker="filesystem://", set_as_current=False)
-    folders = dict.fromkeys(("data_folder_in", "data_folder_out", "control_folder"), str(folder))
-    app.conf.broker_transport_options = folders
+    # The worker stops when it reads a message that is not complete, so move each full file.
+    outbox = folder / "outbox"
+    outbox.mkdir(exist_ok=True)
+    app.conf.broker_transport_options = {
+        "data_folder_in": str(folder),
+        "data_folder_out": str(outbox),
+        "control_folder": str(folder),
+    }
     for kind in kinds:
         app.send_task("t", args=[kind], **(options if kind == "limit" else {}))
+        for message in outbox.iterdir():
+            message.replace(folder / message.name)
 
 
 def runs(folder: Path) -> list[str]:
