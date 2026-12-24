@@ -36,9 +36,11 @@ from celery.exceptions import (
     WorkerLostError,
 )
 
-from mothtrap import _fork
+from mothtrap import _fork, _logger
 from mothtrap._app_data import CAPTURED_MARKER, attributes
 from mothtrap.scope import Scope, get_current_scope, isolated_copy, store_scope, use_scope
+
+_logger.time_limits = (SoftTimeLimitExceeded,)
 
 _UID = "mothtrap"
 _MECHANISM = {"type": "celery", "handled": False}

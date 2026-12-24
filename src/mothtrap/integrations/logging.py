@@ -24,7 +24,8 @@ import logging
 import sys
 from typing import Any
 
-from mothtrap._logger import LOGGER_NAME, is_busy, raise_time_limit
+from mothtrap import _logger
+from mothtrap._logger import LOGGER_NAME, is_busy
 from mothtrap.event import record_text
 from mothtrap.scope import Scope
 from mothtrap.serializer import cut, in_budget, safe_str, serialize
@@ -68,8 +69,9 @@ class MothtrapHandler(logging.Handler):
         """Calls ``emit()`` with no lock, so a thread never waits for another one."""
         try:
             found = self.filter(record)
-        except Exception as failure:
-            raise_time_limit(failure)
+        except _logger.time_limits:
+            raise
+        except Exception:
             return False
         if not found:
             return False
@@ -114,9 +116,11 @@ class MothtrapHandler(logging.Handler):
                     level=level,
                     timestamp=record.created,
                 )
-        except Exception as failure:
+        except _logger.time_limits:
+            raise
+        except Exception:
             # The SDK never throws into the app, also not from a log call.
-            raise_time_limit(failure)
+            pass
 
     def _capture(self, client: Any, record: logging.LogRecord) -> None:
         """Gives the client a function that builds the message.
@@ -239,8 +243,10 @@ def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
             try:
                 if _reaches_root(self):
                     handler.handle(record)
-            except Exception as failure:
-                raise_time_limit(failure)
+            except _logger.time_limits:
+                raise
+            except Exception:
+                pass
 
 
 # An app can walk the stack to find the caller of a log line, as the recipe of

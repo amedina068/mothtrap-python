@@ -58,15 +58,11 @@ def end_work(old: weakref.ref[Work] | None) -> None:
     _marks.restore(old)
 
 
-def raise_time_limit(error: BaseException) -> None:
-    """Raises the soft time limit of a Celery task again.
-
-    A signal handler raises it at a random line, also at a line of the SDK. If the SDK
-    keeps it, the task runs until its hard limit.
-    """
-    limit = getattr(sys.modules.get("billiard.exceptions"), "SoftTimeLimitExceeded", None)
-    if limit is not None and isinstance(error, limit):
-        raise error
+# The soft time limit of a Celery task. The Celery integration sets it. A signal handler
+# raises it at a random line, also at a line of the SDK. If the SDK keeps it, the task
+# runs until its hard limit. An "except" with this tuple needs no call, so it also works
+# near the recursion limit.
+time_limits: tuple[type[Exception], ...] = ()
 
 
 class SdkLogger:

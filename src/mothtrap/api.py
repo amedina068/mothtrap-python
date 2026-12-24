@@ -14,8 +14,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
-from mothtrap import _fork
-from mothtrap._logger import raise_time_limit
+from mothtrap import _fork, _logger
 from mothtrap.client import Client
 from mothtrap.options import (
     MAX_QUEUE_BYTES,
@@ -271,8 +270,9 @@ def capture_exception(
         return None
     try:
         return client.capture_exception(error, level=level, mechanism=mechanism)
-    except Exception as failure:  # For example, the app is near the recursion limit.
-        raise_time_limit(failure)
+    except _logger.time_limits:
+        raise
+    except Exception:  # For example, the app is near the recursion limit.
         return None
 
 
@@ -287,8 +287,9 @@ def capture_message(
         return None
     try:
         return client.capture_message(message, level, params)
-    except Exception as failure:
-        raise_time_limit(failure)
+    except _logger.time_limits:
+        raise
+    except Exception:
         return None
 
 
@@ -299,8 +300,9 @@ def capture_event(event: dict[str, Any]) -> str | None:
         return None
     try:
         return client.capture_event(event)
-    except Exception as failure:
-        raise_time_limit(failure)
+    except _logger.time_limits:
+        raise
+    except Exception:
         return None
 
 
@@ -318,8 +320,10 @@ def add_breadcrumb(
         return
     try:
         client.add_breadcrumb(message, category, type=type, level=level, data=data)
-    except Exception as failure:
-        raise_time_limit(failure)
+    except _logger.time_limits:
+        raise
+    except Exception:
+        pass
 
 
 def _change_scope(change: Callable[[Scope], None]) -> None:
@@ -328,8 +332,9 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
         return
     try:
         change(writable_scope())
+    except _logger.time_limits:
+        raise
     except Exception as failure:
-        raise_time_limit(failure)
         try:
             client.logger.failure("The change of the scope", failure)
         except Exception:
