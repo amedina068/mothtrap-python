@@ -9,11 +9,15 @@ from __future__ import annotations
 import inspect
 import linecache
 import logging
+import operator
 import os
 import sys
 import sysconfig
+import threading
 import traceback
+from collections import deque
 from collections.abc import Mapping
+from itertools import compress, repeat
 from types import FrameType, TracebackType
 from typing import Any
 
@@ -23,6 +27,8 @@ from mothtrap.serializer import cut, serialize
 
 MAX_FRAMES = 250
 MAX_VARS = 50
+# The frame, "found", repeat(), found.pop and the argument of getrefcount() have the dict.
+_DICT_REFERENCES = 5
 _SDK_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -209,17 +215,29 @@ def frame_locals(frame: FrameType) -> Mapping[str, Any]:
 
     Before Python 3.13, a frame keeps the dict of its last ``f_locals``. The dict can have
     the exception, and the exception has the frame. This cycle holds the memory of the app
-    until the garbage collector runs, so this function empties the dict.
+    until the garbage collector runs, so this function removes the variables from the dict.
+
+    The function of the frame can still run. Python writes its variables again at the next
+    ``locals()``. The names of ``exec()`` are only in the dict, so they stay.
     """
     found = frame.f_locals
     # In a module or a class, the dict is the real namespace, and not a copy.
     if sys.version_info >= (3, 13) or not frame.f_code.co_flags & inspect.CO_OPTIMIZED:
         return found
     out = dict(found)
-    # The frame, "found" and the argument have the dict. More than that is the app, which
-    # called locals(). A trace function can write the dict back to the frame.
-    if sys.getrefcount(found) == 3 and sys.gettrace() is None:
-        found.clear()
+    # After a trace or a profile function, Python writes the dict back to the variables.
+    if (
+        sys.gettrace() is None
+        and sys.getprofile() is None
+        and threading.getprofile() is None
+        and frame.f_trace is None
+    ):
+        code = frame.f_code
+        names = (*code.co_varnames, *code.co_cellvars, *code.co_freevars)
+        # With more references, the app has the dict, because it called locals(). Only C code
+        # runs between the count and the removal, so no other thread can run there.
+        is_free = map(operator.eq, map(sys.getrefcount, repeat(found)), repeat(_DICT_REFERENCES))
+        deque(map(found.pop, compress(names, is_free), repeat(None)), maxlen=0)
     return out
 
 
