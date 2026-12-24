@@ -970,10 +970,14 @@ class Local:
 @pytest.fixture
 def no_collector() -> Iterator[None]:
     Local.seen.clear()
+    # The SDK does not change a frame that has a trace function, and the coverage tool has one.
+    trace = sys.gettrace()
+    sys.settrace(None)
     gc.collect()
     gc.disable()
     yield
     gc.enable()
+    sys.settrace(trace)
 
 
 def is_gone() -> bool:
@@ -983,11 +987,7 @@ def is_gone() -> bool:
 
 @pytest.mark.usefixtures("no_collector")
 @pytest.mark.parametrize("include_frame_vars", [False, True])
-def test_a_captured_exception_does_not_stay_in_memory(
-    include_frame_vars: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The coverage tool has a trace function that does not write to the frames.
-    monkeypatch.setattr(sys, "gettrace", lambda: None)
+def test_a_captured_exception_does_not_stay_in_memory(include_frame_vars: bool) -> None:
     memory = mothtrap.MemoryTransport()
     mothtrap.init(transport=memory, include_frame_vars=include_frame_vars)
 
