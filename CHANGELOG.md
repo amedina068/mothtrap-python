@@ -4,7 +4,9 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
-The SDK does not slow down, stop or change the app, also when Mothtrap is down.
+## [0.2.0] - 2026-12-23
+
+The SDK does not slow down, stop or change the app, also when Mothtrap is down. This release has breaking changes. It speaks protocol 1.3, as 0.1.0, and works with Mothtrap server v0.4.0 and later.
 
 ### Added
 

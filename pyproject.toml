@@ -39,7 +39,7 @@ fastapi = ["fastapi>=0.100"]
 starlette = ["starlette>=0.27"]
 
 [project.urls]
-Homepage = "https://github.com/amedina068/mothtrap-python"
+Homepage = "https://mothtrap.amedina.me"
 Source = "https://github.com/amedina068/mothtrap-python"
 Issues = "https://github.com/amedina068/mothtrap-python/issues"
 Changelog = "https://github.com/amedina068/mothtrap-python/blob/main/CHANGELOG.md"

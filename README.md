@@ -1,6 +1,6 @@
 # mothtrap-python
 
-Mothtrap is a self-hosted error tracker. This package is the Python SDK of [Mothtrap](https://github.com/amedina068/mothtrap). It sends errors and log messages with the Mothtrap ingest protocol v1.
+Mothtrap is a self-hosted error tracker. This package is the Python SDK of [Mothtrap](https://mothtrap.amedina.me). It is on [PyPI](https://pypi.org/project/mothtrap/). It sends errors and log messages with the Mothtrap ingest protocol v1.
 
 The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, WSGI and ASGI integrations import their framework only when your app uses them.
 
@@ -8,7 +8,7 @@ The package has no runtime dependencies. The Django, Flask, FastAPI, Starlette, 
 
 | SDK | Protocol | Oldest Mothtrap | Python |
 |---|---|---|---|
-| 0.1.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
+| 0.2.x | 1.3 | v0.4.0 | 3.10, 3.11, 3.12, 3.13, 3.14 |
 
 The SDK sends the header `Mothtrap-Protocol: 1.3`. It sends only `event` items, so a server of protocol 1.0, 1.1 or 1.2 accepts them. Such a server drops the exception tree fields of protocol 1.3 and reads the exceptions as a chain.
 
