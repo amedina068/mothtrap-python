@@ -96,6 +96,7 @@ def init(
     register_error_handlers: bool = True,
     logging_breadcrumb_level: int | None = logging.INFO,
     logging_event_level: int | None = None,
+    asyncio_task_errors: bool = True,
     debug: bool | str | None = None,
     logger: Callable[[str], None] | None = None,
     transport: Transport | None = None,
@@ -151,6 +152,7 @@ def init(
         register_error_handlers=register_error_handlers,
         logging_breadcrumb_level=logging_breadcrumb_level,
         logging_event_level=logging_event_level,
+        asyncio_task_errors=asyncio_task_errors,
         debug=debug,
         logger=logger,
         transport=transport,
@@ -178,8 +180,13 @@ def init(
         client.add_integration("threading")
     else:
         excepthook.uninstall()
-    if logging_integration.install(options.logging_breadcrumb_level, options.logging_event_level):
+    task_errors = options.register_error_handlers and options.asyncio_task_errors
+    if logging_integration.install(
+        options.logging_breadcrumb_level, options.logging_event_level, task_errors
+    ):
         client.add_integration("logging")
+    if task_errors:
+        client.add_integration("asyncio")
     celery = sys.modules.get("mothtrap.integrations.celery")
     if (options.register_error_handlers and "celery" in sys.modules) or (
         celery is not None and celery.is_explicit()

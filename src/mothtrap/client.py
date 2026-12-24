@@ -167,6 +167,7 @@ class Client:
         mechanism: Mapping[str, Any] | None = None,
         fields: Fields | None = None,
         record: logging.LogRecord | None = None,
+        scope: Scope | None = None,
     ) -> str | None:
         """Captures an exception. Returns the event id, or None.
 
@@ -175,13 +176,14 @@ class Client:
         object does nothing, unless a new request started after the first one.
         ``fields`` can be a function: the client calls it only
         when it builds the event. ``record`` is the log record that has the exception.
+        ``scope`` replaces the current scope for this event.
         """
         try:
             if error is None:
                 error = sys.exc_info()[1]
                 if error is None:
                     return None
-            if _mark_of(error) is not None:
+            if _mark_of(error, scope) is not None:
                 return None
             found = error
 
@@ -192,7 +194,7 @@ class Client:
 
             def refusal() -> str | None:
                 name = normalize_level(level, "error")
-                return self._refusal(name, texts, error=found, record=record)
+                return self._refusal(name, texts, error=found, record=record, scope=scope)
 
             return self._capture(
                 refusal,
@@ -203,6 +205,7 @@ class Client:
                 fields,
                 record,
                 marked=error,
+                scope=scope,
             )
         except Exception as failure:
             raise_time_limit(failure)
@@ -304,6 +307,7 @@ class Client:
         build: Callable[..., tuple[Event, Hint]],
         *args: Any,
         marked: BaseException | None = None,
+        scope: Scope | None = None,
     ) -> str | None:
         """Builds an event and gives it to the worker.
 
@@ -353,7 +357,7 @@ class Client:
                 prepared = None
                 try:
                     with repr_budget():
-                        prepared = self._prepare(*build(*args))
+                        prepared = self._prepare(*build(*args), scope)
                 finally:
                     if prepared is None and marked is not None:
                         attributes(marked).pop(CAPTURED_MARKER, None)
@@ -546,11 +550,12 @@ class Client:
         record: logging.LogRecord | None = None,
         transaction: Any = None,
         logger: Any = None,
+        scope: Scope | None = None,
     ) -> str | None:
         """The rule of the app that ignores the event, or None. The cheap rules come first."""
         rules = self.rules
         if rules.is_active:
-            scope, base = read_scope(), get_global_scope()
+            scope, base = scope or read_scope(), get_global_scope()
             wanted = scope.level or base.level
             if rules.is_too_low(normalize_level(wanted, level) if wanted else level):
                 return "the option min_level"
@@ -560,7 +565,7 @@ class Client:
         if error is not None and self._ignored(error):
             return "the option ignore_exceptions"
         if rules.transactions:
-            found = transaction or self._transaction(scope, base)
+            found = transaction or self._transaction(scope or read_scope(), get_global_scope())
             if isinstance(found, str) and rules.ignores_transaction(found):
                 return "the option ignore_transactions"
         if rules.messages and rules.ignores_message(texts()):
@@ -616,8 +621,10 @@ class Client:
             repeat=self.logger.debug_enabled,
         )
 
-    def _prepare(self, event: Event, hint: Hint) -> tuple[Event, int] | None:
-        event = self._apply_scopes(event, get_global_scope(), read_scope())
+    def _prepare(
+        self, event: Event, hint: Hint, scope: Scope | None = None
+    ) -> tuple[Event, int] | None:
+        event = self._apply_scopes(event, get_global_scope(), scope or read_scope())
         for processor in self._processors:
             try:
                 changed = processor(event, hint)
@@ -1060,14 +1067,14 @@ class Client:
         )
 
 
-def _mark_of(error: BaseException) -> _Mark | None:
+def _mark_of(error: BaseException, scope: Scope | None = None) -> _Mark | None:
     """The mark, or None when a new request started after the capture.
 
     An app can raise one exception object again in each request, for example from a
     connection pool.
     """
     mark = attributes(error).get(CAPTURED_MARKER)
-    return mark if isinstance(mark, _Mark) and mark > read_scope().started else None
+    return mark if isinstance(mark, _Mark) and mark > (scope or read_scope()).started else None
 
 
 def _event_texts(event: Event) -> Iterator[str]:

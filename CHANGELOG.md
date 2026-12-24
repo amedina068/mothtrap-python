@@ -27,8 +27,11 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - A hard time limit and a lost child process of Celery make one event each.
 - A child process of Celery sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
 
+- An asyncio task that fails and that no code awaits makes one event, with the mechanism `asyncio` and `handled` false. The event has the global scope only, because Python tells about the task later. The option `asyncio_task_errors=False` turns it off. The SDK does not change the exception handler of the loop.
+
 ### Changed
 
+- With `logging_event_level`, the event of such an asyncio task had `handled` true and the data of the current scope.
 - With `logging_event_level`, the event of a failed Celery task had `handled` true and the text of the log line. It now comes from the exception only, and a time limit or a lost child process groups by the task name. Thus Mothtrap can make a new issue for it.
 - In a Celery worker, the lines of `get_task_logger()` are now breadcrumbs or events, as the lines of other loggers are.
 - The ignore rules apply before `sample_rate`.

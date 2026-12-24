@@ -95,6 +95,7 @@ class Options:
     register_error_handlers: bool = True
     logging_breadcrumb_level: int | None = logging.INFO
     logging_event_level: int | None = None
+    asyncio_task_errors: bool = True
     debug: bool = False
     logger: Callable[[str], None] | None = None
     transport: Transport | None = None
