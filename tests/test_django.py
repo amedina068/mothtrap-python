@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import uuid
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -344,3 +346,30 @@ def test_a_lazy_user_as_the_id_starts_no_query(memory: mothtrap.MemoryTransport)
     mothtrap.set_user({"id": SimpleLazyObject(load)})
     mothtrap.capture_message("one")
     assert "user" not in only_event(memory)
+
+
+def test_a_key_of_a_model_that_can_be_a_secret_is_never_sent(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    from django.db import models
+
+    class Invite(models.Model):  # type: ignore[misc]
+        token = models.CharField(max_length=64, primary_key=True)
+
+        class Meta:
+            app_label = "shop"
+
+    class Upload(models.Model):  # type: ignore[misc]
+        id = models.UUIDField(primary_key=True)
+
+        class Meta:
+            app_label = "shop"
+
+    key = uuid.UUID("0b9f3c1e-5d7a-4e2b-9c8d-a1f2e3d4c5b6")
+    mothtrap.init(transport=memory, register_error_handlers=False)
+    mothtrap.capture_message("%s and %s", params=[Invite(token="tok-secret"), Upload(id=key)])
+    event = only_event(memory)
+    assert "tok-secret" not in json.dumps(event["message"]["params"])
+    invite, upload = event["message"]["params"]
+    assert invite.endswith("Invite]")
+    assert upload.endswith(f"Upload {key}]")

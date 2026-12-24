@@ -19,9 +19,9 @@ import sys
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
+from contextlib import ContextDecorator
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any
 
 from mothtrap._collector import is_collecting
@@ -209,18 +209,36 @@ def writable_scope() -> Scope:
     return scope
 
 
-@contextmanager
-def _activate(scope: Scope) -> Iterator[Scope]:
-    if is_collecting():
-        yield scope
-        return
-    # With a scope from before, reset() never removes the variable. On old Python
-    # versions, a removal can leave a dead scope in the cache of the variable.
-    before = get_current_scope()
-    token = _current.set(scope)
-    try:
-        yield scope
-    finally:
+class _Block(ContextDecorator):
+    """Runs a block with a scope, and puts the old scope back at the end.
+
+    It is not a ``contextlib.contextmanager``. That one sets ``__traceback__`` on the
+    exception of the block, and a frozen dataclass refuses it. The app then gets a
+    ``FrozenInstanceError`` in place of its own exception.
+    """
+
+    def __init__(self, make: Callable[[], Scope]) -> None:
+        self._make = make
+        self._entered: tuple[Scope, Scope, Token[Scope | None]] | None = None
+
+    def _recreate_cm(self) -> _Block:
+        # Each call of a decorated function needs its own block.
+        return _Block(self._make)
+
+    def __enter__(self) -> Scope:
+        scope = self._make()
+        if not is_collecting():
+            # With a scope from before, reset() never removes the variable. On old Python
+            # versions, a removal can leave a dead scope in the cache of the variable.
+            before = get_current_scope()
+            self._entered = scope, before, _current.set(scope)
+        return scope
+
+    def __exit__(self, *error: object) -> None:
+        if self._entered is None:
+            return
+        scope, before, token = self._entered
+        self._entered = None
         try:
             _current.reset(token)
         except ValueError:
@@ -231,38 +249,36 @@ def _activate(scope: Scope) -> Iterator[Scope]:
                 _store(before)
 
 
-@contextmanager
-def new_scope() -> Iterator[Scope]:
+def new_scope() -> _Block:
     """Runs the block with a copy of the current scope.
 
     The changes go away at the end of the block.
     """
-    with _activate(get_current_scope().copy()._claim()) as scope:
-        yield scope
+    return _Block(lambda: get_current_scope().copy()._claim())
 
 
-@contextmanager
-def use_scope(scope: Scope) -> Iterator[Scope]:
+def use_scope(scope: Scope) -> _Block:
     """Runs the block with a scope that an integration made before.
 
     A WSGI response iterator uses it, because it runs after the request
     scope ended.
     """
-    with _activate(scope):
-        yield scope
+    return _Block(lambda: scope)
 
 
-@contextmanager
-def isolation_scope() -> Iterator[Scope]:
+def isolation_scope() -> _Block:
     """Runs the block with a new scope for one request, job or task.
 
     The new scope is a copy of the current scope with no breadcrumbs, no user
     and no request. The framework integrations use it for each request.
     """
+    return _Block(_isolated)
+
+
+def _isolated() -> Scope:
     scope = get_current_scope().copy()
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
     scope.started = next(sequence)
-    with _activate(scope._claim()):
-        yield scope
+    return scope._claim()

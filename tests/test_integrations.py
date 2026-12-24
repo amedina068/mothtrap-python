@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 import logging
@@ -764,6 +765,123 @@ def test_a_logged_cause_and_its_http_exception_send_one_event(
     # The mark of an older request does not hide a new failure.
     assert client.get("/0").status_code == 500
     assert events(memory)[1]["exceptions"][0]["type"] == "HTTPException"
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenError(Exception):
+    code: int = 1
+
+
+class HostileError(Exception):
+    """Its class code fails when the SDK reads or writes the traceback or the cause."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in ("__traceback__", "__cause__", "__context__", "__class__"):
+            raise RuntimeError(name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise RuntimeError(name)
+
+
+def answers_500(error: BaseException, seen: list[Any], later: BaseException | None = None) -> Any:
+    async def fails() -> None:
+        raise error
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await fails()
+        except BaseException:
+            seen.append(sys.exc_info()[2])
+            await send({"type": "http.response.start", "status": 500})
+        if later is not None:
+            raise later
+
+    return MothtrapASGIMiddleware(app)
+
+
+async def one_request(app: Any) -> None:
+    await app(http_scope("/"), receiver([]), ignore)
+
+
+def test_a_frozen_exception_with_the_answer_500_stays_in_the_middleware(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    error = FrozenError()
+    seen: list[Any] = []
+    asyncio.run(one_request(answers_500(error, seen)))
+    [found] = only_event(sdk)["exceptions"]
+    assert found["type"].endswith("FrozenError")
+    assert found["frames"][0]["function"].endswith("fails")
+    # The app gets its exception back with the traceback that it had.
+    assert error.__traceback__ is seen[0]
+
+
+@pytest.mark.parametrize("fault", ["was_cause_captured", "capture_exception", "class"])
+def test_no_fault_after_the_answer_500_leaves_the_middleware(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    def fails(*args: Any, **options: Any) -> None:
+        raise RuntimeError("a fault of the SDK")
+
+    if fault != "class":
+        monkeypatch.setattr(mothtrap.Client, fault, fails)
+    error = HostileError() if fault == "class" else FrozenError()
+    # The exception that the app raises after its answer is still the one that leaves.
+    for later in (None, FrozenError(2)):
+        # Not pytest.raises(): pytest cannot print a HostileError.
+        left: list[Any] = [None]
+        try:
+            asyncio.run(one_request(answers_500(error, [], later)))
+        except Exception as raised:
+            left = [type(raised).__name__, raised is later]
+        assert left == ([None] if later is None else ["FrozenError", True])
+
+
+def test_a_strange_mounted_app_does_not_remove_the_transactions(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.routing import Mount, Route
+
+    async def fails(request: Request) -> None:
+        raise ValueError("one")
+
+    class Method:
+        def routes(self) -> None:
+            pass
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            pass
+
+    class Raises(Method):
+        @property
+        def routes(self) -> Any:
+            raise RuntimeError("no routes yet")
+
+    for strange in (Method(), Raises()):
+        app = Starlette(routes=[Mount("/odd", app=strange), Route("/items/{item}", fails)])
+        app.add_middleware(MothtrapASGIMiddleware)
+        asgi_client(app).get("/items/5")
+        assert events(sdk)[-1]["transaction"] == "GET /items/{item}"
+
+
+def test_a_frozen_exception_of_a_wsgi_app_leaves_it_unchanged(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    def fails(environ: Any, start_response: Any) -> Any:
+        raise FrozenError()
+
+    def later(environ: Any, start_response: Any) -> Iterator[bytes]:
+        yield b"a"
+        raise FrozenError()
+
+    for app in (fails, later):
+        with pytest.raises(FrozenError):
+            list(MothtrapWSGIMiddleware(app)({"REQUEST_METHOD": "GET"}, lambda *args: None))
+    assert len(events(sdk)) == 2
 
 
 def test_an_answer_500_inside_an_older_error_sends_nothing(

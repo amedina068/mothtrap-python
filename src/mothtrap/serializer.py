@@ -287,9 +287,9 @@ def _without_query(value: Any) -> tuple[Any, str | None]:
     base = sys.modules.get("django.db.models.base")
     if base is not None and issubclass(type(value), base.Model):
         # The primary key comes from the __dict__, because the read of a deferred field
-        # does a query. Only these types: the text of another key can run code of the app.
+        # does a query. A key of another type can be a secret, for example a token.
         key = value.__dict__.get(type(value)._meta.pk.attname)
-        text = f" {cut(str(key), 128)}" if type(key) in (int, str, uuid.UUID) else ""
+        text = f" {cut(str(key), 128)}" if type(key) in (int, uuid.UUID) else ""
         return value, f"[{type_name(value)}{text}]"
     return value, None
 

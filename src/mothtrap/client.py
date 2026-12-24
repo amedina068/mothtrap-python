@@ -161,14 +161,17 @@ class Client:
     def was_cause_captured(self, error: BaseException) -> bool:
         """True when the SDK captured an exception that caused this one, in this request."""
         waiting, seen = [error], {id(error)}
-        while waiting and len(seen) <= MAX_CAUSES:
-            item = waiting.pop()
-            for cause in (item.__cause__, item.__context__):
-                if cause is not None and id(cause) not in seen:
-                    if self.was_captured(cause):
-                        return True
-                    seen.add(id(cause))
-                    waiting.append(cause)
+        try:
+            while waiting and len(seen) <= MAX_CAUSES:
+                item = waiting.pop()
+                for cause in (item.__cause__, item.__context__):
+                    if cause is not None and id(cause) not in seen:
+                        if self.was_captured(cause):
+                            return True
+                        seen.add(id(cause))
+                        waiting.append(cause)
+        except Exception:
+            pass  # The class of the exception can fail here.
         return False
 
     def capture_message(

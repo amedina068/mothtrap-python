@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
 import mothtrap
-from mothtrap.scope import Scope, get_current_scope, writable_scope
+from mothtrap.scope import Scope, get_current_scope, use_scope, writable_scope
 
 from .conftest import events, only_event
 
@@ -174,3 +175,39 @@ def test_a_scope_that_ends_in_another_context_does_not_throw(
     assert "part" not in second.run(get_current_scope).tags
     mothtrap.capture_message("after")
     assert "tags" not in only_event(sdk)
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenError(Exception):
+    code: int = 1
+
+
+@pytest.mark.parametrize(
+    "block", [mothtrap.new_scope, mothtrap.isolation_scope, lambda: use_scope(Scope())]
+)
+def test_a_scope_never_changes_the_exception_of_the_block(block: Callable[[], Any]) -> None:
+    """``contextlib.contextmanager`` sets the traceback, and a frozen dataclass refuses it."""
+    before, seen = get_current_scope(), []
+
+    def work() -> None:
+        with block():
+            seen.append(get_current_scope())
+            raise FrozenError()
+
+    with pytest.raises(FrozenError):
+        work()
+    assert seen[0] is not before
+    assert get_current_scope() is before
+
+
+def test_a_scope_can_decorate_a_function(sdk: mothtrap.MemoryTransport) -> None:
+    @mothtrap.new_scope()
+    def work(depth: int) -> dict[str, str]:
+        mothtrap.set_tag("depth", str(depth))
+        if depth:
+            assert work(depth - 1) == {"depth": "0"}
+        return dict(get_current_scope().tags)
+
+    before = dict(get_current_scope().tags)
+    assert work(1) == {"depth": "1"}
+    assert get_current_scope().tags == before

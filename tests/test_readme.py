@@ -117,7 +117,10 @@ def test_the_handler_example_keeps_the_console_output(
     assert result.stdout.count("SENT") == 1
 
 
-def test_the_error_handler_example_with_an_http_middleware(sdk: mothtrap.MemoryTransport) -> None:
+@pytest.mark.usefixtures("clean_logging")
+def test_the_error_handler_example_with_an_http_middleware(
+    memory: mothtrap.MemoryTransport,
+) -> None:
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
     from starlette.exceptions import HTTPException
@@ -128,6 +131,9 @@ def test_the_error_handler_example_with_an_http_middleware(sdk: mothtrap.MemoryT
     found: dict[str, Any] = {}
     exec(compile(code, "README.md", "exec"), found)  # noqa: S102
     app = found["app"]
+    mothtrap.init(
+        transport=memory, logging_event_level=logging.ERROR, register_error_handlers=False
+    )
 
     async def outer(request: Any, call_next: Any) -> Any:
         return await call_next(request)
@@ -135,12 +141,25 @@ def test_the_error_handler_example_with_an_http_middleware(sdk: mothtrap.MemoryT
     async def view(status: int) -> None:
         raise HTTPException(status)
 
+    async def logged() -> None:
+        try:
+            raise KeyError("database")
+        except KeyError as error:
+            logging.getLogger("tests.shop").exception("no database")
+            raise HTTPException(500) from error
+
+    app.get("/logged")(logged)
     app.get("/{status}")(view)
     app.middleware("http")(outer)
     app.add_middleware(MothtrapASGIMiddleware)
     client = TestClient(app, raise_server_exceptions=False)
     assert [client.get(f"/{status}").status_code for status in (404, 500)] == [404, 500]
     assert mothtrap.flush(5)
-    [event] = sdk.events
+    [event] = memory.events
     assert event["exceptions"][0]["type"] == "HTTPException"
     assert event["request"]["url"].endswith("/500")
+    # The log line already sent the cause.
+    assert client.get("/logged").status_code == 500
+    assert mothtrap.flush(5)
+    [_, event] = memory.events
+    assert event["exceptions"][0]["type"] == "KeyError"

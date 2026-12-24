@@ -48,6 +48,7 @@ If a hook of your app ends the process with `os._exit()`, Python runs no exit ha
 Python also runs no exit handler when a signal such as `SIGTERM` ends the process. The ASGI middleware sends the queued events when the server stops (see [FastAPI and Starlette](#fastapi-and-starlette)). In a script or a worker with no signal handler, send the events first and then end the process with the same signal:
 
 ```python
+import os
 import signal
 
 import mothtrap
@@ -57,6 +58,8 @@ def stop(signum, frame):
     mothtrap.flush()
     signal.signal(signum, signal.SIG_DFL)
     signal.raise_signal(signum)
+    # Linux ignores this signal in the first process of a container (PID 1).
+    os._exit(128 + signum)
 
 
 signal.signal(signal.SIGTERM, stop)
@@ -254,8 +257,11 @@ app = FastAPI()
 
 @app.exception_handler(HTTPException)
 async def on_http_exception(request, error):
-    if error.status_code == 500:
-        mothtrap.capture_exception(error)
+    client = mothtrap.get_client()
+    if error.status_code == 500 and client is not None:
+        # When the SDK already sent the cause, for example from a log line, send nothing more.
+        if not client.was_cause_captured(error):
+            mothtrap.capture_exception(error)
     return await http_exception_handler(request, error)
 ```
 
@@ -373,7 +379,7 @@ The scrubber has the same rules as mothtrap-php, in addition to the default PII 
 - The serializer stops at depth 5, at 1,024 characters for each string and at 100 keys for each dict or list. An event is at most 1 MiB. The SDK removes the local variables, the request body, the old breadcrumbs, `extra` and the source lines, in this order, until the event fits.
 - If `before_send`, `before_breadcrumb` or an event processor raises, the SDK drops the data, because the function can be the one that removes private data. The SDK logs one line with the type of the exception, and not its text.
 - A breadcrumb keeps a serialized copy of its data, not the live objects.
-- An object of Django in the event data starts no database query. A `QuerySet` becomes `[QuerySet of shop.models.Order]`. A model becomes its class and its primary key, for example `[shop.models.Order 7]`. A lazy object that the app did not load becomes the name of its type. The SDK cannot stop a query in your own code: the `repr()` of your class, a `%s` in a log message, a placeholder in `capture_message()`, `set_tag()` or the `str()` of an exception.
+- An object of Django in the event data starts no database query. A `QuerySet` becomes `[QuerySet of shop.models.Order]`. A model becomes its class and its primary key, for example `[shop.models.Order 7]`. The key is there only when its type is `int` or `uuid.UUID`, because a text key can be a secret. A lazy object that the app did not load becomes the name of its type. The SDK cannot stop a query in your own code: the `repr()` of your class, a `%s` in a log message, a placeholder in `capture_message()`, `set_tag()` or the `str()` of an exception.
 - A capture inside `before_send`, an event processor or the logging handler is dropped. So the capture does not recurse. The SDK also drops a capture from a `__del__` method or a signal handler that interrupts the SDK, or that runs on the background thread of the SDK.
 
 ## Sending and retries

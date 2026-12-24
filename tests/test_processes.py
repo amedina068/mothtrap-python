@@ -375,6 +375,13 @@ time.sleep(10)
     assert (result.returncode, result.stderr) == (-signal.SIGTERM, "")
     assert messages(found) == ["last"]
 
+    # Linux ignores the signal in the process 1 of a container.
+    first = script.replace("os.kill(", "signal.raise_signal = lambda number: None\nos.kill(")
+    with mothtrap_server() as (url, found):
+        result = run(tmp_path, first, url)
+    assert (result.returncode, result.stderr) == (128 + signal.SIGTERM, "")
+    assert messages(found) == ["last"]
+
 
 @pytest.mark.parametrize("error", [SystemExit(143), KeyboardInterrupt()])
 def test_a_signal_handler_that_raises_in_the_exit_writes_no_traceback(

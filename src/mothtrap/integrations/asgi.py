@@ -109,9 +109,9 @@ class MothtrapASGIMiddleware:
                 # Starlette can raise the exception again after the answer. Thus only the
                 # end of the app tells if the exception is handled.
                 if message.get("type") == "http.response.start" and message.get("status") == 500:
-                    error = sys.exc_info()[1]
+                    _, error, trace = sys.exc_info()
                     if error is not None and error is not before:
-                        answered.append((error, error.__traceback__))
+                        answered.append((error, trace))
                 await send(message)
 
             try:
@@ -132,29 +132,37 @@ def _capture_answered(
     error: BaseException, trace: TracebackType | None, scope: Scope, current: Any
 ) -> None:
     """Captures an exception that a handler answered with the status 500."""
-    client = _client()
-    # The app logged the cause, for example, and raised an HTTPException from it.
-    if client is None or client.was_cause_captured(error):
-        return
-    # Starlette removes the traceback after the answer.
-    left, error.__traceback__ = error.__traceback__, trace
     try:
-        _capture(error, scope, current, handled=True)
-    finally:
-        error.__traceback__ = left
+        client = _client()
+        # The app logged the cause, for example, and raised an HTTPException from it.
+        if client is None or client.was_cause_captured(error):
+            return
+        # Starlette removes the traceback after the answer. This is not an assignment,
+        # because a frozen dataclass refuses it.
+        left = error.__traceback__
+        BaseException.with_traceback(error, trace)
+        try:
+            _capture(error, scope, current, handled=True)
+        finally:
+            BaseException.with_traceback(error, left)
+    except Exception:
+        pass  # The app already answered. The class of its exception can fail here.
 
 
 def _capture(error: BaseException, scope: Scope, current: Any, handled: bool) -> None:
-    client = _client()
-    if client is None or _is_normal_end(error):
-        return
     try:
-        transaction = _transaction(scope)
-        if transaction:
-            current.set_transaction(transaction)
+        client = _client()
+        if client is None or _is_normal_end(error):
+            return
+        try:
+            transaction = _transaction(scope)
+            if transaction:
+                current.set_transaction(transaction)
+        except Exception:
+            pass
+        client.capture_exception(error, mechanism={"type": "asgi", "handled": handled})
     except Exception:
         pass
-    client.capture_exception(error, mechanism={"type": "asgi", "handled": handled})
 
 
 def _is_normal_end(error: BaseException) -> bool:
@@ -260,8 +268,11 @@ def _mount_path(scope: Scope) -> str:
     routing: Any = sys.modules.get("starlette.routing")
     if routing is None:
         return ""
-    routes = getattr(scope.get("router"), "routes", None)
-    found = set(_prefixes(routes, scope["route"], "", routing.Mount))
+    try:
+        routes = getattr(scope.get("router"), "routes", None)
+        found = set(_prefixes(routes, scope["route"], "", routing.Mount))
+    except Exception:  # The attribute ``routes`` of a mounted app can be a method.
+        return ""
     path = found.pop() if len(found) == 1 else None
     return path or ""
 

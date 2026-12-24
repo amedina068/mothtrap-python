@@ -18,12 +18,13 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - The transaction of a FastAPI or Starlette route has the prefixes of its routers and mounts, for example `GET /api/v1/users/{id}`. Before, it was `GET /users/{id}`. If the prefix of a mount is not certain, the transaction has only the route of the mounted app.
 - The text rules of the scrubber also apply to `extra`, the contexts, the data of the user and of the breadcrumbs, and the local variables. Thus the password of a URL and an email address there become `[Filtered]`.
 - One exception object that the app raises again in a new request sends a new event. Before, only its first capture sent an event.
-- A `QuerySet` of Django in the event data is a text such as `[QuerySet of shop.models.Order]`, not its rows. A model is its class and its primary key, for example `[shop.models.Order 7]`, not its `str()`.
+- A `QuerySet` of Django in the event data is a text such as `[QuerySet of shop.models.Order]`, not its rows. A model is its class and its primary key, for example `[shop.models.Order 7]`, not its `str()`. If the key is not an `int` or a `uuid.UUID`, the text has only the class.
 - The README tells to add the ASGI middleware last. Before that, the SDK did not see the errors of the other middleware.
 
 ### Fixed
 
 - `new_scope()` and `isolation_scope()` raised a `ValueError` into the app when the block ended in another context. A FastAPI dependency with `yield` and an async generator do that.
+- On Python 3.11 and later, a frozen dataclass exception in `new_scope()`, in `isolation_scope()` or in a request became a `FrozenInstanceError`. The app now gets its own exception.
 - `set_user()` with a UUID, a `Decimal` or an `ObjectId` as the id removed the user from the event. The SDK now sends the text of the id. For another object, it sends no id and logs one line.
 - One value with a failing class, or an integer with more than 4,300 digits, removed the full event. The value is now the name of its type.
 - A frozen dataclass exception sent two events. An exception class with its own `__getattr__` sent no event.
