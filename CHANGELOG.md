@@ -4,6 +4,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
 ### Added
 
 - The child processes of `multiprocessing` and of `ProcessPoolExecutor` send their queued events before they end. The SDK also captures the exception that ends a `Process`, with the mechanism `multiprocessing`. Before, these events were lost.
