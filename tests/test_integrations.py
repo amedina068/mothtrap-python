@@ -7,6 +7,7 @@ import dataclasses
 import io
 import json
 import logging
+import logging.config
 import subprocess
 import sys
 import threading
@@ -937,3 +938,48 @@ def test_flask_captures_with_the_rule(sdk: mothtrap.MemoryTransport) -> None:
     active = mothtrap.get_client()
     assert active is not None
     assert "flask" in active.sdk()["integrations"]
+
+
+@pytest.mark.parametrize("name", ["WARNING", "warning", "30", 30])
+def test_a_level_can_be_a_name(memory: mothtrap.MemoryTransport, name: Any) -> None:
+    """A log configuration in YAML or JSON has only names."""
+    mothtrap.init(transport=memory, register_error_handlers=False, logging_breadcrumb_level=None)
+    log = logging.getLogger("tests.names")
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {
+                "mothtrap": {
+                    "class": "mothtrap.integrations.logging.MothtrapHandler",
+                    "breadcrumb_level": "INFO",
+                    "event_level": name,
+                }
+            },
+            "loggers": {"tests.names": {"handlers": ["mothtrap"], "level": "DEBUG"}},
+        }
+    )
+    try:
+        log.info("a crumb")
+        log.warning("an event")
+    finally:
+        log.handlers.clear()
+    (event,) = events(memory)
+    assert event["message"]["formatted"] == "an event"
+    assert [crumb["message"] for crumb in event["breadcrumbs"]] == ["a crumb"]
+
+
+def test_init_takes_a_level_name(memory: mothtrap.MemoryTransport) -> None:
+    lines: list[str] = []
+    mothtrap.init(
+        transport=memory,
+        logger=lines.append,
+        logging_event_level="ERROR",
+        logging_breadcrumb_level="LOUD",
+    )
+    logging.getLogger("tests.names").error("an event")
+    assert len(events(memory)) == 1
+    assert lines == [
+        "[mothtrap] The level 'LOUD' is not valid. Use a level of the module logging, "
+        "for example ERROR. The SDK uses INFO."
+    ]

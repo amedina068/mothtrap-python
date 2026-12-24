@@ -46,6 +46,28 @@ _BREADCRUMB = 1
 _EVENT = 2
 
 
+def _level_number(level: int | str | None, default: int) -> int | None:
+    """Reads a level name. A log configuration in YAML or JSON has only names."""
+    if level is None or isinstance(level, int):
+        return level
+    name = str(level).strip()
+    found = int(name) if name.isdecimal() else logging.getLevelName(name.upper())
+    if isinstance(found, int):
+        return found
+    from mothtrap.api import get_client
+
+    text = (
+        f"The level {cut(name, 64)!r} is not valid. Use a level of the module logging, "
+        f"for example ERROR. The SDK uses {logging.getLevelName(default)}."
+    )
+    client = get_client()
+    if client is None:
+        logging.getLogger(LOGGER_NAME).error("[mothtrap] %s", text)
+    else:
+        client.logger.error(text)
+    return default
+
+
 class MothtrapHandler(logging.Handler):
     """A ``logging`` handler that sends records to Mothtrap.
 
@@ -57,13 +79,13 @@ class MothtrapHandler(logging.Handler):
     def __init__(
         self,
         *,
-        breadcrumb_level: int | None = logging.INFO,
-        event_level: int | None = logging.ERROR,
+        breadcrumb_level: int | str | None = logging.INFO,
+        event_level: int | str | None = logging.ERROR,
     ) -> None:
-        levels = [level for level in (breadcrumb_level, event_level) if level is not None]
+        self.breadcrumb_level = _level_number(breadcrumb_level, logging.INFO)
+        self.event_level = _level_number(event_level, logging.ERROR)
+        levels = [level for level in (self.breadcrumb_level, self.event_level) if level is not None]
         super().__init__(min(levels) if levels else logging.CRITICAL + 1)
-        self.breadcrumb_level = breadcrumb_level
-        self.event_level = event_level
 
     def handle(self, record: logging.LogRecord) -> bool:
         """Calls ``emit()`` with no lock, so a thread never waits for another one."""
@@ -266,7 +288,7 @@ _wrapper.__code__ = _wrapper.__code__.replace(co_filename=logging.__file__)
 
 
 def install(
-    breadcrumb_level: int | None, event_level: int | None, task_errors: bool = False
+    breadcrumb_level: int | str | None, event_level: int | str | None, task_errors: bool = False
 ) -> bool:
     """Reads the records of all the loggers. Returns False when both levels are None."""
     global _handler, _call_handlers, _wrapped, _task_errors

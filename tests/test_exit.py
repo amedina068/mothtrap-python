@@ -21,6 +21,7 @@ from mothtrap.transport import BackgroundWorker
 
 from .conftest import ROOT, SERVER_KEY
 from .test_outage import Clock, clock, drip, html, tcp_server
+from .test_processes import mothtrap_server
 from .test_transport import SDK, FakeHttp, Recorder, accepted, error, item, transport
 
 __all__ = ["clock"]
@@ -296,3 +297,80 @@ def test_the_http_client_names_are_exports() -> None:
     names = {"HttpClient", "HttpResponse", "NetworkError", "UrllibClient"}
     assert names <= set(module.__all__)
     assert all(hasattr(module, name) for name in module.__all__)
+
+
+# A library can replace sys.excepthook after init()
+
+REPLACED = "import sys\nsys.excepthook = lambda *args: None\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "messages"),
+    [
+        (REPLACED + "raise ValueError('lost')", ["lost"]),
+        (
+            REPLACED
+            + "error = ValueError('known')\nmothtrap.capture_exception(error)\nraise error",
+            ["known"],
+        ),
+        (REPLACED + "raise KeyboardInterrupt", []),
+        (REPLACED + "raise SystemExit(1)", []),
+        # The user can call the hook of an interactive session many times.
+        (REPLACED + "sys.ps1 = '>'\nraise ValueError('typed')", []),
+        # A test runner keeps the last failure there, and does not replace the hook.
+        ("import sys\nsys.last_value = sys.last_exc = ValueError('a test')", []),
+        (
+            "import sys\nbefore = sys.excepthook\n"
+            "sys.excepthook = lambda *args: before(*args)\nraise ValueError('chained')",
+            ["chained"],
+        ),
+    ],
+)
+def test_the_exit_captures_what_a_replaced_hook_did_not(body: str, messages: list[str]) -> None:
+    with mothtrap_server() as (url, found):
+        script = f"import mothtrap\nmothtrap.init({url!r}, {SERVER_KEY!r})\n{body}\n"
+        subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=60, cwd=ROOT)
+    assert [event["exceptions"][0]["message"] for event in found] == messages
+    for event in found:
+        handled = event["exceptions"][0]["mechanism"]["handled"]
+        assert handled is (messages == ["known"])
+
+
+def test_no_thread_for_the_sdk_is_not_silent(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    recorder = Recorder()
+    sender = transport(FakeHttp(accepted()), recorder)
+    worker = BackgroundWorker(sender, lambda: SDK, recorder.logger(), state=sender.state)
+    assert worker.flush(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        assert not worker.submit(item(1), 10)
+        assert not worker.submit(item(2), 10)
+        assert not worker.flush(1)
+    assert recorder.errors == [
+        "[mothtrap] The SDK cannot start its thread, so it sends no events. "
+        "The cause is: can't start new thread."
+    ]
+    # The next event starts the thread.
+    assert worker.submit(item(3), 10)
+    assert worker.flush(5)
+
+
+def test_close_tells_that_no_thread_could_start() -> None:
+    body = """
+import threading
+def refuse(thread): raise RuntimeError("can't start new thread")
+threading.Thread.start = refuse
+mothtrap.capture_message("a")
+print(mothtrap.flush(1), mothtrap.close(1))
+"""
+    script = f"import mothtrap\nmothtrap.init('http://127.0.0.1:1', {SERVER_KEY!r})\n{body}"
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, cwd=ROOT
+    )
+    assert result.stdout == "False False\n"
+    lines = result.stderr.splitlines()
+    assert len(lines) == 2
+    assert lines[1].startswith(f"{STOPPED}1 event to 127.0.0.1. The cause is that the SDK cannot")

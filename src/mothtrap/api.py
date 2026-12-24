@@ -96,8 +96,8 @@ def init(
     outage_pause: float = OUTAGE_PAUSE_SECONDS,
     shutdown_timeout: float = 2.0,
     register_error_handlers: bool = True,
-    logging_breadcrumb_level: int | None = logging.INFO,
-    logging_event_level: int | None = None,
+    logging_breadcrumb_level: int | str | None = logging.INFO,
+    logging_event_level: int | str | None = None,
     asyncio_task_errors: bool = True,
     debug: bool | str | None = None,
     logger: Callable[[str], None] | None = None,
@@ -252,6 +252,9 @@ def _finish(close: bool) -> None:
     deadline = time.monotonic() + newest.options.shutdown_timeout
     if client is not None:
         if close:
+            from mothtrap.integrations import excepthook
+
+            excepthook.capture_last()
             client.close()
         else:
             client.finish_child()
