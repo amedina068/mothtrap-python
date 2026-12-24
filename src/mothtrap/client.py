@@ -86,7 +86,7 @@ class Client:
         self.rules = Rules(options, self.logger)
         self._tags = self._read_tags(options.tags)
         self.events = EventFactory(options)
-        self.scrubber = Scrubber(options.scrub_fields)
+        self.scrubber = Scrubber(options.scrub_fields, options.scrub_allow)
         self._integrations: list[str] = list(options.integrations)
         self._processors: list[EventProcessor] = []
         self._last_event_id: str | None = None
@@ -765,10 +765,7 @@ class Client:
         tags = event.get("tags")
         if isinstance(tags, dict):
             event["tags"] = {
-                key: FILTERED
-                if scrubber.is_sensitive(str(key))
-                else (scrubber.scrub_text(value) if isinstance(value, str) else value)
-                for key, value in tags.items()
+                key: scrubber.scrub_item(str(key), value) for key, value in tags.items()
             }
         if isinstance(event.get("transaction"), str):
             event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))

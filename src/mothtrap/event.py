@@ -88,7 +88,9 @@ class EventFactory:
     def __init__(self, options: Options) -> None:
         self.options = options
         self.stacktrace = StacktraceBuilder(options)
-        self._scrubber = Scrubber(options.scrub_fields) if options.scrub else None
+        self._scrubber = (
+            Scrubber(options.scrub_fields, options.scrub_allow) if options.scrub else None
+        )
         self._contexts = {
             "runtime": {
                 "name": platform.python_implementation(),

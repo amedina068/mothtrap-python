@@ -82,6 +82,7 @@ class Options:
     request_headers: tuple[str, ...] = ()
     scrub: bool = True
     scrub_fields: tuple[str, ...] = ()
+    scrub_allow: tuple[str, ...] = ()
     timeout: float = 5.0
     max_retries: int = 3
     max_retry_wait: float = 10.0
@@ -171,6 +172,7 @@ def build_options(**values: Any) -> Options:
         in_app_exclude=_strings(values.get("in_app_exclude")),
         request_headers=_strings(values.get("request_headers")),
         scrub_fields=_strings(values.get("scrub_fields")),
+        scrub_allow=_strings(values.get("scrub_allow")),
         integrations=_strings(values.get("integrations")),
         deprecated_env=tuple(deprecated),
     )

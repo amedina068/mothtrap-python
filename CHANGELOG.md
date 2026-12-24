@@ -9,6 +9,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - The options `ignore_messages`, `ignore_transactions` and `ignore_loggers` drop the events that match a text or a compiled pattern. An ignored logger also gives no breadcrumbs.
 - The option `min_level`: the lowest level of the events that go out.
 - The option `tags`: the tags of all the events. A new request or task keeps them.
+- The option `scrub_allow`: key names that the scrubber does not filter. The rules for the values, for example for a card number or a token with a known form, still apply. `scrub_fields` wins over it.
+- The scrubber removes a private key in the PEM form from free text.
 - The environment variables `MOTHTRAP_ENABLED` and `MOTHTRAP_DEBUG`. An argument of `init()` wins over them.
 - With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
 - An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
@@ -16,6 +18,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 ### Changed
 
 - The ignore rules apply before `sample_rate`.
+- The scrubber keeps the values of usual keys: `author`, `author_id`, `authors`, `token_count`, `session_minutes`, `country[code]`, `error.code`, `sort[key]`, `cache.key` and similar keys. Before, they became `[Filtered]`.
+- The scrubber filters more keys, as the PHP SDK does: `access_code`, `security_code`, `verification_code`, `recovery_code`, `passphrase`, `credential`, `encryption_key`, `license_key`, `clave`, `contraseña`, and keys that end with `pass` or `cvc`, for example `db_pass`. It also reads the words of `dbPass` and `cardNumber`.
 
 ## [0.3.0] - 2026-12-24
 

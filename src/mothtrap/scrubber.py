@@ -4,12 +4,13 @@ The key rules are the default PII rules of the Mothtrap server
 (docs/event-model.md, "PII rules"), so the SDK and the server agree. The
 rules are the same as the rules of mothtrap-php:
 
-- The value of a sensitive key becomes [Filtered]. The key stays.
+- The value of a sensitive key becomes [Filtered]. The key stays. The option
+  scrub_fields adds words, and scrub_allow gives keys that these rules do not filter.
 - A card number that passes the Luhn check becomes [Filtered].
 - A sensitive query parameter in a URL becomes key=[Filtered].
 - Value patterns in free text: an email address, a bearer token, a JSON Web
-  Token, a Mothtrap key, a bcrypt or Argon2 hash, the password of a URL, and
-  key=value with a sensitive key.
+  Token, a Mothtrap key, a private key, a bcrypt or Argon2 hash, the password of
+  a URL, and key=value with a sensitive key.
 - The API keys of common services that have a fixed prefix. Only this SDK has
   this rule.
 - A part of a URL path that looks like a token.
@@ -59,15 +60,67 @@ DEFAULT_WORDS = (
 )
 
 # More words of the SDK. A key that contains one of them is sensitive.
-SDK_WORDS = ("signature", "jwt", "bearer", "sessid", "dsn")
+SDK_WORDS = (
+    "signature",
+    "jwt",
+    "bearer",
+    "sessid",
+    "dsn",
+    "passphrase",
+    "credential",
+    "encryption_key",
+    "license_key",
+    "recovery_code",
+    "access_code",
+    "security_code",
+    "verification_code",
+    "contrase",
+)
+
+# Usual words that contain a word of the rules: "author", but not "authorize", and a
+# number of tokens or of session minutes. The other parts of the key still obey the
+# rules, for example "author_token".
+_NORMAL_WORDS = re.compile(
+    r"author(?!i[sz](?:e|at|ing))(?:s|ed|ing|ity|ship)?"
+    r"|(?:token|session)s?_?(?:count|limit|lifetime|minutes|seconds)(?=\]|\Z)"
+)
 
 # Short words. They match only a whole part of the key. The parts are split
 # at "_", ".", "[" and "]". So "otp_code" matches and "footprint" does not.
 PART_WORDS = frozenset(("sig", "otp", "pin", "sid"))
 
+# Short words that match only the last part. So "db_pass" matches and "pass_rate"
+# does not. "boarding_pass" does not match.
+LAST_PART_WORDS = frozenset(("pass", "dbpass", "cvc"))
+
 # Very common words. They match only the whole key or its last part after
 # "." or "[". So "user[code]" matches and "status_code" does not.
-KEY_WORDS = frozenset(("code", "key"))
+KEY_WORDS = frozenset(("code", "key", "clave"))
+
+# With one of these words before it, a word of KEY_WORDS is not sensitive, for example
+# "country[code]", "sort.key", and "code" inside "errors".
+_NORMAL_PARENTS = {
+    "code": frozenset(
+        (
+            "country",
+            "countries",
+            "currency",
+            "currencies",
+            "postal",
+            "zip",
+            "error",
+            "errors",
+            "status",
+            "exception",
+        )
+    ),
+    "key": frozenset(("sort", "cache")),
+}
+
+# What the scrubber does with the value of a key. SPARED is a key that has a word of the
+# rules, but that is a usual word or a name of scrub_allow. The rules for the values
+# apply to it in all cases.
+NORMAL, SENSITIVE, SPARED = range(3)
 
 _VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # A Mothtrap key: mts_ and mtp_, or rbs_ and rbp_ from before the rename.
@@ -140,67 +193,127 @@ _KEY_VALUE = re.compile(
     r"""(?:(\s*[=:]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(=)([^\s&,;'"()<>{}\[\]]+))"""
 )
 
+# The end of the key can be missing, because the text was cut.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+    r".*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)",
+    re.DOTALL,
+)
+_BEARER = re.compile(r"\s*bearer\s+\S", re.IGNORECASE)
+
 _CARD = re.compile(r"[0-9](?:[ -]?[0-9]){12,18}")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_LAST_WORD = re.compile(r"[a-z]+\Z")
 
 
 def normalize_key(key: str) -> str:
     return key.lower().replace("-", "_").replace(" ", "_")
 
 
+def _split_key(key: str) -> str:
+    """The words of "dbPass" and of "DBPass" are "db_pass"."""
+    return normalize_key(_CAMEL.sub("_", key))
+
+
+def squash_key(key: str) -> str:
+    """The name with no upper case, no "-" and no "_"."""
+    return normalize_key(key).replace("_", "")
+
+
+def _is_normal_in(parent: str, name: str) -> bool:
+    """True for "code" in "paymentError", for example."""
+    words = _NORMAL_PARENTS.get(name)
+    last = _LAST_WORD.search(_split_key(parent)) if words else None
+    return words is not None and last is not None and last.group() in words
+
+
 class Scrubber:
     """Applies the key rules and the text rules of the module docstring."""
 
-    def __init__(self, extra_words: Iterable[str] = ()) -> None:
-        extra = (normalize_key(word) for word in extra_words if word)
-        self._words = tuple(dict.fromkeys([*DEFAULT_WORDS, *SDK_WORDS, *extra]))
+    def __init__(self, extra_words: Iterable[str] = (), allow: Iterable[str] = ()) -> None:
+        self._extra = tuple(dict.fromkeys(normalize_key(word) for word in extra_words if word))
+        self._allowed = frozenset(squash_key(name) for name in allow)
+        # An app has the same keys in many events.
+        self._rule = functools.lru_cache(maxsize=2048)(self._find_rule)
         # The frames of one app have the same source lines in many events.
         self.scrub_line = functools.lru_cache(maxsize=4096)(self.scrub_text)
 
-    def is_sensitive(self, key: str) -> bool:
-        normal = normalize_key(key)
-        if any(word in normal for word in self._words):
-            return True
-        parts = [part for part in _KEY_PARTS.split(normal) if part]
-        if not parts:
-            return False
-        if PART_WORDS.intersection(parts):
-            return True
-        last = [part for part in _LAST_PARTS.split(normal) if part]
-        return bool(last) and last[-1] in KEY_WORDS
+    def is_sensitive(self, key: str, parent: str = "") -> bool:
+        """True when the value must not go out. ``parent`` is the key of the outer dict."""
+        return self.rule(key, parent) == SENSITIVE
 
-    def scrub(self, value: Any) -> Any:
+    def rule(self, key: str, parent: str = "") -> int:
+        found = self._rule(key)
+        if (
+            found == SENSITIVE
+            and parent
+            and key.lower() in _NORMAL_PARENTS
+            and _is_normal_in(parent, key.lower())
+            and not self._is_extra(key)
+        ):
+            return SPARED
+        return found
+
+    def _is_extra(self, key: str) -> bool:
+        forms = (normalize_key(key), _split_key(key))
+        return any(word in form for word in self._extra for form in forms)
+
+    def _find_rule(self, key: str) -> int:
+        if self._is_extra(key):
+            return SENSITIVE
+        normal, split = normalize_key(key), _split_key(key)
+        if not _has_sensitive_word(normal, split):
+            return NORMAL
+        if squash_key(key) in self._allowed:
+            return SPARED
+        normal, split = _NORMAL_WORDS.sub("*", normal), _NORMAL_WORDS.sub("*", split)
+        return SENSITIVE if _has_sensitive_word(normal, split, spare=True) else SPARED
+
+    def scrub_item(self, key: Any, item: Any, parent: str = "", deep: bool = True) -> Any:
+        """The value of a key. ``deep`` applies the text rules to the value of a normal key."""
+        rule = self.rule(key, parent) if isinstance(key, str) else NORMAL
+        if rule == SENSITIVE:
+            return FILTERED
+        name = key if isinstance(key, str) else parent
+        if rule == SPARED:
+            return self._scrub_spared(item, name)
+        return self.scrub_deep(item, name) if deep else self.scrub(item, name)
+
+    def _scrub_spared(self, item: Any, name: str) -> Any:
+        """The value of a key that looks like a secret, but is not one."""
+        if isinstance(item, str) and _BEARER.match(item):
+            return f"Bearer {FILTERED}"
+        if type(item) is int:
+            return FILTERED if _luhn(str(item)) else item
+        if isinstance(item, list):
+            return [self._scrub_spared(value, name) for value in item]
+        return self.scrub_deep(item, name)
+
+    def scrub(self, value: Any, parent: str = "") -> Any:
         """Applies the key rules at all depths, and the card rule to strings."""
         if isinstance(value, str):
             return self.scrub_card_numbers(value)
         if isinstance(value, dict):
             return {
-                key: FILTERED
-                if isinstance(key, str) and self.is_sensitive(key)
-                else self.scrub(item)
-                for key, item in value.items()
+                key: self.scrub_item(key, item, parent, deep=False) for key, item in value.items()
             }
         if isinstance(value, list):
-            return [self.scrub(item) for item in value]
+            return [self.scrub(item, parent) for item in value]
         return value
 
-    def scrub_deep(self, value: Any) -> Any:
+    def scrub_deep(self, value: Any, parent: str = "") -> Any:
         """Applies the key rules to the keys and the text rules to the strings."""
         if isinstance(value, str):
             return self.scrub_text(value)
         if isinstance(value, dict):
-            return {
-                key: FILTERED
-                if isinstance(key, str) and self.is_sensitive(key)
-                else self.scrub_deep(item)
-                for key, item in value.items()
-            }
+            return {key: self.scrub_item(key, item, parent) for key, item in value.items()}
         if isinstance(value, list):
-            return [self.scrub_deep(item) for item in value]
+            return [self.scrub_deep(item, parent) for item in value]
         return value
 
     def scrub_text(self, text: str) -> str:
@@ -294,6 +407,8 @@ class Scrubber:
         return _CARD.sub(_card_replacement, text)
 
     def _scrub_values(self, text: str) -> str:
+        if "PRIVATE KEY" in text:
+            text = _PRIVATE_KEY.sub(FILTERED, text)
         if any(mark in text for mark in _API_KEY_MARKS):
             text = _API_KEY.sub(FILTERED, text)
         lower = text.lower()
@@ -322,6 +437,23 @@ class Scrubber:
             return quote + key + quote + "=" + FILTERED
         value_quote = (match.group(4) or "")[:1]
         return quote + key + quote + separator + value_quote + FILTERED + value_quote
+
+
+def _has_sensitive_word(normal: str, split: str, spare: bool = False) -> bool:
+    """The default key rules. With ``spare``, some words are usual after another word."""
+    if any(word in normal or word in split for word in (*DEFAULT_WORDS, *SDK_WORDS)):
+        return True
+    parts = [part for part in _KEY_PARTS.split(split) if part]
+    if not parts:
+        return False
+    if PART_WORDS.intersection(parts):
+        return True
+    if parts[-1] in LAST_PART_WORDS and not (spare and parts[-2:] == ["boarding", "pass"]):
+        return True
+    names = [part for part in _LAST_PARTS.split(split) if part]
+    if names[-1] not in KEY_WORDS:
+        return False
+    return not (spare and len(names) > 1 and _is_normal_in(names[-2], names[-1]))
 
 
 def _filter_url_passwords(text: str) -> str:
