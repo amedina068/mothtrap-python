@@ -72,6 +72,7 @@ class Options:
     send_user_email: bool = False
     send_user_name: bool = False
     send_user_ip: bool = False
+    send_exception_properties: bool = False
     in_app_include: tuple[str, ...] = ()
     in_app_exclude: tuple[str, ...] = ()
     project_root: str | None = None

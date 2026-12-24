@@ -12,12 +12,20 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - The option `scrub_allow`: key names that the scrubber does not filter. The rules for the values, for example for a card number or a token with a known form, still apply. `scrub_fields` wins over it.
 - The scrubber removes a private key in the PEM form from free text.
 - The environment variables `MOTHTRAP_ENABLED` and `MOTHTRAP_DEBUG`. An argument of `init()` wins over them.
+- The context `exception` has the small fields of an exception: `code`, `errno`, `syscall`, `status`, `statusCode`, `status_code`, `sqlstate` and `pgcode`. It takes numbers, booleans and texts of 64 characters or less, and it runs no code of your class.
+- The option `send_exception_properties` adds the other fields of an exception to this context. It is off by default. It never sends `config`, `request`, `response` and `headers`.
+- The notes of an exception (`add_note()`) go out in `extra.notes`.
+- The values in `extra=` of a log call go out in `extra` of the event.
+- The text of a log record with an exception goes out in `extra.log_message`.
+- `before_send` gets the log record of an event in `hint["log_record"]`.
 - With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
 - An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
 
 ### Changed
 
 - The ignore rules apply before `sample_rate`.
+- A field of the user that the protocol does not know, for example `plan`, goes out in `user.data`. Before, the SDK removed it.
+- An email address, a name and an IP address in `user.data` need `send_user_email`, `send_user_name` and `send_user_ip`. Before, a name and an IP address there always went out.
 - The scrubber keeps the values of usual keys: `author`, `author_id`, `authors`, `token_count`, `session_minutes`, `country[code]`, `error.code`, `sort[key]`, `cache.key` and similar keys. Before, they became `[Filtered]`.
 - The scrubber filters more keys, as the PHP SDK does: `access_code`, `security_code`, `verification_code`, `recovery_code`, `passphrase`, `credential`, `encryption_key`, `license_key`, `clave`, `contraseña`, and keys that end with `pass` or `cvc`, for example `db_pass`. It also reads the words of `dbPass` and `cardNumber`.
 

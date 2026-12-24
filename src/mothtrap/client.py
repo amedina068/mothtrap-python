@@ -15,6 +15,15 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any
 
+from mothtrap._app_data import (
+    CAPTURED_MARKER,
+    SAFE_FIELDS,
+    attributes,
+    custom_user_fields,
+    exception_fields,
+    exception_notes,
+    record_extra,
+)
 from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
 from mothtrap._request import RequestInfo, trace_from
 from mothtrap._rules import Rules
@@ -22,6 +31,7 @@ from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
 from mothtrap.event import (
     EventFactory,
     exception_message,
+    exception_tree,
     format_time,
     interpolate,
     normalize_level,
@@ -54,10 +64,19 @@ MAX_EVENT_BYTES = 1024 * 1024
 MAX_CAUSES = 50
 # The types of a user id, in addition to str and int.
 _ID_TYPES = (uuid.UUID, decimal.Decimal)
-CAPTURED_MARKER = "__mothtrap_captured__"
 BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
 
 _NO_BUDGET = nullcontext()
+
+# The fields of the user in the protocol, and the option that each one needs.
+_USER_FIELDS = {
+    "id": "",
+    "email": "send_user_email",
+    "username": "send_user_name",
+    "name": "send_user_name",
+    "ip_address": "send_user_ip",
+    "data": "",
+}
 
 Event = dict[str, Any]
 Hint = dict[str, Any]
@@ -168,7 +187,14 @@ class Client:
                 return self._refusal(name, texts, error=found, record=record)
 
             return self._capture(
-                refusal, self._exception_event, error, level, mechanism, fields, marked=error
+                refusal,
+                self._exception_event,
+                error,
+                level,
+                mechanism,
+                fields,
+                record,
+                marked=error,
             )
         except Exception as failure:
             # Near the recursion limit, also the logger can fail.
@@ -231,7 +257,7 @@ class Client:
 
         try:
             return self._capture(
-                refusal, self._message_event, message, level, params, formatted, fields
+                refusal, self._message_event, message, level, params, formatted, fields, record
             )
         except Exception as failure:
             try:
@@ -302,7 +328,7 @@ class Client:
                     self.logger.lost(cause)
                     return None
                 if marked is not None:
-                    _attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
+                    attributes(marked)[CAPTURED_MARKER] = _Mark(next(sequence))
                 rate = self.options.sample_rate
                 if rate < 1.0 and random.random() >= rate:
                     self.logger.lost("the option sample_rate")
@@ -319,7 +345,7 @@ class Client:
                         prepared = self._prepare(*build(*args))
                 finally:
                     if prepared is None and marked is not None:
-                        _attributes(marked).pop(CAPTURED_MARKER, None)
+                        attributes(marked).pop(CAPTURED_MARKER, None)
             if prepared is None:
                 return None
             data, size = prepared
@@ -337,14 +363,22 @@ class Client:
         level: str | int | None,
         mechanism: Mapping[str, Any] | None,
         fields: Fields | None,
+        record: logging.LogRecord | None,
     ) -> tuple[Event, Hint]:
         more = _read_fields(fields)
         found = dict(mechanism or {})
         found.setdefault("type", "generic")
         found.setdefault("handled", True)
         event = self.events.from_exception(error, found, normalize_level(level, "error"))
+        properties = exception_fields(error, self.options.send_exception_properties)
+        if properties:
+            event["contexts"]["exception"] = properties
         event.update(more)
-        return event, {"exception": error}
+        self._add_extra(event, record, error)
+        hint: Hint = {"exception": error}
+        if record is not None:
+            hint["log_record"] = record
+        return event, hint
 
     def _message_event(
         self,
@@ -353,12 +387,39 @@ class Client:
         params: Mapping[str, Any] | Sequence[Any] | None,
         formatted: str | None,
         fields: Fields | None,
+        record: logging.LogRecord | None,
     ) -> tuple[Event, Hint]:
         more = _read_fields(fields)
         text = message if isinstance(message, str) else safe_str(message, MAX_EVENT_BYTES)
         event = self.events.from_message(text, normalize_level(level, "info"), params, formatted)
         event.update(more)
-        return event, {}
+        self._add_extra(event, record)
+        return event, {} if record is None else {"log_record": record}
+
+    def _add_extra(
+        self,
+        event: Event,
+        record: logging.LogRecord | None,
+        error: BaseException | None = None,
+    ) -> None:
+        """Adds the values of ``extra=`` of the log call, its text, and the exception notes.
+
+        The value of the app with the same name stays.
+        """
+        extra = {} if record is None else record_extra(record)
+        notes: list[str] = []
+        if error is not None:
+            notes = exception_notes(link[0] for link in exception_tree(error))
+        found: dict[str, Any] = {}
+        if notes or (record is not None and error is not None):
+            taken = {*get_global_scope().extra, *read_scope().extra, *extra}
+            if record is not None:
+                name = "record_message" if "log_message" in taken else "log_message"
+                found[name] = in_budget(record_text, record)
+            if notes:
+                found["exception_notes" if "notes" in taken else "notes"] = notes
+        if found or extra:
+            event["extra"] = {**found, **extra}
 
     def add_breadcrumb(
         self,
@@ -679,8 +740,14 @@ class Client:
                 out["name"] = cut(user["name"], 256)
         if options.send_user_ip and isinstance(user.get("ip_address"), str):
             out["ip_address"] = cut(user["ip_address"], 45)
-        if isinstance(user.get("data"), dict):
-            out["data"] = user["data"]
+        data, removed = custom_user_fields(user, _USER_FIELDS, options)
+        if data:
+            out["data"] = data
+        for name, option in _USER_FIELDS.items():
+            if option and isinstance(user.get(name), str) and not getattr(options, option):
+                removed.add(option)
+        for option in sorted(removed):
+            self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
         if out:
             event["user"] = out
         else:
@@ -762,6 +829,15 @@ class Client:
         for name in ("extra", "contexts"):
             if name in event:
                 event[name] = scrubber.scrub_deep(event[name])
+        contexts = event.get("contexts")
+        if isinstance(contexts, dict) and isinstance(contexts.get("exception"), dict):
+            # A login code can be in the field "code" of an exception.
+            contexts["exception"] = {
+                key: scrubber.scrub_path(value)
+                if key in SAFE_FIELDS and isinstance(value, str)
+                else value
+                for key, value in contexts["exception"].items()
+            }
         tags = event.get("tags")
         if isinstance(tags, dict):
             event["tags"] = {
@@ -945,23 +1021,13 @@ class Client:
         )
 
 
-def _attributes(error: BaseException) -> dict[str, Any]:
-    """The ``__dict__`` of an exception, with no code of its class.
-
-    ``getattr()`` calls a ``__getattr__`` of the app, which can raise or have a value for
-    each name. ``setattr()`` fails for a frozen dataclass.
-    """
-    found: dict[str, Any] = object.__getattribute__(error, "__dict__")
-    return found
-
-
 def _mark_of(error: BaseException) -> _Mark | None:
     """The mark, or None when a new request started after the capture.
 
     An app can raise one exception object again in each request, for example from a
     connection pool.
     """
-    mark = _attributes(error).get(CAPTURED_MARKER)
+    mark = attributes(error).get(CAPTURED_MARKER)
     return mark if isinstance(mark, _Mark) and mark > read_scope().started else None
 
 
