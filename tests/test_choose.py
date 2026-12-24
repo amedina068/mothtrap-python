@@ -293,6 +293,87 @@ def test_one_pattern_needs_no_list(start: Any, memory: mothtrap.MemoryTransport)
     assert mothtrap.capture_message("a") is None
 
 
+@pytest.mark.parametrize("option", ["ignore_messages", "ignore_transactions", "ignore_loggers"])
+def test_bytes_are_one_wrong_value(start: Any, lines: list[str], option: str) -> None:
+    start(**{option: b"abc"})
+    [line] = lines
+    assert "bytes" in line
+
+
+@pytest.mark.parametrize("rule", ["ValueError", ValueError, "builtins.Exception"])
+def test_one_exception_needs_no_list(start: Any, lines: list[str], rule: Any) -> None:
+    start(ignore_exceptions=rule)
+    assert mothtrap.capture_exception(boom()) is None
+    assert mothtrap.capture_exception(SystemExit()) is not None
+    assert lines == []
+
+
+def test_a_wrong_exception_costs_one_line_and_the_others_stay(start: Any, lines: list[str]) -> None:
+    class Mixin:
+        pass
+
+    class Mixed(Mixin, Exception):
+        pass
+
+    wrong = [42, ValueError("secret"), (KeyError, TypeError), "", None, KeyError, Mixin]
+    start(ignore_exceptions=wrong)
+    assert len(lines) == 5
+    assert all("ignore_exceptions" in line and "secret" not in line for line in lines)
+    assert mothtrap.capture_exception(boom()) is not None
+    assert mothtrap.capture_exception(KeyError()) is None
+    assert mothtrap.capture_exception(Mixed()) is None
+
+
+@pytest.mark.parametrize("value", [42, None])
+def test_an_ignore_exceptions_that_is_not_a_list(start: Any, lines: list[str], value: Any) -> None:
+    start(ignore_exceptions=value)
+    assert mothtrap.capture_exception(boom()) is not None
+    assert len(lines) == (value is not None)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("scrub_allow", 42),
+        ("scrub_allow", [42, "boss_token"]),
+        ("scrub_allow", b"boss_token"),
+        ("min_level", ["error"]),
+        ("min_level", True),
+        ("min_level", object()),
+        ("ignore_messages", 42),
+        ("ignore_transactions", 42),
+        ("ignore_loggers", 42),
+        ("tags", 42),
+        ("tags", ["a"]),
+        ("send_exception_properties", "false"),
+        ("asyncio_task_errors", "false"),
+    ],
+)
+def test_a_new_option_with_a_wrong_type_keeps_its_default(
+    start: Any, memory: mothtrap.MemoryTransport, lines: list[str], option: str, value: Any
+) -> None:
+    client = start(**{option: value})
+    [line] = lines
+    assert option in line
+    error = ValueError("x")
+    vars(error)["field"] = "value"
+    mothtrap.capture_exception(error)
+    assert "exception" not in only_event(memory)["contexts"]
+    assert client.options.asyncio_task_errors is True
+    assert client.scrubber.is_sensitive("boss_token") is (value != [42, "boss_token"])
+
+
+def test_none_is_the_default_of_a_new_option(start: Any, lines: list[str]) -> None:
+    names = "scrub_allow min_level ignore_messages ignore_transactions ignore_loggers tags"
+    client = start(
+        **dict.fromkeys([*names.split(), "send_exception_properties", "asyncio_task_errors"])
+    )
+    assert mothtrap.capture_message("x") is not None
+    assert lines == []
+    assert client.options.asyncio_task_errors is True
+    assert client.options.send_exception_properties is False
+
+
 def test_a_rule_that_throws_ignores_nothing(
     start: Any, memory: mothtrap.MemoryTransport, lines: list[str]
 ) -> None:
@@ -376,6 +457,21 @@ def test_debug_tells_the_cause_and_no_data(
     exception()
     assert len(lines) == 1
     assert "event processor" in lines[0]
+
+
+def test_debug_tells_no_loss_for_an_exception_that_went_out(
+    start: Any, memory: mothtrap.MemoryTransport, lines: list[str], log: Any
+) -> None:
+    # The integration of a framework captures the exception, and then the framework logs it.
+    start(debug=True, ignore_loggers=["noisy"], logging_event_level=logging.ERROR)
+    error = boom()
+    mothtrap.capture_exception(error)
+    lines.clear()
+    log("noisy").error("x", exc_info=error)
+    assert lines == []
+    log("noisy").error("x", exc_info=boom())
+    assert len(lines) == 1
+    only_event(memory)
 
 
 def test_debug_tells_the_pause_the_limit_and_the_refused_key(lines: list[str]) -> None:
@@ -531,4 +627,50 @@ def test_uwsgi_with_no_threads_logs_one_line(
     assert len([line for line in lines if "enable-threads = true" in line]) == count
     lines.clear()
     mothtrap.init(transport=memory, logger=lines.append, enabled=False)
+    assert lines == []
+
+
+# Rules that no other test needed
+
+
+@pytest.mark.parametrize("option", ["ignore_messages", "ignore_transactions", "ignore_loggers"])
+def test_the_line_about_a_bad_pattern_has_no_value(
+    start: Any, lines: list[str], option: str
+) -> None:
+    start(**{option: [b"secret", re.compile(b"secret"), ["secret"]]})
+    assert len(lines) == 3
+    assert "secret" not in "".join(lines)
+
+
+def test_a_wildcard_reads_the_full_text(start: Any) -> None:
+    start(ignore_transactions=["job*end"])
+    with mothtrap.new_scope() as scope:
+        scope.set_transaction("job\nof the end")
+        assert mothtrap.capture_message("x") is None
+
+
+def test_an_exception_gets_one_chance_with_sample_rate(
+    start: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    numbers = iter([0.9, 0.1])
+    monkeypatch.setattr("mothtrap.client.random.random", lambda: next(numbers))
+    start(sample_rate=0.5)
+    error = boom()
+    assert mothtrap.capture_exception(error) is None
+    # For example, the middleware sees the exception after the log line.
+    assert mothtrap.capture_exception(error) is None
+    assert mothtrap.capture_exception(boom()) is not None
+
+
+def test_a_transaction_that_fails_costs_only_the_transaction(
+    start: Any, memory: mothtrap.MemoryTransport, lines: list[str]
+) -> None:
+    def fail() -> str:
+        raise AttributeError("route")
+
+    start(ignore_transactions=["job"])
+    with mothtrap.new_scope() as scope:
+        scope.set_transaction_factory(fail)
+        assert mothtrap.capture_message("x") is not None
+    assert "transaction" not in only_event(memory)
     assert lines == []

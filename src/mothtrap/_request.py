@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs
 
+from mothtrap import _logger
 from mothtrap.options import Options
 from mothtrap.serializer import MAX_KEYS, cut, serialize
 
@@ -104,6 +105,8 @@ def read_body(
         return None, "not_read"
     try:
         raw = read(limit + 1)
+    except _logger.time_limits:
+        raise
     except Exception:
         return None, "not_read"
     if raw is None:

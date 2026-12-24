@@ -120,13 +120,13 @@ These options of `init()` choose the events. All of them are off by default.
 
 | Option | Drops |
 |---|---|
-| `ignore_exceptions` | The exceptions of these classes and of their subclasses. An entry is a class or a class name, for example `"myapp.errors.Expected"`. |
+| `ignore_exceptions` | The exceptions of these classes and of their subclasses. An entry is a class or a class name, for example `"myapp.errors.Expected"`. One entry needs no list. |
 | `ignore_messages` | The events with one of these texts in the message, also in the message of an exception. |
 | `ignore_transactions` | The events of these transactions, for example `"GET /health"`. `*` is a wildcard. |
 | `ignore_loggers` | The events and the breadcrumbs of these loggers and of their children. `*` is a wildcard. |
 | `min_level` | The events below this level: `debug`, `info`, `warning`, `error` or `fatal`. It only removes events. `logging_event_level` decides first which log lines are events. |
 
-A pattern can also be a compiled `re.Pattern`. The rules apply to each capture, also to `capture_exception()`. An ignored event costs almost nothing. For a rule of your own, use `before_send`. With `debug=True`, the SDK logs why an event did not go out.
+A pattern can also be a compiled `re.Pattern`. The rules apply to each capture, also to `capture_exception()`. An ignored event costs almost nothing. For a rule of your own, use `before_send`. With `debug=True`, the SDK logs why an event did not go out. It writes no line for a log record that is only a breadcrumb: a record below `logging_event_level`, or each record when this option is not set.
 
 ```python
 import logging
@@ -177,6 +177,9 @@ The scope holds the user, the tags, the contexts, the extra data, the fingerprin
 For a job in a worker, use `isolation_scope()`:
 
 ```python
+import mothtrap
+
+
 def run_job(job):
     with mothtrap.isolation_scope():
         mothtrap.set_context("job", {"name": job.name, "attempts": job.attempts})
@@ -184,10 +187,12 @@ def run_job(job):
         job.run()
 ```
 
-A new thread starts with an empty scope. To give it the scope of the request, wrap the function with `bind_scope()`. It copies the scope at this moment, and each run changes its own copy only. It works with a plain function, not with `async def`:
+A new thread starts with an empty scope. To give it the scope of the request, wrap the function with `bind_scope()`. It copies the scope at this moment, and each run changes its own copy only. It works with a plain function, not with `async def` or a generator:
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
+
+import mothtrap
 
 with ThreadPoolExecutor() as pool:
     pool.submit(mothtrap.bind_scope(send_mail), order.id)
@@ -333,10 +338,11 @@ The integration works with Celery 5.3 and later, and with the pools prefork, thr
 
 - A failed task makes one event. The transaction is the task name, and the tag `celery_task_id` has its id. The SDK never sends the arguments of the task.
 - `Retry`, `Ignore`, `Reject` and the exceptions in `throws` make no event. A task with retries makes one event, when no retry is left.
-- Each task starts with a clean scope. It has the tags that your app set at the start of the worker.
+- Each task starts with a clean scope. It has the tags that your app set at the start of the worker, and the data that a receiver of `task_prerun` sets.
+- Call `init()` also in the main process of the worker, for example in the module of the Celery app. Only the main process knows about a hard time limit and a lost child process. An `init()` in `worker_process_init` alone gives no event for them.
+- If `on_failure()` of your task captures or logs a hard time limit, you get two events. Celery gives another exception object to each one. Remove your own capture.
 - The events of a time limit and of a lost child process have the task name as their group. Celery tells about a killed child process 10 seconds later.
 - A child process sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` at most.
-- If your app sets a tag in its own receiver of `task_prerun`, connect the receiver after `init()`.
 - A task that calls `sys.exit()` makes an event only in the pool prefork of Celery 5.7 and later. In the other cases, Celery sends no signal for it.
 
 ## Other WSGI and ASGI apps
@@ -371,9 +377,9 @@ Before version 2.0.27, uWSGI runs no threads by default, and then the SDK sends 
 | `tags` | `None` | A dict with the tags of all the events. A tag of the scope wins. |
 | `max_breadcrumbs` | `50` | The number of breadcrumbs in an event (0 to 100). |
 | `send_user_email` | `False` | Sends `user.email`. |
-| `send_user_name` | `False` | Sends `user.username` and `user.name`. |
+| `send_user_name` | `False` | Sends `user.username` and `user.name`, and custom fields such as `first_name`, `last_name`, `full_name` and `nickname`. |
 | `send_user_ip` | `False` | Sends `user.ip_address` (the client address of a request) and the header `X-Forwarded-For`. |
-| `send_exception_properties` | `False` | Sends all the fields of an exception, not only the small ones of "What the SDK sends". It never sends a request, a response or a config. |
+| `send_exception_properties` | `False` | Sends all the fields of an exception, not only the small ones of "What the SDK sends". It never sends a request, a response, a config, a `doc`, a `content` or the arguments of a call. |
 | `in_app_include`, `in_app_exclude` | `()` | Module prefixes such as `"myapp"`, or path prefixes. A frame that matches an entry gets `in_app`. An exclude entry wins. A frame that matches no entry has no `in_app`, and the server decides. |
 | `project_root` | the current folder | Frame paths are relative to this folder. |
 | `context_lines` | `5` | The source lines before and after each frame line (0 to 5). |
@@ -433,16 +439,16 @@ The SDK never follows a redirect, so the key never goes to another host.
 
 The SDK sends little personal data by default:
 
-- The email, the name and the IP address of the user need an option. This also applies to a custom field such as `first_name` or `last_login_ip`. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key. Another custom field, for example `plan`, goes out in `user.data`.
+- The email, the name and the IP address of the user need an option. This also applies to a custom field such as `first_name` or `last_login_ip`, and to the names `email`, `name`, `username`, `ip` and `ip_address` in a `user.data` that your code wrote. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key. Another custom field, for example `plan`, goes out in `user.data`.
 - `request.headers` has only the allow list. `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are never sent unless you add them by name.
 - No request body, no cookies, no environment variables and no local variables.
-- The scrubber puts `[Filtered]` in place of the value of each sensitive key (`password`, `token`, `secret`, `session`, `cookie` and more) and of each card number.
+- The scrubber puts `[Filtered]` in place of the value of each sensitive key (`password`, `token`, `secret`, `session`, `cookie` and more) and of each card number. A number that starts with 0, 1 or 20 is not a card number, because times and dates start so.
 
 The scrubber has the same rules as mothtrap-php, in addition to the default PII rules of the server:
 
 - More key words. A key that contains `signature`, `jwt`, `bearer`, `sessid`, `dsn`, `credential`, `cvc`, `passcode` or `access_code` is sensitive. `sig`, `otp`, `pin` and `sid` must be a whole part of the key, for example `otp_code`. `pass` must be the last word. `code` and `key` must be the whole key or its last part, for example `user[code]`. So `status_code` and `cache_key_count` stay. The file [`tests/keys.json`](https://github.com/amedina068/mothtrap-python/blob/main/tests/keys.json) has more examples.
 - Usual keys stay, for example `author`, `token_count`, `session_minutes`, `error.code` and `sort[key]`.
-- Value patterns for free text. These values become `[Filtered]`: an email address, a `Bearer` token, a JSON Web Token, a Mothtrap key (`mts_`, `mtp_`, `rbs_` or `rbp_`), a bcrypt or Argon2 hash, the password in `scheme://user:password@host`, and the value of `key=value` or `"key": "value"` with a sensitive key.
+- Value patterns for free text. These values become `[Filtered]`: an email address, a `Bearer` token, a JSON Web Token, a Mothtrap key (`mts_`, `mtp_`, `rbs_` or `rbp_`), a bcrypt or Argon2 hash, the password in `scheme://user:password@host`, and the value of `key=value`, `"key": "value"` or `password: value1` with a sensitive key. The last form needs a value of 6 or more characters with a letter and a digit, because it is often prose. The headers `Authorization`, `Cookie`, `Set-Cookie` and `X-Api-Key` need a digit or 16 characters. A text that is JSON gets the rules for the keys and for the values.
 - The API keys of common services: Stripe (`sk_live_`, `rk_live_`, `whsec_` and the test keys), OpenAI and Anthropic (`sk-`), GitHub (`ghp_`, `github_pat_` and more), AWS (`AKIA`, `ASIA`), Slack (`xoxb-` and more), Google (`AIza`) and GitLab (`glpat-`). Only this SDK has this rule. A secret with no known form stays in the text. Remove it in `before_send`.
 - The free text is the exception messages, `message.formatted`, `message.params`, the breadcrumb messages, the tag values, the transaction, a request body that is a string, the query values and the source lines of the frames. It is also each text in `extra`, the contexts, the data of the user and of the breadcrumbs, and the local variables.
 - A placeholder with a sensitive name, for example `{password}`, gets `[Filtered]` in place of its value.
@@ -556,8 +562,8 @@ The SDK logs one line for each problem, with the prefix `[mothtrap]`, to the Pyt
 | "The send to ... failed" | Mothtrap or the network is down, or a proxy answers in place of Mothtrap. An outage pause started. | Read the cause in the line. Look at the server and at `MOTHTRAP_URL`. The SDK tries again after the pause. |
 | A Django event has no user | The app did not read `request.user` before the error. | Read `request.user.pk` in a middleware, or call `mothtrap.set_user()`. |
 | No event for `logger.exception()` | `logging_event_level` is not set. | Use `mothtrap.init(logging_event_level=logging.ERROR)`, or call `mothtrap.capture_exception()`. |
-| An event is missing | An option, the sample rate, a limit or an outage pause dropped it. | Set `debug=True`, or `MOTHTRAP_DEBUG=1`, and read the cause. |
-| No event for a failed Celery task | `init()` ran before the import of Celery. | See [Celery](#celery). |
+| An event is missing | An option, the sample rate, a limit or an outage pause dropped it, or the log record is only a breadcrumb. | Set `debug=True`, or `MOTHTRAP_DEBUG=1`, and read the cause. |
+| No event for a failed Celery task | `init()` ran before the import of Celery, or only in the child processes. | See [Celery](#celery). |
 | No breadcrumbs from `logging.info()` | The level of the logger of the app is `WARNING`, the default of the root logger. | Set the level of the logger to `INFO`, for example with `logging.basicConfig(level=logging.INFO)`. |
 | No event for an uncaught exception | Another library replaced `sys.excepthook` after `init()`. | Call `init()` after that library, or capture the exception in your code. |
 

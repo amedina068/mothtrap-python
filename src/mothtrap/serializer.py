@@ -19,6 +19,7 @@ import dataclasses
 import datetime
 import enum
 import math
+import re
 import sys
 import time
 import uuid
@@ -26,6 +27,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
+from mothtrap import _logger
 from mothtrap._marks import Marks
 
 MAX_DEPTH = 5
@@ -113,6 +115,15 @@ class CutText(str):
 CUT_MARGIN = 1024
 
 
+# The message of MaxRetriesExceededError of Celery has the arguments of the task.
+_TASK_ARGUMENTS = re.compile(r"(Can't retry [^\[]{1,300}\[[^\]]{0,300}\]) args:.*", re.DOTALL)
+
+
+def without_arguments(text: str) -> str:
+    """The text with no arguments of a Celery task. The name and the id of the task stay."""
+    return _TASK_ARGUMENTS.sub(r"\1", text) if "Can't retry " in text else text
+
+
 def cut(text: str, max_length: int) -> str:
     """Cuts a string to a number of characters, with "..." at the end."""
     if len(text) <= max_length:
@@ -139,7 +150,9 @@ def type_name_of(cls: type) -> str:
 def safe_repr(value: object, max_length: int = MAX_STRING) -> str:
     """The repr() of a value. A repr() that fails gives the type name."""
     try:
-        return cut(repr(value), max_length)
+        return cut(without_arguments(repr(value)), max_length)
+    except _logger.time_limits:
+        raise
     except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
@@ -147,7 +160,9 @@ def safe_repr(value: object, max_length: int = MAX_STRING) -> str:
 def safe_str(value: object, max_length: int = MAX_STRING) -> str:
     """The str() of a value. A str() that fails gives the type name."""
     try:
-        return cut(str(value), max_length)
+        return cut(without_arguments(str(value)), max_length)
+    except _logger.time_limits:
+        raise
     except (Exception, SystemExit):
         return f"[{type_name(value)}]"
 
@@ -180,6 +195,8 @@ class _Serializer:
         """The JSON value. A value that fails gives its type name, and the others stay."""
         try:
             return self._value(value, depth)
+        except _logger.time_limits:
+            raise
         except Exception:
             return f"[{type_name(value)}]"
 
@@ -263,6 +280,8 @@ class _Serializer:
                     out[TRUNCATED] = TRUNCATED
                 else:
                     out[cut(name, 200)] = self.value(item, depth + 1)
+        except _logger.time_limits:
+            raise
         except Exception:
             out["..."] = TRUNCATED
         return out
@@ -282,6 +301,8 @@ class _Serializer:
             if name is not None:
                 return name
             return self.budget.call(str, key)
+        except _logger.time_limits:
+            raise
         except (Exception, SystemExit):
             return None
 
@@ -294,6 +315,8 @@ class _Serializer:
                     out.append(f"[{total - count} more items]")
                     break
                 out.append(self.value(item, depth + 1))
+        except _logger.time_limits:
+            raise
         except Exception:
             out.append(TRUNCATED)
         return out

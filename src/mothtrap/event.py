@@ -11,9 +11,10 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from mothtrap import _logger
 from mothtrap.options import Options
 from mothtrap.scrubber import FILTERED, Scrubber
-from mothtrap.serializer import cut, safe_str, serialize
+from mothtrap.serializer import cut, safe_str, serialize, without_arguments
 from mothtrap.stacktrace import StacktraceBuilder
 
 MAX_EXCEPTIONS = 10
@@ -261,7 +262,9 @@ def exception_message(error: BaseException) -> str:
     try:
         if isinstance(error, KeyError) and len(error.args) == 1:
             return repr(error.args[0])
-        return str(error)
+        return without_arguments(str(error))
+    except _logger.time_limits:
+        raise
     except Exception:
         return "<the message of the exception failed to convert to text>"
 
@@ -269,6 +272,8 @@ def exception_message(error: BaseException) -> str:
 def record_text(record: logging.LogRecord) -> str:
     """The text of a log record with its arguments."""
     try:
-        return record.getMessage()
+        return without_arguments(record.getMessage())
+    except _logger.time_limits:
+        raise
     except Exception:
         return safe_str(record.msg)

@@ -41,6 +41,7 @@ class Rules:
             "ignore_transactions", options.ignore_transactions, _wildcard
         )
         self.loggers = self._tests("ignore_loggers", options.ignore_loggers, _with_children)
+        self.exceptions = self._classes(options.ignore_exceptions)
         self._min_rank = self._rank(options.min_level)
         self.is_active = bool(
             self.messages or self.transactions or self.loggers or self._min_rank is not None
@@ -77,10 +78,25 @@ class Rules:
                 )
         return tuple(tests)
 
+    def _classes(self, values: Iterable[Any]) -> tuple[type | str, ...]:
+        """The classes and the names of ``ignore_exceptions``. A class can be a mixin."""
+        found: list[type | str] = []
+        for value in values:
+            if isinstance(value, type) or (isinstance(value, str) and value.strip()):
+                found.append(value)
+            else:
+                self._logger.error(
+                    f"The option ignore_exceptions has a value that is not valid. Its type is "
+                    f"{type(value).__name__}. Use a class or the name of a class. The SDK "
+                    "ignores this value.",
+                    repeat=True,
+                )
+        return tuple(found)
+
     def _rank(self, level: str | int | None) -> int | None:
         if level is None:
             return None
-        name = normalize_level(level, "")
+        name = "" if isinstance(level, bool) else normalize_level(level, "")
         if name not in _RANKS:
             self._logger.error(
                 "The option min_level is not valid. Use debug, info, warning, error or fatal. "

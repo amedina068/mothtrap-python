@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import mothtrap
+from mothtrap._app_data import _option_of
 from mothtrap.scrubber import FILTERED
 
 from .conftest import events, only_event
@@ -399,12 +400,37 @@ def test_the_contact_data_of_the_user_is_filtered(memory: mothtrap.MemoryTranspo
     }
 
 
-def test_the_data_that_the_app_wrote_itself_stays(memory: mothtrap.MemoryTransport) -> None:
-    start(memory)
-    data = {"name": "Ana", "phone": "5512345678", "plan": "pro"}
-    mothtrap.set_user({"id": 7, "data": data})
+@pytest.mark.parametrize("scrub", [True, False])
+def test_the_names_of_the_protocol_in_user_data_obey_their_options(
+    memory: mothtrap.MemoryTransport, scrub: bool
+) -> None:
+    lines: list[str] = []
+    private = {
+        "Email": "ana@example.com",
+        "name": "Ana",
+        "user_name": "ana",
+        "ip": "10.0.0.1",
+        "IP-Address": "10.0.0.1",
+    }
+    # Your code chose the other names, so they go out as in the version before.
+    data = {"phone": "5512345678", "plan": "pro", "first_name": "Ana", "boss": {"name": "Eva"}}
+    start(memory, scrub=scrub, debug=True, logger=lines.append)
+    mothtrap.set_user({"id": 7, "data": {**private, **data}})
+    lines.clear()
     mothtrap.capture_message("x")
     assert only_event(memory)["user"] == {"id": 7, "data": data}
+    assert len(lines) == 3
+    memory.clear()
+    start(memory, scrub=scrub, send_user_email=True, send_user_name=True, send_user_ip=True)
+    mothtrap.set_user({"id": 7, "data": {**private, **data}})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"] == {"id": 7, "data": {**private, **data}}
+
+
+def test_the_user_data_with_only_private_names(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user({"data": {"email": "ana@example.com"}})
+    mothtrap.capture_message("x")
+    assert "user" not in only_event(sdk)
 
 
 def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
@@ -532,6 +558,36 @@ def test_the_table_of_contact_fields(memory: mothtrap.MemoryTransport, scrub: bo
     }
 
 
+GLUED = {
+    "send_user_name": "middlename givenname familyname nickname displayname namelast name_2",
+    "send_user_email": "useremail emailaddress workemail correoelectronico",
+    "send_user_ip": "ipaddress clientip userip remoteaddr loginip lastloginip",
+    "scrub_allow": "cellphone homephone phonenumbers birthdate streetaddress postaladdress"
+    " numerocelular telefonofijo fechadenacimiento mobilenumber2",
+}
+
+
+def test_the_words_of_a_person_with_no_separator(memory: mothtrap.MemoryTransport) -> None:
+    for option, names in GLUED.items():
+        for name in names.split():
+            for key in (name, name.upper(), name.capitalize()):
+                assert _option_of(key, "") == option, key
+    assert [
+        key
+        for key in (
+            "filename",
+            "hostname",
+            "tablename",
+            "addressee",
+            "hotel",
+            "zip",
+            "shipping",
+            "tip",
+        )
+        if _option_of(key, "")
+    ] == []
+
+
 def test_a_nested_name_is_the_name_of_a_person(sdk: mothtrap.MemoryTransport) -> None:
     stay = {
         "current_team": {"name": "Blue", "id": 1},
@@ -603,7 +659,8 @@ def test_the_requests_of_an_exception_never_go_out(memory: mothtrap.MemoryTransp
     mothtrap.init(transport=memory, register_error_handlers=False, send_exception_properties=True)
     error = ValueError("x")
     blocked = "config request response headers body requestHeaders responseBody requestBodyValues"
-    for name in (*blocked.split(), "response_data", "http_response"):
+    libraries = "doc content resp req history args kwargs task_args resp_content raw_content"
+    for name in (*blocked.split(), *libraries.split(), "response_data", "http_response"):
         vars(error)[name] = "private"
     vars(error).update(request_id="r-1", response_status={"private": 1}, retries=2)
     mothtrap.capture_exception(error)
@@ -658,3 +715,47 @@ def test_a_cut_text_with_no_secret_stays_the_same(memory: mothtrap.MemoryTranspo
             event["exceptions"][0]["message"],
         ]
     assert out[True] == out[False] == [text[: size - 3] + "..." for size in (1024, 8192, 8192)]
+
+
+# Rules that no other test needed
+
+
+def test_an_email_address_in_user_data_needs_the_option(memory: mothtrap.MemoryTransport) -> None:
+    for allowed, text in ((False, FILTERED), (True, "a@example.com")):
+        memory.clear()
+        start(memory, send_user_email=allowed)
+        mothtrap.set_user({"id": 7, "data": {"work_email": "a@example.com"}})
+        mothtrap.capture_message("x")
+        assert only_event(memory)["user"]["data"] == {"work_email": text}
+
+
+def test_the_accents_of_a_key_do_not_hide_it(sdk: mothtrap.MemoryTransport) -> None:
+    keys = ["teléfono", "Dirección", "móvil", "cumpleaños", "tele\u0301fono"]
+    mothtrap.set_user(dict.fromkeys(keys, "private"))
+    mothtrap.capture_message("x")
+    assert only_event(sdk)["user"]["data"] == dict.fromkeys(keys, FILTERED)
+
+
+def test_the_start_of_a_secret_at_the_end_of_a_cut_text(sdk: mothtrap.MemoryTransport) -> None:
+    # The scrubber reads 9,216 characters. The filtered password makes the text shorter, so
+    # the end of these characters is in the event. It has only a part of the email address.
+    text = "password=" + "a" * 1500 + " "
+    text += "b" * (9216 - len(text) - 9) + " jane.doe@example.com"
+    mothtrap.capture_message(text)
+    out = only_event(sdk)["message"]["formatted"]
+    assert out.startswith(f"password={FILTERED} b")
+    assert "jane" not in out
+
+
+def test_the_new_data_has_a_limit_of_names_and_of_values(
+    memory: mothtrap.MemoryTransport, log: logging.Logger
+) -> None:
+    start(memory, logging_event_level=logging.ERROR)
+    for number in range(95):
+        mothtrap.set_extra(f"own{number}", number)
+    more = {f"more{number}": [list(range(90))] * 90 for number in range(20)}
+    log.error("x", extra=more)
+    extra = only_event(memory)["extra"]
+    assert len(extra) == 100
+    assert all(extra[f"own{number}"] == number for number in range(95))
+    assert len(json.dumps(extra)) < 6_000

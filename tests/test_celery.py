@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import logging
@@ -19,7 +20,7 @@ import pytest
 from billiard.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLostError
 from celery import Celery, signals
 from celery.app.trace import build_tracer
-from celery.exceptions import Ignore, Reject
+from celery.exceptions import Ignore, Reject, Retry
 from celery.utils.log import get_task_logger
 
 import mothtrap
@@ -115,6 +116,35 @@ def test_the_last_retry_makes_the_event(celery: mothtrap.MemoryTransport, app: C
     assert only_event(celery)["exceptions"][0]["type"] == "ValueError"
 
 
+@pytest.mark.parametrize("scrub", [True, False])
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_last_retry_never_sends_the_arguments(
+    memory: mothtrap.MemoryTransport, app: Celery, linked: bool, scrub: bool
+) -> None:
+    mothtrap.init(
+        transport=memory, logging_event_level=40, send_exception_properties=True, scrub=scrub
+    )
+
+    @app.task(name="mail.send", bind=True, max_retries=0, shared=False)
+    def send(self: Any, *names: str) -> None:
+        try:
+            self.retry(countdown=0)
+        except self.MaxRetriesExceededError as error:
+            logging.getLogger("app").warning("The task failed: %s", error)
+            logging.getLogger("app").error("The task failed: %r", error, extra={"why": error})
+            if linked:
+                raise ValueError("no mail") from error
+            raise
+
+    private = "-".join(["private", "value"])
+    run(app, send, "t-1", private, private + "\n[2]")
+    logged, failed = events(memory)
+    assert private not in json.dumps([logged, failed])
+    assert failed["exceptions"][-1]["message"] == "Can't retry mail.send[t-1]"
+    assert failed["breadcrumbs"][0]["message"] == "The task failed: Can't retry mail.send[t-1]"
+    assert "Can't retry mail.send[t-1]" in logged["message"]["formatted"]
+
+
 def test_an_exception_that_pickle_cannot_write(
     celery: mothtrap.MemoryTransport, app: Celery
 ) -> None:
@@ -130,6 +160,36 @@ def test_an_exception_that_pickle_cannot_write(
     run(app, task)
     [error] = only_event(celery)["exceptions"]
     assert (error["type"], error["message"]) == ("Odd", "a b")
+
+
+@pytest.mark.parametrize("how", ["capture", "log"])
+def test_a_capture_in_on_failure_makes_no_second_event(
+    celery: mothtrap.MemoryTransport, app: Celery, how: str
+) -> None:
+    class Odd(Exception):
+        """Celery gives a copy of it to on_failure(), because pickle cannot write it."""
+
+        def __init__(self, first: str, second: str) -> None:
+            super().__init__(f"{first} {second}")
+            self.function = lambda: None
+
+    class Base(app.Task):  # type: ignore[misc]
+        def on_failure(self, exc: Exception, *_: Any) -> None:
+            if how == "capture":
+                mothtrap.capture_exception(exc)
+            else:
+                logging.getLogger("app").error("failed", exc_info=exc)
+
+    @app.task(name="t", base=Base, shared=False)
+    def task(kind: str) -> None:
+        raise Odd("a", "b") if kind == "odd" else ValueError("a b")
+
+    run(app, task, "t-1", "odd")
+    run(app, task, "t-2", "plain")
+    assert [event["transaction"] for event in events(celery)] == ["t", "t"]
+    first, second = events(celery)
+    assert first["tags"]["celery_task_id"] == "t-1"
+    assert second["exceptions"][0]["message"] == "a b"
 
 
 def test_an_exception_that_the_task_captured(celery: mothtrap.MemoryTransport, app: Celery) -> None:
@@ -224,6 +284,83 @@ def test_a_task_that_never_ended_leaves_nothing(
     assert event["tags"] == {"celery_task_id": "t-2"}
 
 
+@pytest.fixture
+def tenant() -> Iterator[list[str]]:
+    """A receiver of the app that connects before the SDK and sets the data of the task."""
+    names: list[str] = []
+
+    def receiver(**_: Any) -> None:
+        if names:
+            mothtrap.set_tag("tenant", names[0])
+            mothtrap.set_user({"id": names[0]})
+            mothtrap.add_breadcrumb(names.pop(0))
+
+    signals.task_prerun.disconnect(dispatch_uid="mothtrap")
+    signals.task_prerun.connect(receiver, weak=False, dispatch_uid="app")
+    yield names
+    signals.task_prerun.disconnect(dispatch_uid="app")
+
+
+@pytest.mark.parametrize("start", ["init", "worker", "child"])
+def test_the_data_of_a_receiver_of_the_app(
+    memory: mothtrap.MemoryTransport,
+    app: Celery,
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: list[str],
+    start: str,
+) -> None:
+    @app.task(name="t", shared=False)
+    def task() -> None:
+        mothtrap.capture_message("x")
+        dirty()
+
+    if start == "child":
+        # An app of Django calls init() in each child, after worker_process_init.
+        monkeypatch.setattr(integration, "_in_pool_process", lambda: True)
+    mothtrap.init(transport=memory)
+    mothtrap.set_tag("service", "shop")
+    if start == "worker":
+        signals.worker_init.send(sender=None)
+    tenant.extend(["first", "second"])
+    for task_id in ("t-1", "t-2", "t-3"):
+        run(app, task, task_id)
+        dirty()
+    first, second, third = events(memory)
+    service = {} if start == "init" else {"service": "shop"}
+    for name, event in (("first", first), ("second", second)):
+        assert event["tags"] == {
+            **service,
+            "tenant": name,
+            "celery_task_id": event["tags"]["celery_task_id"],
+        }
+        assert event["user"] == {"id": name}
+        assert [crumb["message"] for crumb in event["breadcrumbs"]] == [name]
+    assert third["tags"] == {**service, "celery_task_id": "t-3"}
+    assert not {"user", "breadcrumbs"} & set(third)
+    assert "leak" not in json.dumps([first, second, third])
+
+
+def test_an_init_inside_a_task_keeps_no_data_of_the_task(
+    memory: mothtrap.MemoryTransport, app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(integration, "_in_pool_process", lambda: True)
+    for name in ("task_prerun", "task_postrun"):
+        getattr(signals, name).disconnect(dispatch_uid="mothtrap")
+
+    @app.task(name="t", shared=False)
+    def task(kind: str) -> None:
+        if kind == "first":
+            mothtrap.init(transport=memory)
+            dirty()
+        mothtrap.capture_message(kind)
+
+    run(app, task, "t-1", "first")
+    run(app, task, "t-2", "second")
+    second = events(memory)[1]
+    assert "leak" not in json.dumps(second)
+    assert second["tags"] == {"celery_task_id": "t-2"}
+
+
 def test_an_eager_task_gives_the_scope_back(celery: mothtrap.MemoryTransport, app: Celery) -> None:
     @app.task(name="inner", shared=False)
     def inner() -> None:
@@ -292,6 +429,56 @@ def test_one_event_for_a_hard_time_limit(
     assert found[0]["fingerprint"] == ["TimeLimitExceeded", "t"]
     assert found[0]["transaction"] == "t"
     assert "leak" not in json.dumps(found)
+
+
+def test_the_sdk_remembers_a_fixed_number_of_time_limits(
+    celery: mothtrap.MemoryTransport, app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(integration, "_MAX_TIMEOUTS", 3)
+
+    @app.task(name="t", shared=False)
+    def task() -> None:
+        pass
+
+    for number in range(5):
+        signals.task_failure.send(
+            sender=task, task_id=f"t-{number}", exception=TimeLimitExceeded(3), traceback="text"
+        )
+    assert list(integration._timeouts) == ["t-2", "t-3", "t-4"]
+    assert len(events(celery)) == 5
+
+
+@pytest.mark.parametrize("error", [Ignore(), Reject("x"), Retry("x")])
+def test_the_normal_exceptions_of_celery_make_no_event(
+    celery: mothtrap.MemoryTransport, app: Celery, error: Exception
+) -> None:
+    @app.task(name="t", shared=False)
+    def task() -> None:
+        pass
+
+    for signal_name in ("task_failure", "task_internal_error"):
+        getattr(signals, signal_name).send(sender=task, task_id="t-1", exception=error)
+    assert events(celery) == []
+
+
+def test_a_child_process_sends_each_event_at_once(
+    memory: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def sends_at_once(client: mothtrap.Client) -> bool:
+        assert client._worker is not None
+        return client._worker.sends_at_once
+
+    monkeypatch.setattr(integration, "_is_child", False)
+    client = mothtrap.init(transport=memory)
+    assert not sends_at_once(client)
+    # init() in the main process, and then the start of the child.
+    signals.worker_process_init.send(sender=None)
+    assert sends_at_once(client)
+    # init() in a receiver of worker_process_init.
+    assert sends_at_once(mothtrap.init(transport=memory))
+    monkeypatch.setattr(integration, "_is_child", False)
+    monkeypatch.setattr(integration, "_in_pool_process", lambda: True)
+    assert sends_at_once(mothtrap.init(transport=memory))
 
 
 def test_a_lost_child_process(celery: mothtrap.MemoryTransport, app: Celery) -> None:
@@ -372,6 +559,71 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
 
 
 # The soft time limit rises at a random line, also at a line of the SDK
+
+
+class Limited:
+    """The time limit rises in the code of the app that the SDK calls."""
+
+    def __repr__(self) -> str:
+        raise SoftTimeLimitExceeded()
+
+    __str__ = __repr__
+
+
+class LimitedError(Exception):
+    def __str__(self) -> str:
+        raise SoftTimeLimitExceeded()
+
+
+def _log(value: object) -> None:
+    logging.getLogger("app").error("%s", value)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: mothtrap.capture_exception(LimitedError()),
+        lambda: mothtrap.capture_event({"message": "x", "extra": {"a": Limited()}}),
+        lambda: mothtrap.capture_event({"message": "x", "extra": {Limited(): 1}}),
+        lambda: mothtrap.capture_event({"message": "x", "contexts": {"a": {"b": [Limited()]}}}),
+        lambda: mothtrap.capture_message("{a}", params={"a": Limited()}),
+        lambda: mothtrap.add_breadcrumb("x", data={"a": Limited()}),
+        lambda: mothtrap.set_tag("a", Limited()),
+        lambda: _log(Limited()),
+    ],
+)
+def test_a_time_limit_inside_the_sdk_reaches_the_task(
+    celery: mothtrap.MemoryTransport, call: Any
+) -> None:
+    with pytest.raises(SoftTimeLimitExceeded):
+        call()
+    # The SDK works after it.
+    assert mothtrap.capture_message("later") is not None
+
+
+# These modules run no code in the thread of a task: the worker thread, the start of the SDK
+# and the servers.
+NOT_IN_A_TASK = {
+    *("transport.py", "_http.py", "options.py", "_git.py", "_fork.py"),
+    *("asgi.py", "wsgi.py", "flask.py"),
+}
+
+
+def test_each_broad_except_lets_the_time_limit_pass() -> None:
+    """The signal can arrive at each line, and the tests above reach only some of them."""
+    found = []
+    for path in sorted((ROOT / "src").rglob("*.py")):
+        if path.name in NOT_IN_A_TASK:
+            continue
+        for block in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(block, ast.Try):
+                continue
+            kinds = [ast.unparse(item.type) if item.type else "" for item in block.handlers]
+            for kind, handler in zip(kinds, block.handlers, strict=True):
+                is_broad = kind == "" or "Exception" in kind.strip("()").split(", ")
+                if is_broad and not kinds[0].endswith("time_limits"):
+                    found.append(f"{path.name}:{handler.lineno}")
+    assert found == []
 
 
 @pytest.mark.parametrize("error", [SoftTimeLimitExceeded, ValueError])

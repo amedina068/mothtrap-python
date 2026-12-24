@@ -35,7 +35,13 @@ SAFE_FIELDS = (
 MAX_SAFE_STRING = 64
 
 # These fields hold a client, a password or a request. They never go out.
-_BLOCKED_WORDS = frozenset(("config", "request", "response", "header", "headers", "body"))
+# "history" has the responses before a redirect, and "args" the arguments of a task.
+_BLOCKED_WORDS = frozenset(
+    (
+        *("config", "request", "req", "response", "resp", "header", "headers"),
+        *("body", "content", "doc", "history", "args", "kwargs"),
+    )
+)
 # A plain value with one of these ends goes out, for example "request_id".
 _PLAIN_ENDS = ("id", "status", "time", "count", "size", "method")
 
@@ -50,8 +56,9 @@ _RECORD_FIELDS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) 
     "color_message",
 }
 
-# The rules read the words of a key with "_" between them, for example "last_login_ip".
-# The words are in English and in Spanish.
+# The rules read the words of a key with "_" between them, for example "last_login_ip". A
+# key can also have no separator, for example "phonenumber". Then "_?" in a rule finds the
+# word. The words are in English and in Spanish.
 #
 # A usual end after a private word, for example "phone_verified" and "email_count".
 _NOT_PRIVATE = (
@@ -60,28 +67,44 @@ _NOT_PRIVATE = (
 )
 # A name alone. Under one of the parents below, it is not the name of a person: the name in
 # "current_team" stays, and the name in "team_owner" does not.
-_LONE_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)\d*\Z")
+_LONE_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)_?\d*\Z")
 _NO_PERSON = re.compile(
     r"(?:\A|_)(?:team|plan|company|companie|organi[sz]ation|tenant|role|group|project|store|shop)"
     r"s?\Z"
 )
+_NAME_PART = r"(?:first|middle|last|full|given|family)"
 _PERSON_NAME = re.compile(
-    r"(?:\A|_)(?:(?:first|middle|last|full|given|family|display|maiden|legal|preferred|real"
-    r"|screen|nick|user|sur|fore)_?names?|apellidos?)\d*(?:_|\Z)"
+    rf"(?:\A|_)(?:(?:{_NAME_PART}|[fl]|display|maiden|legal|preferred|real|screen|nick|user|sur"
+    rf"|fore)_?names?|names?_?{_NAME_PART}|nombres?_?completos?"
+    r"|apellidos?(?:_?(?:paterno|materno))?)\d*(?:_|\Z)"
     r"|(?:\A|_)nombres?\d*_|_nombres?\d*\Z"
 )
 _EMAIL = re.compile(
-    r"(?:\A|_)(?:e_?mails?|mails?|correos?)(?:_?address)?\d*(?:_|\Z)" + _NOT_PRIVATE
+    r"(?:\A|_)(?:(?:user|work|home|personal|contact|billing)_?)?"
+    r"(?:e_?mails?|mails?|correos?(?:_?electronicos?)?)(?:_?address(?:es)?)?\d*(?:_|\Z)"
+    + _NOT_PRIVATE
 )
 _IP = re.compile(
-    r"(?:\A|_)(?:(?:client|remote|user)?ips?\d*|ip_?v[46]|ip_?addr(?:ess(?:es)?)?"
-    r"|remote_?addr(?:ess)?)(?:_|\Z)"
+    r"(?:\A|_)(?:(?:last_?)?(?:login|sign_?in|client|remote|user)?_?ips?\d*|ip_?v[46]"
+    r"|(?:client|remote|user)?_?ip_?addr(?:ess(?:es)?)?|remote_?addr(?:ess)?)(?:_|\Z)"
 )
 _CONTACT = re.compile(
-    r"(?:\A|_)(?:(?:tele|cell)?phones?|mobiles?|cell|tel|whatsapp|address(?:es)?|streets?"
-    r"|birth|birthdays?|birthdates?|dob|telefonos?|celular(?:es)?|movil(?:es)?"
-    r"|direccion(?:es)?|domicilios?|calles?|nacimiento|cumpleanos)\d*(?:_|\Z)" + _NOT_PRIVATE
+    r"(?:\A|_)(?:(?:(?:tele|cell|mobile|home|work|contact|user)_?)?phones?(?:_?numbers?)?"
+    r"|mobiles?(?:_?numbers?)?|cell|tel|whatsapp"
+    r"|(?:(?:home|work|street|billing|shipping|postal|mailing|user)_?)?address(?:es)?|streets?"
+    r"|birth|birth_?da(?:y|te)s?|date_?of_?birth|dob"
+    r"|(?:numero_?(?:de_?)?)?(?:telefonos?|celular(?:es)?|movil(?:es)?)(?:_?fijos?)?"
+    r"|direccion(?:es)?|domicilios?|calles?|(?:fecha_?(?:de_?)?)?nacimiento|cumpleanos)"
+    r"\d*(?:_|\Z)" + _NOT_PRIVATE
 )
+# The names that the protocol knows, also in a ``user.data`` that the app wrote.
+_OWN_NAMES = {
+    "email": "send_user_email",
+    "name": "send_user_name",
+    "username": "send_user_name",
+    "ip": "send_user_ip",
+    "ipaddress": "send_user_ip",
+}
 _NO_WORD = re.compile(r"[^a-z0-9]+")
 
 
@@ -221,6 +244,21 @@ def custom_user_fields(
 
     found: dict[Any, Any] = clean(moved)
     return found, removed
+
+
+def own_user_data(data: Mapping[Any, Any], options: Any) -> tuple[dict[Any, Any], set[str]]:
+    """The ``user.data`` that the app wrote, and the options that removed a field of it.
+
+    The app chose these fields. Thus only the names of the protocol obey their options.
+    """
+    removed = {
+        key: option
+        for key in data
+        if isinstance(key, str)
+        and (option := _OWN_NAMES.get(squash_key(key)))
+        and not getattr(options, option)
+    }
+    return {key: data[key] for key in data if key not in removed}, set(removed.values())
 
 
 def _option_of(key: str, parent: str) -> str | None:

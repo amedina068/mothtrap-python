@@ -22,6 +22,7 @@ from mothtrap.options import (
     UNSET,
     BeforeBreadcrumb,
     BeforeSend,
+    ExceptionRule,
     Patterns,
     RequestBodyPolicy,
     build_options,
@@ -63,7 +64,7 @@ def init(
     sample_rate: float = 1.0,
     before_send: BeforeSend | None = None,
     before_breadcrumb: BeforeBreadcrumb | None = None,
-    ignore_exceptions: Iterable[type[BaseException] | str] = (),
+    ignore_exceptions: Iterable[ExceptionRule] | ExceptionRule = (),
     ignore_messages: Patterns = (),
     ignore_transactions: Patterns = (),
     ignore_loggers: Patterns = (),
@@ -119,7 +120,7 @@ def init(
         sample_rate=sample_rate,
         before_send=before_send,
         before_breadcrumb=before_breadcrumb,
-        ignore_exceptions=tuple(ignore_exceptions),
+        ignore_exceptions=ignore_exceptions,
         ignore_messages=ignore_messages,
         ignore_transactions=ignore_transactions,
         ignore_loggers=ignore_loggers,
@@ -195,10 +196,14 @@ def init(
             from mothtrap.integrations import celery as celery_integration
 
             celery_integration.connect(client)
+        except _logger.time_limits:
+            raise
         except Exception as error:
             client.logger.failure("The Celery integration", error)
     try:
         multiprocessing_integration.connect()
+    except _logger.time_limits:
+        raise
     except Exception as error:
         client.logger.failure("The multiprocessing integration", error)
     _warn_uwsgi(client)
@@ -337,6 +342,8 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
     except Exception as failure:
         try:
             client.logger.failure("The change of the scope", failure)
+        except _logger.time_limits:
+            raise
         except Exception:
             pass
 

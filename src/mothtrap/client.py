@@ -24,6 +24,7 @@ from mothtrap._app_data import (
     exception_fields,
     exception_notes,
     is_email_key,
+    own_user_data,
     record_extra,
 )
 from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
@@ -106,6 +107,9 @@ class Client:
         for name in options.deprecated_env:
             new_name = "MOTHTRAP_" + name.removeprefix("RUSTYBAR_")
             self.logger.error(f"{name} is deprecated. Rename it to {new_name}.")
+        for problem in options.problems:
+            self.logger.error(problem, repeat=True)
+        # Internal. Only the integrations use it.
         self.rules = Rules(options, self.logger)
         self._tags = self._read_tags(options.tags)
         self.events = EventFactory(options)
@@ -177,8 +181,10 @@ class Client:
         ``except`` block handles. A second capture of the same exception
         object does nothing, unless a new request started after the first one.
         ``fields`` can be a function: the client calls it only
-        when it builds the event. ``record`` is the log record that has the exception.
-        ``scope`` replaces the current scope for this event.
+        when it builds the event.
+
+        ``record`` and ``scope`` are internal. They are the log record that has the
+        exception, and the scope that replaces the current scope for this event.
         """
         try:
             if error is None:
@@ -215,6 +221,8 @@ class Client:
             # Near the recursion limit, also the logger can fail.
             try:
                 self.logger.failure("capture_exception", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
             return None
@@ -235,6 +243,8 @@ class Client:
                             return True
                         seen.add(id(cause))
                         waiting.append(cause)
+        except _logger.time_limits:
+            raise
         except Exception:
             pass  # The class of the exception can fail here.
         return False
@@ -279,6 +289,8 @@ class Client:
         except Exception as failure:
             try:
                 self.logger.failure("capture_message", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
             return None
@@ -302,6 +314,8 @@ class Client:
         except Exception as failure:
             try:
                 self.logger.failure("capture_event", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
             return None
@@ -340,6 +354,8 @@ class Client:
             with repr_budget() if self.rules.messages else _NO_BUDGET:
                 try:
                     cause = refusal()
+                except _logger.time_limits:
+                    raise
                 except Exception as failure:
                     # A rule that fails ignores nothing. The text can have private data.
                     self.logger.error(f"An ignore rule raised {type(failure).__name__}.")
@@ -457,6 +473,8 @@ class Client:
         except Exception as failure:
             try:
                 self.logger.failure("add_breadcrumb", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
 
@@ -464,9 +482,13 @@ class Client:
         """Sends the queued events now. Returns False when the time is over."""
         try:
             return True if self._worker is None else self._worker.flush(timeout)
+        except _logger.time_limits:
+            raise
         except Exception as failure:
             try:
                 self.logger.failure("flush", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
             return False
@@ -492,6 +514,8 @@ class Client:
             if worker is not None and not worker.flush_before_exit(limit):
                 worker.report_unsent()
                 return False
+        except _logger.time_limits:
+            raise
         except Exception as failure:
             self.logger.failure("flush", failure)
         return True
@@ -511,6 +535,8 @@ class Client:
                 self.flush_before_exit()
                 if worker.pending == 0:
                     worker.report_unsent()
+        except _logger.time_limits:
+            raise
         except Exception as failure:
             self.logger.failure("flush", failure)
 
@@ -521,9 +547,13 @@ class Client:
                 return True
             wait = self.options.shutdown_timeout if timeout is None else timeout
             return self._worker.close(wait)
+        except _logger.time_limits:
+            raise
         except Exception as failure:
             try:
                 self.logger.failure("close", failure)
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass
             return False
@@ -587,6 +617,8 @@ class Client:
                 found = current.transaction_factory()
                 if found:
                     return found
+            except _logger.time_limits:
+                raise
             except Exception:
                 pass  # The route of a framework can have another shape.
         return base.transaction
@@ -603,7 +635,7 @@ class Client:
 
     def _ignored(self, error: BaseException) -> bool:
         names: set[str] | None = None
-        for rule in self.options.ignore_exceptions:
+        for rule in self.rules.exceptions:
             if isinstance(rule, type):
                 if isinstance(error, rule):
                     return True
@@ -696,8 +728,7 @@ class Client:
             event["extra"] = extra
         if isinstance(user, dict):
             moved, removed = custom_user_fields(user, _USER_FIELDS, self.options)
-            for option in sorted(removed):
-                self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
+            self._tell_removed(removed)
             if not self.options.scrub:
                 # The app never saw these fields go out, so they always obey the key rules.
                 moved = self._scrub_user_data(moved)
@@ -752,6 +783,8 @@ class Client:
     def _add_request(self, event: Event, factory: Callable[[], RequestInfo | None]) -> None:
         try:
             info = factory()
+        except _logger.time_limits:
+            raise
         except Exception as failure:
             self.logger.failure("The read of the request", failure)
             return
@@ -801,12 +834,19 @@ class Client:
         if options.send_user_ip and isinstance(user.get("ip_address"), str):
             out["ip_address"] = cut(user["ip_address"], 45)
         if isinstance(user.get("data"), dict):
-            out["data"] = user["data"]
+            data, removed = own_user_data(user["data"], options)
+            self._tell_removed(removed)
+            if data:
+                out["data"] = data
         if out:
             event["user"] = out
         else:
             event.pop("user", None)
         return event
+
+    def _tell_removed(self, options: set[str]) -> None:
+        for option in sorted(options):
+            self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
 
     def _apply_budget(self, event: Event) -> Event:
         """Cuts each free-form value to the budget of PROTOCOL.md, section 9."""

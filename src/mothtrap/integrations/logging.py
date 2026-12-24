@@ -102,7 +102,9 @@ class MothtrapHandler(logging.Handler):
             if client is None:
                 return
             if client.rules.loggers and client.rules.ignores_logger(record.name):
-                if result == _EVENT:
+                error = _error(record)
+                # A framework logs the exception after the SDK captured it.
+                if result == _EVENT and not (error is not None and client.was_captured(error)):
                     client.logger.lost("the option ignore_loggers")
                 return
             setattr(record, _RESULT, result)

@@ -298,16 +298,35 @@ def bind_scope(function: Callable[P, T]) -> Callable[P, T]:
 
     A new thread starts with an empty scope. ``bind_scope()`` copies the scope when you
     call it. Each run of the function changes its own copy only. An asyncio task does not
-    need it, and an ``async def`` function cannot use it.
+    need it. An ``async def`` function and a generator cannot use it.
     """
     bound = read_scope().copy()
 
     @functools.wraps(function)
     def run(*args: P.args, **kwargs: P.kwargs) -> T:
-        with use_scope(bound.copy()._claim()):
+        scope = bound.copy()._claim()
+        with use_scope(scope):
             return function(*args, **kwargs)
 
     return run
+
+
+_RUN_CODE = getattr(bind_scope(repr), "__code__", None)
+
+
+def bound_scope(error: BaseException) -> Scope | None:
+    """Internal. The scope of the function of ``bind_scope()`` that raised the exception.
+
+    Python tells about the exception of a thread after the function ended. The frames of
+    the exception still have the scope, so no other place must keep it.
+    """
+    found: Scope | None = None
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code is _RUN_CODE:
+            found = trace.tb_frame.f_locals.get("scope")
+        trace = trace.tb_next
+    return found
 
 
 def isolated_copy(scope: Scope) -> Scope:

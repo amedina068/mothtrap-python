@@ -56,10 +56,8 @@ def clean_signals() -> Iterator[None]:
 
 
 def names() -> dict[str, Any]:
-    """The names that the examples take from the app."""
+    """The names that the examples take from the app. Each example imports the SDK."""
     return {
-        "logging": logging,
-        "mothtrap": mothtrap,
         "payments": SimpleNamespace(charge=decline),
         "order": SimpleNamespace(id=7),
         "user": SimpleNamespace(id=3),

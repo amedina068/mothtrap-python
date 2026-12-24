@@ -109,6 +109,8 @@ class SdkLogger:
         """Logs an exception that the SDK caught. The ``str()`` of it can fail."""
         try:
             text = str(error)
+        except time_limits:
+            raise
         except Exception:
             text = type(error).__name__
         self.error(f"{what} failed: {text}")
@@ -134,6 +136,8 @@ class SdkLogger:
                 self._writer(text)
             else:
                 _log.log(level, text)
+        except time_limits:
+            raise
         except Exception:
             # The logger of the app failed. The SDK never throws into the app.
             pass

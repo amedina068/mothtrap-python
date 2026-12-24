@@ -10,8 +10,8 @@ app already imported Celery. If ``init()`` runs before that import, call ``setup
   ``throws`` make none. The arguments of the task never go out.
 - The parent process of a pool captures what the child cannot: a hard time limit and a
   lost child process.
-- Celery calls the receivers in the order of their connection. Thus a receiver of
-  ``task_prerun`` that sets a tag must connect after ``init()``.
+- The receiver of ``task_prerun`` of the SDK always runs first. Thus the tags and the user
+  that a receiver of the app sets there are in the scope of the task.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Any
 
-from celery import signals
+from celery import current_task, signals
 from celery.exceptions import (
     Ignore,
     Reject,
@@ -111,19 +111,38 @@ def setup() -> None:
 
 
 def is_explicit() -> bool:
+    """Internal. True when the app called ``setup()``."""
     return _explicit
 
 
 def connect(client: Any) -> None:
     """Connects the signals one time, and prepares the client."""
+    global _has_run
+    if current_task:
+        # init() runs in a task. The current scope is not clean for the next task.
+        _has_run = True
     for name, receiver in _RECEIVERS.items():
         getattr(signals, name).connect(receiver, weak=False, dispatch_uid=_UID)
+    _put_first(signals.task_prerun)
     if client is None or "celery" in client.integration_names:
         return
     client.add_integration("celery")
     client.add_event_processor(_add_fingerprint)
     if _is_child or _in_pool_process():
         client.send_at_once()
+
+
+def _put_first(signal: Any) -> None:
+    """Puts the receiver before the receivers of the app and of Django.
+
+    Celery has no function for it. ``connect()`` always adds a receiver at the end.
+    """
+    with signal.lock:
+        receivers = list(signal.receivers)
+        receivers.sort(key=lambda item: item[0][0] != _UID)
+        # One step, because another thread can start a task now.
+        signal.receivers[:] = receivers
+        signal.sender_receivers_cache.clear()
 
 
 def _connect_last(*names: str) -> None:
@@ -197,11 +216,9 @@ def _on_process_init(**_: Any) -> None:
 def _base_scope() -> Scope:
     global _base
     if _base is None:
-        # The app called init() in its own receiver of worker_process_init. The scope is
-        # clean when no other receiver of task_prerun ran before this one.
-        receivers = signals.task_prerun.receivers
-        is_first = bool(receivers) and receivers[0][0][0] == _UID
-        clean = not _has_run and is_first and _in_pool_process()
+        # The app called init() in its own receiver of worker_process_init, as each app of
+        # Django does. Before the first task of the process, the scope is clean.
+        clean = not _has_run and _in_pool_process()
         _base = isolated_copy(get_current_scope()) if clean else Scope()
     return _base
 
@@ -290,6 +307,8 @@ def _on_failure(
         # the correct type and message.
         raised = sys.exc_info()[1]
         error = exception if raised is None else raised
+        if exception is not error and client.was_captured(exception):
+            return  # The app captured the copy in on_failure().
         if _is_failure(sender, error):
             client.capture_exception(error, mechanism=_MECHANISM)
             mark = attributes(error).get(CAPTURED_MARKER)
@@ -358,7 +377,10 @@ _REQUEST_LINES = ("Hard time limit", "Soft time limit", "Task handler raised err
 
 
 def is_failure_record(record: logging.LogRecord) -> bool:
-    """True for a log line of Celery about a failed task. The signal makes the event."""
+    """Internal. True for a log line of Celery about a failed task.
+
+    The signal makes the event.
+    """
     if _client() is None or not isinstance(record.msg, str):
         return False
     if record.name == "celery.app.trace":
@@ -369,7 +391,7 @@ def is_failure_record(record: logging.LogRecord) -> bool:
 
 
 def is_task_logger(name: str) -> bool:
-    """True for the parent of the loggers of ``get_task_logger()``.
+    """Internal. True for the parent of the loggers of ``get_task_logger()``.
 
     Celery stops its records there, so they do not reach the root logger.
     """

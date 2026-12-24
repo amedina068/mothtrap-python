@@ -16,6 +16,9 @@ import threading
 from types import TracebackType
 from typing import Any
 
+from mothtrap import _logger
+from mothtrap.scope import bound_scope
+
 _installed = False
 _previous_sys: Any = None
 _previous_threading: Any = None
@@ -32,8 +35,13 @@ def _capture(error: BaseException, mechanism: str) -> None:
         client = _client()
         if client is not None:
             client.capture_exception(
-                error, level="error", mechanism={"type": mechanism, "handled": False}
+                error,
+                level="error",
+                mechanism={"type": mechanism, "handled": False},
+                scope=bound_scope(error) if mechanism == "threading" else None,
             )
+    except _logger.time_limits:
+        raise
     except Exception:
         pass
 
