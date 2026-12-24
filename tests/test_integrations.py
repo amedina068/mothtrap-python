@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from wsgiref.util import FileWrapper
 
 import pytest
 
@@ -365,6 +366,24 @@ def test_wsgi_does_not_capture_a_system_exit(sdk: mothtrap.MemoryTransport) -> N
     assert events(sdk) == []
 
 
+def test_wsgi_keeps_a_result_that_runs_no_code_of_the_app(sdk: mothtrap.MemoryTransport) -> None:
+    """The server sends a file with sendfile, or sets Content-Length, from the object."""
+
+    def call(result: Any, environ: dict[str, Any]) -> Any:
+        return MothtrapWSGIMiddleware(lambda environ, start: result)(environ, no_start)
+
+    class Lines(list[bytes]):
+        pass
+
+    environ = wsgi_environ(**{"wsgi.file_wrapper": FileWrapper})
+    for result in ([b"one"], (b"one",), FileWrapper(io.BytesIO(b"one"))):
+        assert call(result, environ) is result
+    lines = Lines([b"one"])
+    assert call(lines, environ) is not lines
+    wrapper = FileWrapper(io.BytesIO(b"one"))
+    assert call(wrapper, wsgi_environ()) is not wrapper
+
+
 # The ASGI middleware, Starlette and FastAPI
 
 
@@ -489,6 +508,111 @@ def test_asgi_body_reasons_and_other_scope_types(memory: mothtrap.MemoryTranspor
     assert first["request"]["body_omitted"] == "too_large"
     assert second["request"]["body_omitted"] == "not_read"
     assert calls == ["lifespan", "http", "http"]
+
+
+def asgi_client(app: Any, **options: Any) -> Any:
+    from starlette.testclient import TestClient
+
+    return TestClient(app, raise_server_exceptions=False, **options)
+
+
+def test_the_transaction_has_the_prefixes_of_routers_and_mounts(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import APIRouter, FastAPI
+
+    router = APIRouter(prefix="/users")
+    app, mounted = FastAPI(), FastAPI()
+
+    @router.get("/{uid}")
+    async def user(uid: int) -> None:
+        raise ValueError("user")
+
+    @mounted.get("/items/{item}")
+    async def item(item: str) -> None:
+        raise ValueError("item")
+
+    app.include_router(router, prefix="/api/v1")
+    app.mount("/shops/{shop}", mounted)
+    app.add_middleware(MothtrapASGIMiddleware)
+    client = asgi_client(app)
+    client.get("/api/v1/users/5")
+    client.get("/shops/shops/items/5")
+    # The prefix of a proxy is not a part of the route.
+    asgi_client(app, root_path="/proxy").get("/api/v1/users/6")
+    assert [event["transaction"] for event in events(sdk)] == [
+        "GET /api/v1/users/{uid}",
+        "GET /shops/{shop}/items/{item}",
+        "GET /api/v1/users/{uid}",
+    ]
+
+
+def test_the_end_of_a_connection_is_not_an_error(sdk: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("starlette")
+    from starlette.requests import ClientDisconnect
+    from starlette.websockets import WebSocketDisconnect
+
+    ends = [asyncio.CancelledError(), GeneratorExit(), ClientDisconnect(), WebSocketDisconnect()]
+
+    async def one(error: BaseException) -> None:
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            raise error
+
+        with pytest.raises(type(error)):
+            await MothtrapASGIMiddleware(app)(http_scope("/"), receiver([]), ignore)
+
+    for error in ends:
+        coroutine = one(error)
+        with pytest.raises(StopIteration):
+            coroutine.send(None)
+    assert events(sdk) == []
+
+
+def test_an_error_handler_with_the_status_500_sends_the_error(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def fails(request: Request) -> JSONResponse:
+        raise KeyError("shop") if request.path_params["kind"] == "known" else ValueError("other")
+
+    async def answer(request: Request, error: Exception) -> JSONResponse:
+        return JSONResponse({}, 404 if request.query_params else 500)
+
+    app = MothtrapASGIMiddleware(
+        Starlette(routes=[Route("/{kind}", fails)], exception_handlers={KeyError: answer})
+    )
+    client = asgi_client(app)
+    assert client.get("/known").status_code == 500
+    assert client.get("/known?expected=1").status_code == 404
+    assert client.get("/other").status_code == 500
+    known, other = events(sdk)
+    assert known["transaction"] == "GET /{kind}"
+    assert known["exceptions"][0]["mechanism"] == {"type": "asgi", "handled": True}
+    assert known["exceptions"][0]["frames"][0]["function"].endswith("fails")
+    # The error handler of Starlette for all errors raises the error again.
+    assert other["exceptions"][0]["mechanism"] == {"type": "asgi", "handled": False}
+
+
+def test_an_answer_500_inside_an_older_error_sends_nothing(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 500})
+
+    async def main() -> None:
+        try:
+            raise KeyError("of the server")
+        except KeyError:
+            await MothtrapASGIMiddleware(app)(http_scope("/"), receiver([]), ignore)
+
+    asyncio.run(main())
+    assert events(sdk) == []
 
 
 # The Flask integration

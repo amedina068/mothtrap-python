@@ -7,6 +7,7 @@ A Python traceback already names each frame that way.
 from __future__ import annotations
 
 import linecache
+import logging
 import os
 import sys
 import sysconfig
@@ -76,6 +77,22 @@ class StacktraceBuilder:
         if frame is None:
             return []
         return self._frames(list(traceback.walk_stack(frame)))
+
+    def from_record(self, record: logging.LogRecord) -> list[dict[str, Any]]:
+        """The frame of a log call, or the full stack when the call has ``stack_info``.
+
+        It gives no frame when another thread made the record, for example with a
+        ``QueueListener``.
+        """
+        frame: FrameType | None = sys._getframe(1)
+        while frame is not None and (
+            frame.f_lineno != record.lineno or frame.f_code.co_filename != record.pathname
+        ):
+            frame = frame.f_back
+        if frame is None:
+            return []
+        stack = traceback.walk_stack(frame) if record.stack_info else [(frame, record.lineno)]
+        return self._frames(list(stack))
 
     def _frames(self, found: list[tuple[FrameType, int]]) -> list[dict[str, Any]]:
         """Builds the frames. It cuts the list first, because a frame costs time."""
@@ -193,7 +210,8 @@ def function_name(frame: FrameType) -> str:
         if code.co_argcount > 0 and code.co_varnames[0] in ("self", "cls"):
             owner = frame.f_locals.get(code.co_varnames[0])
             if owner is not None:
-                cls = owner if isinstance(owner, type) else type(owner)
+                # Not isinstance(): it loads a lazy object of Django.
+                cls = owner if issubclass(type(owner), type) else type(owner)
                 return f"{cls.__name__}.{name}"
     except Exception:
         pass

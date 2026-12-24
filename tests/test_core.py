@@ -310,7 +310,31 @@ def test_the_text_rules(text: str, secret: str) -> None:
     assert secret not in Scrubber().scrub_text(text)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "sk_live_" + "a1B2" * 6,
+        "rk_test_" + "a1B2" * 6,
+        "whsec_" + "a1B2" * 8,
+        "sk-ant-" + "a1B2-" * 6,
+        "sk-proj-" + "a1B2_" * 6,
+        "sk-" + "a1B2" * 12,
+        "ghp_" + "a1B2" * 9,
+        "github_pat_" + "a1B2_" * 6,
+        "AKIA" + "A1B2" * 4,
+        "xoxb-" + "12345-" * 4 + "abc",
+        "AIza" + "a1B2-" * 7,
+        "glpat-" + "a1B2-" * 5,
+    ],
+)
+def test_the_api_keys_of_common_services(key: str) -> None:
+    assert Scrubber().scrub_text(f"The key {key}, is not valid.").count(FILTERED) == 1
+    assert key[8:] not in Scrubber().scrub_text(f"The key {key}, is not valid.")
+
+
 def test_the_text_rules_keep_prose() -> None:
+    for text in ("task-force sk-learn", "sk_live_ is a prefix", "the highest xoxo", "AKIA"):
+        assert Scrubber().scrub_text(text) == text
     assert Scrubber().scrub_text("code: 'E1'") == "code: 'E1'"
     assert Scrubber().scrub_text("") == ""
     assert Scrubber().scrub_text("plain words") == "plain words"

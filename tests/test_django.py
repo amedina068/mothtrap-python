@@ -254,3 +254,44 @@ def test_the_app_can_still_send_a_client_error(memory: mothtrap.MemoryTransport)
     mothtrap.capture_exception(PermissionDenied("call"))
     found = [event["exceptions"][0]["message"] for event in events(memory)]
     assert found == ["log", "call"]
+
+
+def test_the_sdk_does_no_query_for_a_query_set(memory: mothtrap.MemoryTransport) -> None:
+    from django.db.models.query import QuerySet
+
+    class Order:
+        pass
+
+    class Orders(QuerySet):  # type: ignore[misc]
+        def __init__(self) -> None:
+            self.model = Order
+
+        def __iter__(self) -> Any:
+            raise AssertionError("a query")
+
+        __repr__ = __len__ = __iter__
+
+    loads: list[str] = []
+
+    def load() -> FakeUser:
+        loads.append("query")
+        return FakeUser()
+
+    loaded = SimpleLazyObject(lambda: "Ana")
+    assert str(loaded) == "Ana"
+    mothtrap.init(transport=memory, include_frame_vars=True, register_error_handlers=False)
+    orders, user = Orders(), SimpleLazyObject(load)
+    mothtrap.set_extra("page", {"orders": orders, "user": user, "loaded": loaded})
+    try:
+        raise ValueError("one")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    event = only_event(memory)
+    page = event["extra"]["page"]
+    assert page["orders"].startswith("[Orders of ")
+    assert page["orders"].endswith(".Order]")
+    assert page["user"] == "[django.utils.functional.SimpleLazyObject]"
+    assert page["loaded"] == "Ana"
+    found = event["exceptions"][0]["frames"][0]["vars"]
+    assert found["orders"] == page["orders"]
+    assert loads == []

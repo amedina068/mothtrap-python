@@ -117,6 +117,7 @@ class MothtrapHandler(logging.Handler):
         error = _error(record)
         fields = functools.partial(_fields, record)
         if error is None:
+            fields = functools.partial(_message_fields, client, record)
             client.capture_message("", record.levelno, fields=fields)
         elif not client.was_captured(error):
             client.capture_exception(
@@ -155,6 +156,16 @@ def _fields(record: logging.LogRecord) -> dict[str, Any]:
         message["template"] = cut(template, 8192)
         message["params"] = serialize(params, max_depth=3)
     return {"logger": cut(record.name, 64), "message": message}
+
+
+def _message_fields(client: Any, record: logging.LogRecord) -> dict[str, Any]:
+    """The fields of a record with no exception. The frame tells the place of the log call."""
+    fields = _fields(record)
+    if not client.options.attach_stacktrace:
+        frames = client.events.stacktrace.from_record(record)
+        if frames:
+            fields["stacktrace"] = {"frames": frames}
+    return fields
 
 
 def _params(record: logging.LogRecord) -> list[Any]:

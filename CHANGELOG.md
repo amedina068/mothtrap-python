@@ -4,6 +4,37 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+### Added
+
+- The child processes of `multiprocessing` and of `ProcessPoolExecutor` send their queued events before they end. The SDK also captures the exception that ends a `Process`, with the mechanism `multiprocessing`. Before, these events were lost.
+- The ASGI middleware sends the queued events when the server stops. Before, uvicorn and gunicorn lost the events of the last 5 seconds at a `SIGTERM`.
+- The ASGI middleware captures an exception that an error handler of Starlette or FastAPI answers with the status 500, for example `HTTPException(500)`. The event has `handled` true.
+- The scrubber removes the API keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab from free text.
+- An event of a log record with no exception has the frame of the log call. With `stack_info=True`, it has the full stack.
+
+### Changed
+
+- The ASGI middleware does not send `ClientDisconnect`, `WebSocketDisconnect`, `asyncio.CancelledError` and `GeneratorExit`. They are the normal end of a connection or of a request.
+- The transaction of a FastAPI or Starlette route has the prefixes of its routers and mounts, for example `GET /api/v1/users/{id}`. Before, it was `GET /users/{id}`.
+- The text rules of the scrubber also apply to `extra`, the contexts, the data of the user and of the breadcrumbs, and the local variables. Thus the password of a URL and an email address there become `[Filtered]`.
+- One exception object that the app raises again in a new request sends a new event. Before, only its first capture sent an event.
+- When the app logs an exception and raises it again, and nothing handles it, the event has `handled` false.
+- A `QuerySet` of Django in the event data is a text such as `[QuerySet of shop.models.Order]`, not its rows.
+- The README tells to add the ASGI middleware last. Before that, the SDK did not see the errors of the other middleware.
+
+### Fixed
+
+- `new_scope()` and `isolation_scope()` raised a `ValueError` into the app when the block ended in another context. A FastAPI dependency with `yield` and an async generator do that.
+- `set_user()` with a UUID, a `Decimal` or another object as the id removed the user from the event. The SDK now sends the text of the id. If the id is a `bool`, a list or a dict, the SDK logs one line.
+- One value with a failing class, or an integer with more than 4,300 digits, removed the full event. The value is now the name of its type.
+- A frozen dataclass exception sent two events. An exception class with its own `__getattr__` sent no event.
+- When `before_send` dropped an event, a later capture of the same exception did nothing.
+- The mark of a captured exception went to the parent process of a `ProcessPoolExecutor`, so the parent could not capture the exception.
+- The SDK started a database query for a `QuerySet` or a lazy object of Django in the event data.
+- A mapping with a slow read had no time limit. It now shares the 0.1 seconds of the `repr()` calls.
+- On Python 3.10, an event of an `ExceptionGroup` from the package `exceptiongroup` did not have the exceptions of the group.
+- The WSGI middleware hid the file wrapper and the one-item list from the server. Thus the server did not use `sendfile` and did not set `Content-Length`.
+
 ## [0.2.0] - 2026-12-23
 
 The SDK does not slow down, stop or change the app, also when Mothtrap is down. This release has breaking changes. It speaks protocol 1.3, as 0.1.0, and works with Mothtrap server v0.4.0 and later.

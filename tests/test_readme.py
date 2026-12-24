@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import signal
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -47,6 +48,13 @@ def clean_logging() -> Iterator[None]:
     logging.getLogger("billing").handlers.clear()
 
 
+@pytest.fixture
+def clean_signals() -> Iterator[None]:
+    before = signal.getsignal(signal.SIGTERM)
+    yield
+    signal.signal(signal.SIGTERM, before)
+
+
 def names() -> dict[str, Any]:
     """The names that the examples take from the app."""
     return {
@@ -66,7 +74,7 @@ def test_the_readme_has_examples() -> None:
     assert len(EXAMPLES) >= 11
 
 
-@pytest.mark.usefixtures("clean_logging")
+@pytest.mark.usefixtures("clean_logging", "clean_signals")
 @pytest.mark.parametrize("code", EXAMPLES, ids=[str(n) for n in range(len(EXAMPLES))])
 def test_an_example_runs(code: str, sdk: mothtrap.MemoryTransport) -> None:
     for framework in ("flask", "fastapi"):

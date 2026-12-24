@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+import pytest
 
 import mothtrap
 from mothtrap.scope import Scope, get_current_scope, writable_scope
 
-from .conftest import events
+from .conftest import events, only_event
 
 
 def by_message(memory: mothtrap.MemoryTransport) -> dict[str, dict[str, Any]]:
@@ -142,3 +146,31 @@ def test_the_scope_methods() -> None:
     scope.set_user({"id": 1})
     scope.clear()
     assert scope.user is None
+
+
+@pytest.mark.parametrize("scope", [mothtrap.new_scope, mothtrap.isolation_scope])
+def test_a_scope_that_ends_in_another_context_does_not_throw(
+    sdk: mothtrap.MemoryTransport, scope: Any
+) -> None:
+    """A dependency of FastAPI with ``yield`` runs its two parts in two contexts."""
+
+    def dependency() -> Iterator[None]:
+        with scope():
+            mothtrap.set_tag("part", "dependency")
+            yield
+
+    outer = get_current_scope()
+    generator = dependency()
+    contextvars.copy_context().run(next, generator)
+    assert next(generator, "end") == "end"
+    assert get_current_scope() is outer
+
+    # The second context can also be a copy that starts inside the block.
+    generator = dependency()
+    first = contextvars.copy_context()
+    first.run(next, generator)
+    second = first.run(contextvars.copy_context)
+    assert second.run(next, generator, "end") == "end"
+    assert "part" not in second.run(get_current_scope).tags
+    mothtrap.capture_message("after")
+    assert "tags" not in only_event(sdk)

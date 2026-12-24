@@ -14,6 +14,7 @@ The global scope applies to all events of the process, in all threads.
 
 from __future__ import annotations
 
+import itertools
 import sys
 import threading
 import weakref
@@ -31,6 +32,10 @@ if TYPE_CHECKING:
 MAX_BREADCRUMBS = 100
 
 RequestFactory = Callable[[], "RequestInfo | None"]
+
+# The order of the isolation scopes and of the captured exceptions. With it, the
+# client knows if a request started after an exception object was captured.
+sequence = itertools.count(1)
 
 
 def _owner() -> tuple[int, weakref.ref[Any] | None]:
@@ -61,6 +66,8 @@ class Scope:
         self.transaction: str | None = None
         self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory: RequestFactory | None = None
+        # The place in ``sequence`` of the isolation scope that this scope comes from.
+        self.started = 0
         self._thread: int | None = None
         self._task: weakref.ref[Any] | None = None
 
@@ -75,6 +82,7 @@ class Scope:
         scope.transaction = self.transaction
         scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
         scope.request_factory = self.request_factory
+        scope.started = self.started
         return scope
 
     def set_user(self, user: dict[str, Any] | None) -> None:
@@ -208,12 +216,19 @@ def _activate(scope: Scope) -> Iterator[Scope]:
         return
     # With a scope from before, reset() never removes the variable. On old Python
     # versions, a removal can leave a dead scope in the cache of the variable.
-    get_current_scope()
+    before = get_current_scope()
     token = _current.set(scope)
     try:
         yield scope
     finally:
-        _current.reset(token)
+        try:
+            _current.reset(token)
+        except ValueError:
+            # The block ends in another context than it started in. A dependency of
+            # FastAPI with ``yield`` does that, and an async generator that another
+            # task closes. This context can have the scope from a copy.
+            if _current.get() is scope:
+                _store(before)
 
 
 @contextmanager
@@ -248,5 +263,6 @@ def isolation_scope() -> Iterator[Scope]:
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None
+    scope.started = next(sequence)
     with _activate(scope._claim()):
         yield scope

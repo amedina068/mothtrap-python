@@ -538,6 +538,8 @@ class BackgroundWorker:
         self._unsent = 0
         self._thread: threading.Thread | None = None
         self._starting_until = 0.0
+        # How long the end of the process waited for the send that runs now.
+        self._waited = 0.0
         # The last line: another thread that sees the new pid also sees the new lock.
         self._pid = os.getpid()
 
@@ -623,6 +625,17 @@ class BackgroundWorker:
         self._queue.put(("flush", done))
         return done.wait(max(0.0, timeout))
 
+    def flush_before_exit(self, timeout: float) -> bool:
+        """``flush()`` for the end of the process.
+
+        A server can call it when it stops, and the exit handler of the SDK calls it again
+        after that. All the waits for one send share the time limit.
+        """
+        started = time.monotonic()
+        flushed = self.flush(timeout - self._waited)
+        self._waited = 0.0 if flushed else self._waited + time.monotonic() - started
+        return flushed
+
     def close(self, timeout: float) -> bool:
         """Sends the queued items, then stops the thread.
 
@@ -639,7 +652,7 @@ class BackgroundWorker:
             self._state.is_closing = True
             if self._state.is_paused():
                 timeout = 0.0
-        flushed = self.flush(timeout)
+        flushed = self.flush_before_exit(timeout)
         self._closed = True
         if self._thread is not None:
             self._queue.put(("stop",))
@@ -788,20 +801,22 @@ class BackgroundWorker:
             self._logger.failure("The transport", error)
         finally:
             self._release(len(batch), size, taken)
+            self._waited = 0.0
 
 
 # All the workers of the process, for the log line at the exit.
 _workers: weakref.WeakSet[BackgroundWorker] = weakref.WeakSet()
 
 
-def _report_all() -> None:
+def report_all() -> None:
+    """Each worker with unsent events writes one line."""
     for worker in list(_workers):
         worker.report_unsent()
 
 
 # The exit handler of api.py is registered later, so Python calls it first. It waits
 # for the last sends. This one tells what is left.
-atexit.register(_report_all)
+atexit.register(report_all)
 
 
 def _taken(results: list[SendResult]) -> int:

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
+import decimal
 import itertools
 import json
 import os
-from collections.abc import Sequence
+import pickle
+import sys
+import uuid
+from collections.abc import Callable, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import mothtrap
+from mothtrap import event as event_module
 from mothtrap.client import MAX_EVENT_BYTES, Client
 from mothtrap.options import build_options
 from mothtrap.scrubber import FILTERED
@@ -865,3 +872,155 @@ def test_the_events_match_the_schema(memory: mothtrap.MemoryTransport) -> None:
     for items, info in memory.batches:
         batch = {"sent_at": "2026-12-21T10:00:00.000Z", "sdk": info, "items": items}
         jsonschema.validate(batch, found)
+
+
+@pytest.mark.parametrize(
+    ("user_id", "sent"),
+    [
+        (uuid.UUID(int=5), "00000000-0000-0000-0000-000000000005"),
+        (decimal.Decimal("7"), "7"),
+        ("7", "7"),
+        (7, 7),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_the_id_of_a_user_can_have_other_types(
+    memory: mothtrap.MemoryTransport, user_id: Any, sent: Any
+) -> None:
+    lines: list[str] = []
+    mothtrap.init(transport=memory, logger=lines.append, register_error_handlers=False)
+    mothtrap.set_user({"id": user_id})
+    mothtrap.capture_message("one")
+    event = only_event(memory)
+    assert event.get("user") == (None if sent is None else {"id": sent})
+    assert lines == []
+
+
+def test_an_id_of_a_user_that_is_not_one_value_gives_a_log_line(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    lines: list[str] = []
+    mothtrap.init(transport=memory, logger=lines.append, register_error_handlers=False)
+    mothtrap.set_user({"id": ["ana"]})
+    mothtrap.capture_message("one")
+    mothtrap.capture_message("two")
+    assert [event.get("user") for event in events(memory)] == [None, None]
+    assert lines == [
+        "[mothtrap] The id of the user has the type list. "
+        "The SDK does not send it. Give a text, a number or a UUID."
+    ]
+
+
+# The mark on a captured exception
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenError(Exception):
+    code: int
+
+
+class AnyAttribute(Exception):
+    def __getattr__(self, name: str) -> str:
+        return name
+
+
+class NoAttribute(Exception):
+    def __getattr__(self, name: str) -> str:
+        raise KeyError(name)
+
+
+@pytest.mark.parametrize("make", [lambda: FrozenError(1), AnyAttribute, NoAttribute])
+def test_an_exception_with_its_own_attribute_rules_goes_one_time(
+    sdk: mothtrap.MemoryTransport, make: Callable[[], Exception]
+) -> None:
+    error = make()
+    assert mothtrap.capture_exception(error) is not None
+    assert mothtrap.capture_exception(error) is None
+    only_event(sdk)
+
+
+def test_a_shared_exception_object_goes_one_time_for_each_request(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    shared = ValueError("pool is closed")
+    for _ in range(3):
+        with mothtrap.isolation_scope():
+            assert mothtrap.capture_exception(shared) is not None
+            with mothtrap.new_scope():
+                assert mothtrap.capture_exception(shared) is None
+        # The code around the request, for example a middleware, sees the same error.
+        assert mothtrap.capture_exception(shared) is None
+    assert len(events(sdk)) == 3
+
+
+def test_a_dropped_event_leaves_no_mark(memory: mothtrap.MemoryTransport) -> None:
+    dropped: list[Any] = []
+
+    def drop_first(event: Any, hint: Any) -> Any:
+        dropped.append(event)
+        return event if len(dropped) > 1 else None
+
+    mothtrap.init(transport=memory, before_send=drop_first, register_error_handlers=False)
+    error = ValueError("one")
+    assert mothtrap.capture_exception(error) is None
+    assert mothtrap.capture_exception(error) is not None
+    only_event(memory)
+
+
+def test_an_error_that_the_app_logs_and_raises_again_is_unhandled(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    active = mothtrap.get_client()
+    assert active is not None
+    error = ValueError("one")
+    error.__cause__ = KeyError("two")
+    mothtrap.capture_exception(error)
+    active.capture_exception(error, mechanism={"type": "excepthook", "handled": False})
+    found = [item["mechanism"] for item in only_event(sdk)["exceptions"]]
+    assert [(item["type"], item["handled"]) for item in found] == [
+        ("excepthook", False),
+        ("chained", False),
+    ]
+
+
+def test_an_exception_loses_its_mark_in_another_process(sdk: mothtrap.MemoryTransport) -> None:
+    error = ValueError("one")
+    mothtrap.capture_exception(error)
+    data = pickle.dumps(error)
+    assert b"mothtrap." not in data
+    assert mothtrap.capture_exception(pickle.loads(data)) is not None  # noqa: S301
+
+
+def test_a_group_of_the_exceptiongroup_package(
+    sdk: mothtrap.MemoryTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.10 has no groups. anyio then uses this package."""
+
+    class PackageGroup(Exception):
+        def __init__(self, message: str, members: Sequence[BaseException]) -> None:
+            super().__init__(message)
+            self.exceptions = members
+
+    monkeypatch.setattr(event_module, "_BASE_EXCEPTION_GROUP", None)
+    package = SimpleNamespace(BaseExceptionGroup=PackageGroup)
+    monkeypatch.setitem(sys.modules, "exceptiongroup", package)
+    mothtrap.capture_exception(PackageGroup("tasks", [KeyError("cause")]))
+    group, member = only_event(sdk)["exceptions"]
+    assert group["mechanism"]["is_exception_group"] is True
+    assert member["type"] == "KeyError"
+
+
+def test_api_keys_in_free_text_and_passwords_in_extra(sdk: mothtrap.MemoryTransport) -> None:
+    key = "sk_live_" + "a1B2" * 6
+    mothtrap.set_extra("broker", {"url": "amqp://app:hunter2@mq/", "note": f"key {key}"})
+    mothtrap.set_context("db", {"url": "postgres://app:hunter2@db/x"})
+    mothtrap.add_breadcrumb("one", data={"target": "redis://:hunter2@cache/0"})
+    mothtrap.capture_exception(ValueError(f"Invalid API Key provided: {key}"))
+    event = only_event(sdk)
+    assert event["exceptions"][0]["message"] == "Invalid API Key provided: [Filtered]"
+    assert event["extra"]["broker"] == {
+        "url": "amqp://app:[Filtered]@mq/",
+        "note": "key [Filtered]",
+    }
+    assert "hunter2" not in json.dumps(event)
