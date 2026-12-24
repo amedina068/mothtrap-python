@@ -132,13 +132,19 @@ def safe_str(value: object, max_length: int = MAX_STRING) -> str:
         return f"[{type_name(value)}]"
 
 
-def serialize(value: Any, max_depth: int = MAX_DEPTH, max_string: int = MAX_STRING) -> Any:
+def serialize(
+    value: Any,
+    max_depth: int = MAX_DEPTH,
+    max_string: int = MAX_STRING,
+    max_nodes: int = MAX_NODES,
+) -> Any:
     """Serializes one value with a new budget."""
-    return _Serializer(max_depth=max_depth, max_string=max_string).value(value, 1)
+    return _Serializer(max_depth, max_string, max_nodes).value(value, 1)
 
 
 class _Serializer:
-    def __init__(self, max_depth: int, max_string: int) -> None:
+    def __init__(self, max_depth: int, max_string: int, max_nodes: int) -> None:
+        self.max_nodes = max_nodes
         self.max_depth = max_depth
         self.max_string = max_string
         self.nodes = 0
@@ -159,7 +165,7 @@ class _Serializer:
 
     def _value(self, value: Any, depth: int) -> Any:
         self.nodes += 1
-        if self.nodes > MAX_NODES:
+        if self.nodes > self.max_nodes:
             return TRUNCATED
         if type(value) not in _PLAIN_TYPES:
             # Before the first isinstance(), because it loads a lazy object of Django.

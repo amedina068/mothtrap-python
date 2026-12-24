@@ -400,6 +400,23 @@ def test_debug_tells_the_pause_the_limit_and_the_refused_key(lines: list[str]) -
         assert "secret" not in lines[0]
 
 
+def test_debug_tells_why_the_sdk_is_off(lines: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MOTHTRAP_URL", raising=False)
+    monkeypatch.delenv("MOTHTRAP_KEY", raising=False)
+    key = "mts_0123456789abcdef0123456789abcdef"
+    url = "https://errors.example.com"
+    cases: dict[str, dict[str, Any]] = {
+        "MOTHTRAP_URL or MOTHTRAP_KEY has no value": {"url": url},
+        "the URL or the key is not valid": {"url": "ftp://x", "key": key},
+        "the option enabled is false": {"url": url, "key": key, "enabled": False},
+    }
+    for cause, options in cases.items():
+        mothtrap.init(register_error_handlers=False, logger=lines.append, debug=True, **options)
+        lines.clear()
+        assert mothtrap.capture_message("secret") is None
+        assert lines == [f"[mothtrap] The SDK did not send 1 event. The cause is that {cause}."]
+
+
 def test_no_debug_gives_no_line(
     start: Any, memory: mothtrap.MemoryTransport, lines: list[str]
 ) -> None:

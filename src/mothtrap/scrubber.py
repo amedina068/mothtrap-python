@@ -81,7 +81,7 @@ SDK_WORDS = (
 # number of tokens or of session minutes. The other parts of the key still obey the
 # rules, for example "author_token".
 _NORMAL_WORDS = re.compile(
-    r"author(?!i[sz](?:e|at|ing))(?:s|ed|ing|ity|ship)?"
+    r"author(?!i[sz])(?:s|ed|ing|ity|ship)?"
     r"|(?:token|session)s?_?(?:count|limit|lifetime|minutes|seconds)(?=\]|\Z)"
 )
 
@@ -215,7 +215,7 @@ def normalize_key(key: str) -> str:
     return key.lower().replace("-", "_").replace(" ", "_")
 
 
-def _split_key(key: str) -> str:
+def split_key(key: str) -> str:
     """The words of "dbPass" and of "DBPass" are "db_pass"."""
     return normalize_key(_CAMEL.sub("_", key))
 
@@ -228,7 +228,7 @@ def squash_key(key: str) -> str:
 def _is_normal_in(parent: str, name: str) -> bool:
     """True for "code" in "paymentError", for example."""
     words = _NORMAL_PARENTS.get(name)
-    last = _LAST_WORD.search(_split_key(parent)) if words else None
+    last = _LAST_WORD.search(split_key(parent)) if words else None
     return words is not None and last is not None and last.group() in words
 
 
@@ -260,13 +260,13 @@ class Scrubber:
         return found
 
     def _is_extra(self, key: str) -> bool:
-        forms = (normalize_key(key), _split_key(key))
+        forms = (normalize_key(key), split_key(key))
         return any(word in form for word in self._extra for form in forms)
 
     def _find_rule(self, key: str) -> int:
         if self._is_extra(key):
             return SENSITIVE
-        normal, split = normalize_key(key), _split_key(key)
+        normal, split = normalize_key(key), split_key(key)
         if not _has_sensitive_word(normal, split):
             return NORMAL
         if squash_key(key) in self._allowed:

@@ -15,9 +15,10 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - The context `exception` has the small fields of an exception: `code`, `errno`, `syscall`, `status`, `statusCode`, `status_code`, `sqlstate` and `pgcode`. It takes numbers, booleans and texts of 64 characters or less, and it runs no code of your class.
 - The option `send_exception_properties` adds the other fields of an exception to this context. It is off by default. It never sends `config`, `request`, `response` and `headers`.
 - The notes of an exception (`add_note()`) go out in `extra.notes`.
-- The values in `extra=` of a log call go out in `extra` of the event.
+- The values in `extra=` of a log call go out in `extra` of the event. If the scope has a value with the same name, the value of the log call gets the prefix `log_`.
 - The text of a log record with an exception goes out in `extra.log_message`.
 - `before_send` gets the log record of an event in `hint["log_record"]`.
+- If an event is larger than 1 MiB, the SDK removes these new values before the data that your code set.
 - With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
 - An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
 
@@ -25,7 +26,7 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 - The ignore rules apply before `sample_rate`.
 - A field of the user that the protocol does not know, for example `plan`, goes out in `user.data`. Before, the SDK removed it.
-- An email address, a name and an IP address in `user.data` need `send_user_email`, `send_user_name` and `send_user_ip`. Before, a name and an IP address there always went out.
+- A name, an email address and an IP address in these custom fields, for example `first_name`, need `send_user_name`, `send_user_email` and `send_user_ip`. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key.
 - The scrubber keeps the values of usual keys: `author`, `author_id`, `authors`, `token_count`, `session_minutes`, `country[code]`, `error.code`, `sort[key]`, `cache.key` and similar keys. Before, they became `[Filtered]`.
 - The scrubber filters more keys, as the PHP SDK does: `access_code`, `security_code`, `verification_code`, `recovery_code`, `passphrase`, `credential`, `encryption_key`, `license_key`, `clave`, `contraseña`, and keys that end with `pass` or `cvc`, for example `db_pass`. It also reads the words of `dbPass` and `cardNumber`.
 

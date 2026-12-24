@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import itertools
 import logging
+import re
 import types
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from mothtrap.serializer import MAX_KEYS, in_budget, safe_str
+from mothtrap.scrubber import FILTERED, split_key, squash_key
+from mothtrap.serializer import MAX_KEYS, serialize
 
 # The mark on a captured exception object.
 CAPTURED_MARKER = "__mothtrap_captured__"
@@ -46,24 +48,24 @@ _RECORD_FIELDS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) 
 
 # The names of a private field of the user, with no upper case, no "-" and no "_".
 _PRIVATE_USER_FIELDS = {
-    "send_user_email": ("email", "emailaddress", "mail"),
-    "send_user_name": (
-        "name",
-        "username",
-        "userlogin",
-        "firstname",
-        "middlename",
-        "lastname",
-        "fullname",
-        "displayname",
-        "givenname",
-        "familyname",
-        "surname",
-        "nickname",
-    ),
-    "send_user_ip": ("ip", "ipaddress", "ipaddr", "clientip", "remoteaddr", "remoteip"),
+    "send_user_email": "email emailaddress mail correo",
+    "send_user_name": "name username userlogin login firstname middlename lastname fullname "
+    "displayname givenname familyname surname nickname nombre apellido apellidos",
+    "send_user_ip": "ipaddress ipaddr clientip remoteaddr remoteip",
 }
-_OPTION_OF = {name: option for option, names in _PRIVATE_USER_FIELDS.items() for name in names}
+_OPTION_OF = {
+    name: option for option, names in _PRIVATE_USER_FIELDS.items() for name in names.split()
+}
+# A key with one of these words has a phone number, an address or a birth date.
+_CONTACT_WORDS = frozenset(
+    (
+        *("phone", "mobile", "telephone", "cellphone", "cell", "tel", "address", "street"),
+        *("birthday", "birthdate", "birth", "dob"),
+        *("telefono", "celular", "direccion", "calle", "nacimiento"),
+    )
+)
+_WORD = re.compile(r"[a-z]+")
+_IP_WORD = re.compile(r"(?<![a-z0-9])(?:ip|ips|ipv4|ipv6|remote_addr)(?![a-z0-9])")
 
 
 def attributes(error: BaseException) -> dict[str, Any]:
@@ -158,29 +160,58 @@ def record_extra(record: logging.LogRecord) -> dict[str, Any]:
 
 
 def custom_user_fields(
-    user: Mapping[Any, Any], known: Iterable[str], options: Any
+    user: Mapping[Any, Any], known: Mapping[str, str], options: Any
 ) -> tuple[dict[Any, Any], set[str]]:
     """The fields of the user that the protocol does not know, for ``user.data``.
 
-    An email address, a name and an IP address need their options there too. The second
-    value has the names of the options that removed a field.
+    An email address, a name and an IP address need their options there too. A phone number,
+    an address and a birth date become ``[Filtered]``. The second value has the options that
+    removed a field, also a field that the protocol knows.
     """
-    names = frozenset(known)
-    own = user.get("data")
-    top = ((key, value) for key, value in user.items() if key not in names)
-    explicit = own.items() if isinstance(own, dict) else ()
-    out: dict[Any, Any] = {}
-    removed: set[str] = set()
-    for key, value in itertools.chain(explicit, top):
-        name = key if isinstance(key, str) else in_budget(safe_str, key, 64)
-        option = _OPTION_OF.get(name.lower().replace("-", "").replace("_", "").replace(" ", ""))
-        if option is not None and not getattr(options, option):
-            removed.add(option)
-        elif len(out) >= MAX_KEYS:
-            break
-        else:
-            out.setdefault(key, value)
-    return out, removed
+    names = {name: option for name, option in known.items() if name in user}
+    removed = {
+        option
+        for name, option in names.items()
+        if option and isinstance(user[name], str) and not getattr(options, option)
+    }
+    moved = serialize(
+        dict(_limited((key, value) for key, value in user.items() if key not in names)),
+        max_depth=3,
+        max_nodes=500,
+    )
+    allowed = frozenset(squash_key(name) for name in options.scrub_allow)
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            name = squash_key(key)
+            option = "send_user_ip" if _IP_WORD.search(_words(key)) else _OPTION_OF.get(name)
+            if option is not None:
+                if getattr(options, option):
+                    out[key] = item
+                else:
+                    removed.add(option)
+            elif options.scrub and name not in allowed and _is_contact(key):
+                out[key] = FILTERED
+            else:
+                out[key] = clean(item)
+        return out
+
+    found: dict[Any, Any] = clean(moved)
+    return found, removed
+
+
+def _words(key: str) -> str:
+    """The words of the key with "_" between them, for example "last_login_ip"."""
+    return split_key(key.replace("IPv", "Ipv"))
+
+
+def _is_contact(key: str) -> bool:
+    return not _CONTACT_WORDS.isdisjoint(_WORD.findall(_words(key)))
 
 
 def _limited(items: Iterable[tuple[Any, Any]]) -> Iterable[tuple[Any, Any]]:

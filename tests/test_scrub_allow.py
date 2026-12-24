@@ -20,11 +20,14 @@ USUAL_KEYS = """
     session_minutes sessionMinutes session_count session_lifetime
     country_code countryCode currency_code postal_code zip_code error_code errorCode
     status_code statusCode country[code] error.code sort_key cache_key sort[key] cache.key
+    author[name] authored authorship token_lifetime tokens_limit sessions_count session_seconds
+    exception.code errors[code] zip[code] postal.code currency[code]
     boarding_pass boardingPass pass_rate passenger compass monkey keyboard design
 """.split()  # noqa: SIM905
 
 SECRET_KEYS = """
     auth authorization Authorization proxy-authorization authorize_url authorizer
+    authorizacion authorizor
     auth_token authToken oauth_token author_token authorToken authors[password]
     access_code accessCode security_code verification_code recovery_code otp_code otpCode
     session session_id sessionId session_key PHPSESSID token tokens access_token
@@ -32,6 +35,7 @@ SECRET_KEYS = """
     code key user[code] user.key oauth[code] api_key apiKey
     pass db_pass dbPass DBPass user_pass passphrase cvc cvv card[cvc]
     credential credentials encryption_key license_key private_key privateKey
+    SMTPPass userOTPCode coupon[code] pin_code authenticated max_tokens
     creditCard cardNumber userPin pin sid jwt dsn password contraseña clave
 """.split()  # noqa: SIM905
 

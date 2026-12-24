@@ -211,7 +211,13 @@ def test_the_extra_of_a_log_call(memory: mothtrap.MemoryTransport, log: logging.
     mothtrap.set_extra("order_id", 1)
     log.error("payment failed", extra={"order_id": 991, "api_token": "abc", "_private": 1})
     event = only_event(memory)
-    assert event["extra"] == {"cart": 1, "order_id": 991, "api_token": FILTERED}
+    # The value that the app set stays.
+    assert event["extra"] == {
+        "cart": 1,
+        "order_id": 1,
+        "log_order_id": 991,
+        "api_token": FILTERED,
+    }
     assert "exceptions" not in event
 
 
@@ -321,8 +327,13 @@ PRIVATE = {
     "name": "Ana",
     "first_name": "Ana",
     "lastName": "Gil",
+    "full-name": "Ana Gil",
+    "nickname": "ana",
     "ip_address": "10.0.0.1",
     "ip": "10.0.0.1",
+    "last_login_ip": "10.0.0.1",
+    "loginIPv4": "10.0.0.1",
+    "remote_addr": "10.0.0.1",
 }
 
 
@@ -331,10 +342,10 @@ def test_the_private_fields_of_the_user_obey_their_options(
 ) -> None:
     lines: list[str] = []
     start(memory, debug=True, logger=lines.append)
-    mothtrap.set_user({"id": 7, **PRIVATE, "data": {**PRIVATE, "plan": "pro"}})
+    mothtrap.set_user({"id": 7, **PRIVATE, "profile": {"first_name": "Ana", "level": 2}})
     lines.clear()
     mothtrap.capture_message("x")
-    assert only_event(memory)["user"] == {"id": 7, "data": {"plan": "pro"}}
+    assert only_event(memory)["user"] == {"id": 7, "data": {"profile": {"level": 2}}}
     assert len(lines) == 3
     for option in ("send_user_email", "send_user_name", "send_user_ip"):
         assert sum(option in line for line in lines) == 1
@@ -343,13 +354,55 @@ def test_the_private_fields_of_the_user_obey_their_options(
 
 def test_the_private_fields_with_their_options(memory: mothtrap.MemoryTransport) -> None:
     start(memory, send_user_email=True, send_user_name=True, send_user_ip=True)
-    mothtrap.set_user({"id": 7, **PRIVATE, "data": dict(PRIVATE)})
+    mothtrap.set_user({"id": 7, **PRIVATE})
     mothtrap.capture_message("x")
-    user = only_event(memory)["user"]
-    # The scrubber filters each email address in a free value.
-    assert user.pop("data") == {**PRIVATE, "email": FILTERED}
     top = ("email", "username", "name", "ip_address")
-    assert user == {"id": 7, **{name: PRIVATE[name] for name in top}}
+    assert only_event(memory)["user"] == {
+        "id": 7,
+        **{name: PRIVATE[name] for name in top},
+        "data": {name: value for name, value in PRIVATE.items() if name not in top},
+    }
+
+
+CONTACT = {
+    "phone": "5512345678",
+    "mobilePhone": "5512345678",
+    "address": {"city": "Puebla"},
+    "home_address": "x",
+    "street": "x",
+    "birthday": "2000-01-01",
+    "birth_date": "2000-01-01",
+    "dob": "2000-01-01",
+}
+
+
+def test_the_contact_data_of_the_user_is_filtered(memory: mothtrap.MemoryTransport) -> None:
+    start(memory)
+    mothtrap.set_user({"id": 7, **CONTACT, "city": "Puebla", "tel": "1", "hotel": "Sol"})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"]["data"] == {
+        **dict.fromkeys(CONTACT, FILTERED),
+        "city": "Puebla",
+        "tel": FILTERED,
+        "hotel": "Sol",
+    }
+    memory.clear()
+    start(memory, scrub_allow=["birthday", "home-address"])
+    mothtrap.set_user({"birthday": "2000-01-01", "home_address": "x", "phone": "1"})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"]["data"] == {
+        "birthday": "2000-01-01",
+        "home_address": "x",
+        "phone": FILTERED,
+    }
+
+
+def test_the_data_that_the_app_wrote_itself_stays(memory: mothtrap.MemoryTransport) -> None:
+    start(memory)
+    data = {"name": "Ana", "phone": "5512345678", "plan": "pro"}
+    mothtrap.set_user({"id": 7, "data": data})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"] == {"id": 7, "data": data}
 
 
 def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
@@ -364,3 +417,70 @@ def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
     user = only_event(sdk)["user"]
     assert user["id"] == 1
     assert len(user["data"]) <= 101
+
+
+# The size
+
+
+LARGE = {f"k{n}": "x" * 1000 for n in range(2000)}
+SMALL = {f"old{n}": "y" * 900 for n in range(90)}
+
+
+@pytest.mark.parametrize("part", ["exception", "extra", "message", "notes", "user", "all"])
+def test_2_mb_of_new_data_never_cost_the_data_of_the_app(
+    memory: mothtrap.MemoryTransport, part: str
+) -> None:
+    start(memory, logging_event_level=logging.ERROR, send_exception_properties=True)
+    parts = {part, *(("exception", "extra", "message", "notes", "user") if part == "all" else ())}
+    for key, value in SMALL.items():
+        mothtrap.set_extra(key, value)
+    mothtrap.set_context("shop", {"cart": "z" * 1000})
+    # The contexts of the app are near the limit of 1 MiB.
+    for number in range(8):
+        big = {f"c{n}": "z" * 1000 for n in range(90)}
+        mothtrap.set_context(f"app{number}", big)
+    mothtrap.set_user({"id": 7, "data": {"plan": "pro"}, **(LARGE if "user" in parts else {})})
+    nested: dict[str, Any] = {f"group{n}": [LARGE] * 100 for n in range(100)}
+    fields = nested if "exception" in parts else {}
+    error = ApiError(**fields)
+    if "notes" in parts:
+        error.__notes__ = ["n" * 20_000] * 100  # type: ignore[attr-defined]
+    logging.getLogger("tests.data").error(
+        "m" * 2_000_000 if "message" in parts else "m",
+        exc_info=raised(error),
+        extra=nested if "extra" in parts else {},
+    )
+    event = only_event(memory)
+    assert {key: event["extra"][key] for key in SMALL} == SMALL
+    assert event["contexts"]["shop"] == {"cart": "z" * 1000}
+    assert len(event["contexts"]["app7"]) == 90
+    assert event["user"]["id"] == 7
+    assert event["user"]["data"]["plan"] == "pro"
+    assert event["exceptions"][0]["frames"]
+
+
+def test_slow_new_data_does_not_use_the_time_of_the_data_of_the_app(
+    memory: mothtrap.MemoryTransport, log: logging.Logger
+) -> None:
+    class Slow:
+        def __repr__(self) -> str:
+            time.sleep(0.06)
+            return "slow"
+
+    class Fast:
+        def __repr__(self) -> str:
+            return "fast"
+
+    mothtrap.set_extra("mine", Fast())
+    mothtrap.set_context("mine", {"value": Fast()})
+    log.error("x", extra={f"slow{n}": Slow() for n in range(50)})
+    event = only_event(memory)
+    assert event["extra"]["mine"] == "fast"
+    assert event["contexts"]["mine"] == {"value": "fast"}
+
+
+def test_the_tags_option_never_cost_a_tag_of_the_app(memory: mothtrap.MemoryTransport) -> None:
+    start(memory, tags={f"t{n}": n for n in range(300)})
+    mothtrap.set_tag("mine", "yes")
+    mothtrap.capture_message("x")
+    assert only_event(memory)["tags"]["mine"] == "yes"

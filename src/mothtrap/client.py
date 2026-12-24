@@ -57,13 +57,15 @@ from mothtrap.serializer import (
     serialize,
     type_name_of,
 )
-from mothtrap.transport import REFUSED, BackgroundWorker, HttpTransport, SendState, Transport
+from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
 # The longest search in a chain of exceptions.
 MAX_CAUSES = 50
 # The types of a user id, in addition to str and int.
 _ID_TYPES = (uuid.UUID, decimal.Decimal)
+# The budget of the data that the SDK finds itself, for each part of the event.
+MAX_ADDED_NODES = 500
 BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "debug")
 
 _NO_BUDGET = nullcontext()
@@ -110,6 +112,8 @@ class Client:
         self._processors: list[EventProcessor] = []
         self._last_event_id: str | None = None
         self.state: SendState | None = None
+        # Why the SDK has no transport, for the debug log.
+        self._off_cause = "that the option enabled is false"
         self.transport = self._make_transport()
         self._worker: BackgroundWorker | None = None
         if self.transport is not None:
@@ -131,6 +135,10 @@ class Client:
     @property
     def last_event_id(self) -> str | None:
         return self._last_event_id
+
+    @property
+    def integration_names(self) -> tuple[str, ...]:
+        return tuple(self._integrations)
 
     def add_integration(self, name: str) -> None:
         """Names an active integration in ``sdk.integrations``."""
@@ -311,11 +319,11 @@ class Client:
         token = start_work(work)
         try:
             if not self.options.enabled:
-                self.logger.lost("the option enabled")
+                self.logger.lost("that the option enabled is false")
                 return None
             worker = self._worker
             if worker is None:
-                self.logger.lost("that the SDK has no valid URL and key")
+                self.logger.lost(self._off_cause)
                 return None
             with repr_budget() if self.rules.messages else _NO_BUDGET:
                 try:
@@ -370,11 +378,7 @@ class Client:
         found.setdefault("type", "generic")
         found.setdefault("handled", True)
         event = self.events.from_exception(error, found, normalize_level(level, "error"))
-        properties = exception_fields(error, self.options.send_exception_properties)
-        if properties:
-            event["contexts"]["exception"] = properties
         event.update(more)
-        self._add_extra(event, record, error)
         hint: Hint = {"exception": error}
         if record is not None:
             hint["log_record"] = record
@@ -393,33 +397,7 @@ class Client:
         text = message if isinstance(message, str) else safe_str(message, MAX_EVENT_BYTES)
         event = self.events.from_message(text, normalize_level(level, "info"), params, formatted)
         event.update(more)
-        self._add_extra(event, record)
         return event, {} if record is None else {"log_record": record}
-
-    def _add_extra(
-        self,
-        event: Event,
-        record: logging.LogRecord | None,
-        error: BaseException | None = None,
-    ) -> None:
-        """Adds the values of ``extra=`` of the log call, its text, and the exception notes.
-
-        The value of the app with the same name stays.
-        """
-        extra = {} if record is None else record_extra(record)
-        notes: list[str] = []
-        if error is not None:
-            notes = exception_notes(link[0] for link in exception_tree(error))
-        found: dict[str, Any] = {}
-        if notes or (record is not None and error is not None):
-            taken = {*get_global_scope().extra, *read_scope().extra, *extra}
-            if record is not None:
-                name = "record_message" if "log_message" in taken else "log_message"
-                found[name] = in_budget(record_text, record)
-            if notes:
-                found["exception_notes" if "notes" in taken else "notes"] = notes
-        if found or extra:
-            event["extra"] = {**found, **extra}
 
     def add_breadcrumb(
         self,
@@ -477,7 +455,16 @@ class Client:
                 pass
             return False
 
-    def flush_before_exit(self) -> None:
+    @property
+    def has_unsent(self) -> bool:
+        return self._worker is not None and self._worker.has_unsent
+
+    def send_at_once(self) -> None:
+        """Sends each event with no wait for a batch. A signal can end this process."""
+        if self._worker is not None:
+            self._worker.sends_at_once = True
+
+    def flush_before_exit(self, timeout: float | None = None) -> bool:
         """Sends the queued events when a server stops, for up to ``shutdown_timeout``.
 
         The process can end with a signal after that. Then Python calls no exit handler,
@@ -485,10 +472,13 @@ class Client:
         """
         try:
             worker = self._worker
-            if worker is not None and not worker.flush_before_exit(self.options.shutdown_timeout):
+            limit = self.options.shutdown_timeout if timeout is None else timeout
+            if worker is not None and not worker.flush_before_exit(limit):
                 worker.report_unsent()
+                return False
         except Exception as failure:
             self.logger.failure("flush", failure)
+        return True
 
     def finish_child(self) -> None:
         """``close()`` for a child process of ``multiprocessing``, but the client stays open.
@@ -533,7 +523,7 @@ class Client:
         if state.is_paused():
             cause = "an outage pause"
         elif state.disabled_reason() is not None:
-            cause = REFUSED
+            cause = state.refusal_cause()
         elif state.is_blocked("event"):
             cause = "a rate limit"
         else:
@@ -633,8 +623,10 @@ class Client:
                 self.logger.lost("an event processor")
                 return None
             event = changed
+        source = event.get("user")
         event = self._filter_user(event)
         event = self._apply_budget(event)
+        added = self._add_found_data(event, hint, source)
         if self.options.scrub:
             event = self._scrub(event)
         before = self.options.before_send
@@ -648,17 +640,59 @@ class Client:
                 self.logger.lost("the option before_send")
                 return None
             event = self._apply_budget(changed)
-        return self._fit_size(event)
+        return self._fit_size(event, added)
+
+    def _add_found_data(self, event: Event, hint: Hint, user: Any) -> dict[str, list[str]]:
+        """Adds the data that the SDK finds itself: on the exception, the log record and the user.
+
+        The data that the app set comes first. It already used its budget of time and of
+        values, and it keeps its names. Returns the new names, so that ``_fit_size()`` can
+        remove this data before the data of the app.
+        """
+        error, record = hint.get("exception"), hint.get("log_record")
+        added: dict[str, list[str]] = {"contexts": [], "extra": [], "user": []}
+        contexts = event.get("contexts", {})
+        if isinstance(error, BaseException) and "exception" not in contexts:
+            properties = exception_fields(error, self.options.send_exception_properties)
+            if properties:
+                _add_values(contexts, {"exception": properties}, added["contexts"])
+                event["contexts"] = contexts
+        found: dict[str, Any] = {}
+        if isinstance(error, BaseException):
+            if record is not None:
+                message = event.get("message")
+                found["log_message"] = message.get("formatted") if isinstance(message, dict) else ""
+            notes = exception_notes(link[0] for link in exception_tree(error))
+            if notes:
+                found["notes"] = notes
+        extra = event.get("extra", {})
+        _add_values(extra, found, added["extra"], "exception_")
+        if record is not None:
+            _add_values(extra, record_extra(record), added["extra"], "log_")
+        if extra:
+            event["extra"] = extra
+        if isinstance(user, dict):
+            moved, removed = custom_user_fields(user, _USER_FIELDS, self.options)
+            for option in sorted(removed):
+                self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
+            if moved:
+                kept = event.setdefault("user", {})
+                _add_values(kept.setdefault("data", {}), moved, added["user"])
+        return added
 
     def _apply_scopes(self, event: Event, base: Scope, current: Scope) -> Event:
         user = current.user if current.user is not None else base.user
         if user is not None and "user" not in event:
             event["user"] = dict(user)
-        for name, first in (("tags", self._tags), ("extra", {})):
-            merged = {**first, **getattr(base, name), **getattr(current, name)}
+        for name in ("tags", "extra"):
+            merged = {**getattr(base, name), **getattr(current, name)}
             own = event.get(name)
             if isinstance(own, dict):
                 merged.update(own)
+            if name == "tags":
+                # The option comes last, because an event has a maximum number of tags.
+                for key, value in self._tags.items():
+                    merged.setdefault(key, value)
             if merged:
                 event[name] = merged
         own_contexts = event.get("contexts")
@@ -740,14 +774,8 @@ class Client:
                 out["name"] = cut(user["name"], 256)
         if options.send_user_ip and isinstance(user.get("ip_address"), str):
             out["ip_address"] = cut(user["ip_address"], 45)
-        data, removed = custom_user_fields(user, _USER_FIELDS, options)
-        if data:
-            out["data"] = data
-        for name, option in _USER_FIELDS.items():
-            if option and isinstance(user.get(name), str) and not getattr(options, option):
-                removed.add(option)
-        for option in sorted(removed):
-            self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
+        if isinstance(user.get("data"), dict):
+            out["data"] = user["data"]
         if out:
             event["user"] = out
         else:
@@ -954,15 +982,17 @@ class Client:
             frame["context"] = context
         return frame
 
-    def _fit_size(self, event: Event) -> tuple[Event, int] | None:
+    def _fit_size(self, event: Event, added: dict[str, list[str]]) -> tuple[Event, int] | None:
         """Makes sure that the JSON of the event is 1 MiB or less.
 
-        It removes the least useful data first.
+        It removes the least useful data first. The data that the SDK found itself goes
+        before the data of the app.
         """
         size = _size(event)
         if size <= MAX_EVENT_BYTES:
             return event, size
         steps: list[Callable[[Event], Event]] = [
+            lambda value: _drop_added(value, added),
             lambda value: _map_frames(value, lambda frame: _without(frame, "vars")),
             _drop_body,
             _last_breadcrumbs,
@@ -988,7 +1018,9 @@ class Client:
             return options.transport
         if not options.enabled:
             return None
+        self._off_cause = "that the URL or the key is not valid"
         if not options.url or not options.key:
+            self._off_cause = "that MOTHTRAP_URL or MOTHTRAP_KEY has no value"
             self.logger.error(
                 "The SDK has no URL or no key, so it sends nothing. "
                 "Set MOTHTRAP_URL and MOTHTRAP_KEY."
@@ -1086,6 +1118,41 @@ def _map_frames(event: Event, change: Callable[[Any], Any]) -> Event:
         frames = [change(frame) for frame in stacktrace["frames"]]
         event = {**event, "stacktrace": {"frames": frames}}
     return event
+
+
+def _add_values(
+    target: dict[str, Any], values: Mapping[str, Any], names: list[str], prefix: str = ""
+) -> None:
+    """Adds values with a small budget. A name that ``target`` has gets the prefix.
+
+    With no prefix, only the value of ``target`` stays.
+    """
+    if not values:
+        return
+    copy = serialize(values, max_nodes=MAX_ADDED_NODES)
+    for key, value in copy.items():
+        name = key if key not in target else f"{prefix}{key}"
+        if name in target or len(target) >= MAX_KEYS:
+            continue
+        target[name] = value
+        names.append(name)
+
+
+def _drop_added(event: Event, added: dict[str, list[str]]) -> Event:
+    """Removes the data that the SDK found itself."""
+    out = dict(event)
+    for part, names in added.items():
+        holder = out.get(part)
+        inner = holder.get("data") if part == "user" and isinstance(holder, dict) else holder
+        if not names or not isinstance(inner, dict):
+            continue
+        rest = {key: value for key, value in inner.items() if key not in names}
+        out[part] = {**holder, "data": rest} if part == "user" else rest  # type: ignore[dict-item]
+        if part == "user" and not rest:
+            del out[part]["data"]
+        if not out[part]:
+            del out[part]
+    return out
 
 
 def _drop_body(event: Event) -> Event:
