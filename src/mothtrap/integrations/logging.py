@@ -24,7 +24,7 @@ import logging
 import sys
 from typing import Any
 
-from mothtrap._logger import LOGGER_NAME, is_busy
+from mothtrap._logger import LOGGER_NAME, is_busy, raise_time_limit
 from mothtrap.event import record_text
 from mothtrap.serializer import cut, in_budget, safe_str, serialize
 
@@ -65,7 +65,8 @@ class MothtrapHandler(logging.Handler):
         """Calls ``emit()`` with no lock, so a thread never waits for another one."""
         try:
             found = self.filter(record)
-        except Exception:
+        except Exception as failure:
+            raise_time_limit(failure)
             return False
         if not found:
             return False
@@ -81,6 +82,7 @@ class MothtrapHandler(logging.Handler):
                 self.event_level is not None
                 and level >= self.event_level
                 and not _is_django_client_error(record)
+                and not _is_celery_failure(record)
             ):
                 result = _EVENT
             elif self.breadcrumb_level is not None and level >= self.breadcrumb_level:
@@ -109,9 +111,9 @@ class MothtrapHandler(logging.Handler):
                     level=level,
                     timestamp=record.created,
                 )
-        except Exception:
+        except Exception as failure:
             # The SDK never throws into the app, also not from a log call.
-            pass
+            raise_time_limit(failure)
 
     def _capture(self, client: Any, record: logging.LogRecord) -> None:
         """Gives the client a function that builds the message.
@@ -153,6 +155,12 @@ def _is_django_client_error(record: logging.LogRecord) -> bool:
     return integration is not None and bool(integration.is_client_error(error))
 
 
+def _is_celery_failure(record: logging.LogRecord) -> bool:
+    """True for a line of Celery about a failed task. The Celery integration sends it."""
+    integration = sys.modules.get("mothtrap.integrations.celery")
+    return integration is not None and bool(integration.is_failure_record(record))
+
+
 def _fields(record: logging.LogRecord) -> dict[str, Any]:
     """The fields that the event gets from the record. It runs in the repr() budget."""
     message: dict[str, Any] = {"formatted": cut(in_budget(record_text, record), 8192)}
@@ -186,7 +194,8 @@ def _params(record: logging.LogRecord) -> list[Any]:
 def _reaches_root(logger: Any) -> bool:
     while logger is not None and logger.parent is not None:
         if not logger.propagate:
-            return False
+            integration = sys.modules.get("mothtrap.integrations.celery")
+            return integration is not None and bool(integration.is_task_logger(logger.name))
         logger = logger.parent
     # A logger that the app made by hand has no parent and is not the root logger.
     return logger is logging.root
@@ -202,8 +211,8 @@ def _wrapper(self: logging.Logger, record: logging.LogRecord) -> None:
             try:
                 if _reaches_root(self):
                     handler.handle(record)
-            except Exception:
-                pass
+            except Exception as failure:
+                raise_time_limit(failure)
 
 
 # An app can walk the stack to find the caller of a log line, as the recipe of

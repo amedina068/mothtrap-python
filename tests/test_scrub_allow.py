@@ -122,6 +122,15 @@ def test_a_private_key_in_free_text() -> None:
     assert Scrubber().scrub_text(public) == public
 
 
+def test_a_uuid_is_not_a_card_number() -> None:
+    uuid = "bfcb329b-0665-4f50-9416-6426302d4dc1"
+    assert Scrubber().scrub_text(f"task {uuid} failed") == f"task {uuid} failed"
+    assert Scrubber().scrub(uuid) == uuid
+    # The same digits outside a UUID, and a card number next to a UUID.
+    assert Scrubber().scrub_text("50-9416-6426302") == FILTERED
+    assert Scrubber().scrub_text(f"{uuid}, 4111-1111-1111-1111") == f"{uuid}, {FILTERED}"
+
+
 def test_scrub_allow_applies_to_each_part_of_the_event(memory: mothtrap.MemoryTransport) -> None:
     mothtrap.init(
         transport=memory,

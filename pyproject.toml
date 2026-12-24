@@ -37,6 +37,7 @@ django = ["django>=4.2"]
 flask = ["flask>=2.3"]
 fastapi = ["fastapi>=0.100"]
 starlette = ["starlette>=0.27"]
+celery = ["celery>=5.3"]
 
 [project.urls]
 Homepage = "https://mothtrap.amedina.me"
@@ -48,6 +49,7 @@ Author = "https://amedina.me"
 [dependency-groups]
 dev = [
   "build>=1.2",
+  "celery>=5.3",
   "coverage[toml]>=7.6",
   "django>=4.2",
   "fastapi>=0.100",
@@ -102,8 +104,13 @@ files = ["src", "tests", "contract/drivers/python-plain"]
 warn_unreachable = true
 
 [[tool.mypy.overrides]]
-module = ["django.*", "flask.*", "starlette.*", "fastapi.*", "werkzeug.*"]
+module = ["django.*", "flask.*", "starlette.*", "fastapi.*", "werkzeug.*", "celery.*", "billiard.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "tests.test_celery"
+disallow_untyped_decorators = false
+disallow_untyped_calls = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

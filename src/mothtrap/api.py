@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import atexit
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from mothtrap import _fork
+from mothtrap._logger import raise_time_limit
 from mothtrap.client import Client
 from mothtrap.options import (
     MAX_QUEUE_BYTES,
@@ -178,6 +180,16 @@ def init(
         excepthook.uninstall()
     if logging_integration.install(options.logging_breadcrumb_level, options.logging_event_level):
         client.add_integration("logging")
+    celery = sys.modules.get("mothtrap.integrations.celery")
+    if (options.register_error_handlers and "celery" in sys.modules) or (
+        celery is not None and celery.is_explicit()
+    ):
+        try:
+            from mothtrap.integrations import celery as celery_integration
+
+            celery_integration.connect(client)
+        except Exception as error:
+            client.logger.failure("The Celery integration", error)
     try:
         multiprocessing_integration.connect()
     except Exception as error:
@@ -236,7 +248,8 @@ def capture_exception(
         return None
     try:
         return client.capture_exception(error, level=level, mechanism=mechanism)
-    except Exception:  # The app is near the recursion limit.
+    except Exception as failure:  # For example, the app is near the recursion limit.
+        raise_time_limit(failure)
         return None
 
 
@@ -251,7 +264,8 @@ def capture_message(
         return None
     try:
         return client.capture_message(message, level, params)
-    except Exception:
+    except Exception as failure:
+        raise_time_limit(failure)
         return None
 
 
@@ -262,7 +276,8 @@ def capture_event(event: dict[str, Any]) -> str | None:
         return None
     try:
         return client.capture_event(event)
-    except Exception:
+    except Exception as failure:
+        raise_time_limit(failure)
         return None
 
 
@@ -280,8 +295,8 @@ def add_breadcrumb(
         return
     try:
         client.add_breadcrumb(message, category, type=type, level=level, data=data)
-    except Exception:
-        pass
+    except Exception as failure:
+        raise_time_limit(failure)
 
 
 def _change_scope(change: Callable[[Scope], None]) -> None:
@@ -291,6 +306,7 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
     try:
         change(writable_scope())
     except Exception as failure:
+        raise_time_limit(failure)
         try:
             client.logger.failure("The change of the scope", failure)
         except Exception:

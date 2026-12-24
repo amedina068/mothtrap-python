@@ -185,7 +185,7 @@ def get_global_scope() -> Scope:
     return _global
 
 
-def _store(scope: Scope) -> Scope:
+def store_scope(scope: Scope) -> Scope:
     """Makes the scope the current one, except when that can crash the interpreter.
 
     In a collection, only code such as a ``__del__`` runs. Its change is lost, for
@@ -207,16 +207,16 @@ def get_current_scope() -> Scope:
     To change it, use the module functions (for example
     ``mothtrap.set_tag()``) or ``new_scope()``.
     """
-    return _current.get() or _store(Scope()._claim())
+    return _current.get() or store_scope(Scope()._claim())
 
 
 def writable_scope() -> Scope:
     """The current scope, or a copy of it when another thread or task owns it."""
     scope = _current.get()
     if scope is None:
-        return _store(Scope()._claim())
+        return store_scope(Scope()._claim())
     if not scope._is_owned():
-        return _store(scope.copy()._claim())
+        return store_scope(scope.copy()._claim())
     return scope
 
 
@@ -286,11 +286,12 @@ def isolation_scope() -> _Block:
     The new scope is a copy of the current scope with no breadcrumbs, no user
     and no request. The framework integrations use it for each request.
     """
-    return _Block(_isolated)
+    return _Block(lambda: isolated_copy(get_current_scope()))
 
 
-def _isolated() -> Scope:
-    scope = get_current_scope().copy()
+def isolated_copy(scope: Scope) -> Scope:
+    """A copy with no breadcrumbs, no user and no request, for a new unit of work."""
+    scope = scope.copy()
     scope.breadcrumbs.clear()
     scope.user = None
     scope.request_factory = None

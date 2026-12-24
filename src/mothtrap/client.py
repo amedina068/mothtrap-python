@@ -24,7 +24,7 @@ from mothtrap._app_data import (
     exception_notes,
     record_extra,
 )
-from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
+from mothtrap._logger import SdkLogger, Work, end_work, is_busy, raise_time_limit, start_work
 from mothtrap._request import RequestInfo, trace_from
 from mothtrap._rules import Rules
 from mothtrap._version import PACKAGE_NAME, SDK_NAME, VERSION
@@ -205,6 +205,7 @@ class Client:
                 marked=error,
             )
         except Exception as failure:
+            raise_time_limit(failure)
             # Near the recursion limit, also the logger can fail.
             try:
                 self.logger.failure("capture_exception", failure)
@@ -268,6 +269,7 @@ class Client:
                 refusal, self._message_event, message, level, params, formatted, fields, record
             )
         except Exception as failure:
+            raise_time_limit(failure)
             try:
                 self.logger.failure("capture_message", failure)
             except Exception:
@@ -289,6 +291,7 @@ class Client:
         try:
             return self._capture(refusal, lambda: (dict(event), hint or {}))
         except Exception as failure:
+            raise_time_limit(failure)
             try:
                 self.logger.failure("capture_event", failure)
             except Exception:
@@ -432,6 +435,7 @@ class Client:
                 try:
                     changed = before(crumb, hint or {})
                 except Exception as failure:
+                    raise_time_limit(failure)
                     self._hook_failure("before_breadcrumb", failure, "breadcrumb")
                     return
                 if changed is None:
@@ -439,6 +443,7 @@ class Client:
                 crumb = changed
             writable_scope().add_breadcrumb(crumb)
         except Exception as failure:
+            raise_time_limit(failure)
             try:
                 self.logger.failure("add_breadcrumb", failure)
             except Exception:
@@ -617,6 +622,7 @@ class Client:
             try:
                 changed = processor(event, hint)
             except Exception as failure:
+                raise_time_limit(failure)
                 self._hook_failure("An event processor", failure, "event")
                 return None
             if changed is None:
@@ -634,6 +640,7 @@ class Client:
             try:
                 changed = before(event, hint)
             except Exception as failure:
+                raise_time_limit(failure)
                 self._hook_failure("before_send", failure, "event")
                 return None
             if changed is None:

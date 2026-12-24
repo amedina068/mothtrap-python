@@ -203,6 +203,9 @@ _BEARER = re.compile(r"\s*bearer\s+\S", re.IGNORECASE)
 
 _CARD = re.compile(r"[0-9](?:[ -]?[0-9]){12,18}")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_UUID_IN_TEXT = re.compile(
+    r"(?<![0-9a-f])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![0-9a-f])", re.IGNORECASE
+)
 _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
@@ -511,7 +514,15 @@ def _filter_web_tokens(text: str) -> str:
 
 def _card_replacement(match: re.Match[str]) -> str:
     digits = "".join(char for char in match.group(0) if char.isdigit())
-    return FILTERED if _luhn(digits) else match.group(0)
+    if not _luhn(digits) or ("-" in match.group(0) and _is_in_uuid(match)):
+        return match.group(0)
+    return FILTERED
+
+
+def _is_in_uuid(match: re.Match[str]) -> bool:
+    """True for a part of a UUID. About 1 of 500 task ids has the digits of a card number."""
+    around = match.string[max(0, match.start() - 36) : match.end() + 36]
+    return any(match.group(0) in found for found in _UUID_IN_TEXT.findall(around))
 
 
 def _luhn(digits: str) -> bool:

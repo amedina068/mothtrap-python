@@ -22,13 +22,25 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - With `debug`, the SDK logs one line for each event that does not go out, with the cause. The line has no data of the event.
 - An event that your code captures in an endpoint of FastAPI or Starlette has the route as its transaction. Before, only an event of an unhandled exception had it.
 
+- The Celery integration, for Celery 5.3 and later. `init()` turns it on when the app imported Celery before. Each task has its own scope with the task name as the transaction, the tag `celery_task_id` and the context `job`. It never sends the arguments of a task.
+- A failed Celery task makes one event with `handled` false, also when `logging_event_level` is set. `Retry`, `Ignore`, `Reject` and the exceptions in `throws` make none. Before, an app without `logging_event_level` got no event.
+- A hard time limit and a lost child process of Celery make one event each.
+- A child process of Celery sends its events before it ends, also with `--max-tasks-per-child=1`. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
+
 ### Changed
 
+- With `logging_event_level`, the event of a failed Celery task had `handled` true and the text of the log line. It now comes from the exception only, and a time limit or a lost child process groups by the task name. Thus Mothtrap can make a new issue for it.
+- In a Celery worker, the lines of `get_task_logger()` are now breadcrumbs or events, as the lines of other loggers are.
 - The ignore rules apply before `sample_rate`.
 - A field of the user that the protocol does not know, for example `plan`, goes out in `user.data`. Before, the SDK removed it.
 - A name, an email address and an IP address in these custom fields, for example `first_name`, need `send_user_name`, `send_user_email` and `send_user_ip`. A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key.
 - The scrubber keeps the values of usual keys: `author`, `author_id`, `authors`, `token_count`, `session_minutes`, `country[code]`, `error.code`, `sort[key]`, `cache.key` and similar keys. Before, they became `[Filtered]`.
 - The scrubber filters more keys, as the PHP SDK does: `access_code`, `security_code`, `verification_code`, `recovery_code`, `passphrase`, `credential`, `encryption_key`, `license_key`, `clave`, `contraseña`, and keys that end with `pass` or `cvc`, for example `db_pass`. It also reads the words of `dbPass` and `cardNumber`.
+
+### Fixed
+
+- The scrubber took the digits of about 1 of 500 UUIDs for a card number, and changed the UUID.
+- The SDK kept the `SoftTimeLimitExceeded` of Celery when it rose in a line of the SDK. Then the task ran until its hard limit.
 
 ## [0.3.0] - 2026-12-24
 

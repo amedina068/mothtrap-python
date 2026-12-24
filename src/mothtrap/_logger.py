@@ -58,6 +58,17 @@ def end_work(old: weakref.ref[Work] | None) -> None:
     _marks.restore(old)
 
 
+def raise_time_limit(error: BaseException) -> None:
+    """Raises the soft time limit of a Celery task again.
+
+    A signal handler raises it at a random line, also at a line of the SDK. If the SDK
+    keeps it, the task runs until its hard limit.
+    """
+    limit = getattr(sys.modules.get("billiard.exceptions"), "SoftTimeLimitExceeded", None)
+    if limit is not None and isinstance(error, limit):
+        raise error
+
+
 class SdkLogger:
     """Logs the problems of the SDK itself.
 
