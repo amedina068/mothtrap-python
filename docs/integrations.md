@@ -33,9 +33,26 @@ The integration works with Celery 5.3 and later, and with the pools prefork, thr
 - An event for a killed child process comes 10 seconds later.
 - A task that calls `sys.exit()` makes an event only in the pool prefork of Celery 5.7 and later.
 
+## RQ
+
+The integration works with RQ 1.16 and later, and with `Worker`, `SimpleWorker` and `SpawnWorker`.
+
+- Import `rq` before you call `init()`. If you cannot, for example in the settings of Django, add `from mothtrap.integrations import rq; rq.setup()` after `init()`.
+- A failed job makes one event. The transaction is the function name, and the tag `rq_job_id` has the id of the job. A job with retries makes one event, when no retry is left.
+- Each job starts with a clean scope. It has the tags that the worker process set before the job.
+- A child process sends its events before it ends. When Mothtrap is down, only the first child waits, for `shutdown_timeout` or less.
+- `SpawnWorker` starts a new Python for each job. Call `init()` also in the module of the job. When Mothtrap is down, each failed job waits for `shutdown_timeout` or less.
+- If only the module of the job calls `init()`, a lost child process makes no event, and each child waits when Mothtrap is down.
+- The SDK drops the log lines of `rq.worker` that have the arguments of a job.
+- A job that returns `Retry` makes no event.
+
 ## asyncio
 
 A task that fails and that no code awaits makes one event, when Python removes the task. The event has only the data of the global scope. If your app has its own exception handler on the loop, capture the exception there.
+
+## Uncaught exceptions
+
+If a library replaces `sys.excepthook` after `init()`, as Typer and rich do, the SDK captures the exception at the exit of the process.
 
 ## Threads
 
@@ -70,4 +87,5 @@ The [README](../README.md#signals) has the signal handler for a script or a work
 - The event keeps the `%s` template of the record, so Mothtrap groups the events of one log call.
 - The level of each logger applies first. The SDK does not get a record that its logger drops.
 - To turn the integration off, set `logging_breadcrumb_level` and `logging_event_level` to `None`.
+- A level can be a number or a name, for example `"ERROR"` in the `dictConfig` of `MothtrapHandler`.
 - The SDK wraps `logging.Logger.callHandlers`. It adds no handler to the root logger, and `close()` removes the wrapper.

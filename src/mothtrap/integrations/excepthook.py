@@ -57,6 +57,22 @@ def _sys_hook(
         previous(error_type, error, tb)
 
 
+def capture_last() -> None:
+    """Captures the exception that ended the program, when another hook got it.
+
+    A library can replace ``sys.excepthook`` after ``init()``, for example to print the
+    traceback in color. Python keeps the last exception in ``sys``. An interactive session
+    also does it, for each error that the user typed.
+    """
+    if not _installed or sys.excepthook is _sys_hook or hasattr(sys, "ps1"):
+        return
+    error = getattr(sys, "last_exc", None)  # Python 3.12 and later.
+    if error is None:
+        error = getattr(sys, "last_value", None)
+    if isinstance(error, BaseException) and not isinstance(error, (KeyboardInterrupt, SystemExit)):
+        _capture(error, "excepthook")
+
+
 def _threading_hook(args: threading.ExceptHookArgs) -> None:
     error = args.exc_value
     previous = _previous_threading or threading.__excepthook__

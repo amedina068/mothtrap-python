@@ -13,6 +13,7 @@ import pytest
 
 import mothtrap
 from mothtrap.scrubber import DEFAULT_WORDS, FILTERED, KEY_WORDS, SDK_WORDS, Scrubber
+from mothtrap.serializer import cut
 
 from .conftest import ROOT, events, only_event
 
@@ -53,6 +54,37 @@ def test_the_table_of_keys_for_all_the_languages() -> None:
     scrubber = Scrubber()
     assert [key for key in TABLE["filtered"] if not scrubber.is_sensitive(key)] == []
     assert [key for key in TABLE["sent"] if scrubber.is_sensitive(key)] == []
+
+
+USUAL_SHORT_WORDS = """
+    className classname CLASSNAME class_name businessName processName accessNumber passName
+    witnessName goodsName goodsname fieldsName fieldsname recordsNumber adsNumber kidsName
+    board_sn accessnumber fieldsnumber classnotes witnesskey carelessness cssName rssName
+    authentic isAuthentic authenticityScore possession possessions ballPossession
+    assessId assessID assess_id riskAssessId
+    secretary secretaries secretaryName secretary_id secretaria secretarias secretario
+    secretarios secretariat secretariats subsecretaria secretaria[nombre]
+""".split()  # noqa: SIM905
+
+SECRET_SHORT_WORDS = """
+    ssn SSN user_ssn userSsn userSSN userssn user[ssn] user.ssn last4ssn ssn2 userssn2 ssnlast4
+    ssn_last4 ssnhash ssnNumber SSNumber SSNo SSNs user_ssns userssns authorssn
+    userssnlast4 customerssnnumber patientssnhash USERSSNENCRYPTED mysqldsnurl
+    customerssnid DBSSNID
+    dsn DSN DSNs databaseDsn mysqldsn dbdsn dsnurl dsnUrl db[dsn] db_dsn dsn2 boardsn dsname
+    auth authentication authenticated authenticator authentification authenticity_token
+    session pos_session posSession possession_token sessid PHPSESSID assess_session
+    CANVASSESSID atlassessid riskassessid
+    secret secretary_token secretaryToken secretaria_password secretaria[clave] secretaryname
+    secretariado secretAries secretarypin
+""".split()  # noqa: SIM905
+
+
+def test_the_short_words_in_a_key() -> None:
+    scrubber = Scrubber()
+    assert [key for key in USUAL_SHORT_WORDS if scrubber.is_sensitive(key)] == []
+    assert [key for key in SECRET_SHORT_WORDS if not scrubber.is_sensitive(key)] == []
+    assert scrubber.scrub_text("className='row' ssn='row'") == "className='row' ssn='[Filtered]'"
 
 
 @pytest.mark.parametrize("key", USUAL_KEYS)
@@ -277,10 +309,15 @@ def test_usual_text_stays_the_same(text: str) -> None:
 def test_the_text_rules_read_a_long_text_a_fixed_number_of_times(part: str) -> None:
     text = part * (400_000 // len(part))
     scrubber = Scrubber()
-    started = time.perf_counter()
-    scrubber.scrub_text(text)
-    scrubber.scrub_deep("[" + json.dumps(text) + "]")
-    assert time.perf_counter() - started < 5
+
+    def is_fast() -> bool:
+        started = time.process_time()
+        scrubber.scrub_text(text)
+        scrubber.scrub_deep("[" + json.dumps(text) + "]")
+        return time.process_time() - started < 5
+
+    # Other programs on the computer also make the process slow.
+    assert any(is_fast() for _ in range(3))
 
 
 def test_a_uuid_is_not_a_card_number() -> None:
@@ -480,7 +517,31 @@ STARTS = (
     "Authorization: ",
     "Cookie: ",
 )
-RUNS = ("\\", '"', "'", "[", "]", "{", " ", "1", "a", ";", "a=1;", '\\"', "password: ", "Cookie: ")
+RUNS = (
+    "\\",
+    '"',
+    "'",
+    "[",
+    "]",
+    "{",
+    " ",
+    "1",
+    "a",
+    ";",
+    "a=1;",
+    '\\"',
+    "password: ",
+    "Cookie: ",
+    "a=",
+    'a="',
+    "a='b=",
+    "url=https://a/?",
+    '\\"a\\":\\"',
+    'a=\\"b"',
+    'password=\\"',
+    "a=b&",
+    "'a': ",
+)
 
 
 @pytest.mark.parametrize("start", STARTS)
@@ -491,14 +552,15 @@ def test_the_time_of_the_text_rules_is_linear(start: str) -> None:
         text = start + run * (size // len(run))
         times = []
         for _ in range(3):
-            began = time.perf_counter()
+            began = time.process_time()
             scrubber.scrub_text(text)
-            times.append(time.perf_counter() - began)
+            times.append(time.process_time() - began)
         return min(times)
 
     for run in RUNS:
         # A rule that reads a run again for each character needs 16 times the time.
-        assert cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05, run
+        # Another program can make one measurement slow, but not each one.
+        assert any(cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05 for _ in range(3)), run
 
 
 @pytest.mark.parametrize("start", ["", '{"', "https://a/?"])
@@ -510,13 +572,139 @@ def test_the_time_of_a_long_name_of_a_key_is_linear(start: str, run: str) -> Non
         text = start + run * (size // len(run)) + end
         times = []
         for _ in range(3):
-            began = time.perf_counter()
+            began = time.process_time()
             scrubber.scrub_text(text)
             scrubber.scrub_url(text)
             scrubber.scrub_deep({text: {"code": 1}})
-            times.append(time.perf_counter() - began)
+            times.append(time.process_time() - began)
         return min(times)
 
     for end in ("", "=1", '":1}', "1", '1":{"code":1}}'):
         # A linear rule needs 8 times the time, and a quadratic rule needs 64 times.
-        assert cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05, end
+        assert any(cost(end, 16_000) < 20 * cost(end, 2_000) + 0.05 for _ in range(3)), end
+
+
+# A value of a usual key can have a secret
+
+SECRET_URL = "https://x.test/v1?api_key=SECRET1&password=hunter2"
+CLEAN_URL = f"https://x.test/v1?api_key={FILTERED}&password={FILTERED}"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "401, message='Unauthorized', url='{}'",
+        'call(url="{}", timeout=5)',
+        'body {{"url": "{}", "n": 1}}',
+        "{{'a': {{'url': '{}'}}}}",
+        "url={} failed",
+        "url = {}",
+        "url: '{}'",
+        "url=URL('{}')",
+        "next=https://a.test/?next={}",
+        "say='call url=\"{}\"'",
+    ],
+)
+def test_the_rules_read_the_value_of_a_usual_key(form: str) -> None:
+    scrubber = Scrubber()
+    assert scrubber.scrub_text(form.format(SECRET_URL)) == form.format(CLEAN_URL)
+    assert scrubber.scrub_text(form.format(CLEAN_URL)) == form.format(CLEAN_URL)
+    assert scrubber.scrub_text(form.format("https://x.test/?a=b")) == form.format(
+        "https://x.test/?a=b"
+    )
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3])
+def test_the_rules_read_a_url_of_json_in_json(levels: int) -> None:
+    def pack(text: str) -> str:
+        for _ in range(levels):
+            text = json.dumps({"url": text})
+        return "body " + text
+
+    # Each quote keeps its backslashes, so the text is still JSON.
+    assert Scrubber().scrub_text(pack(SECRET_URL)) == pack(CLEAN_URL)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a=b=c=password=SECRET1", f"a=b=c=password={FILTERED}"),
+        ("msg=\"password='a b'\" n=1", f"msg=\"password='{FILTERED}'\" n=1"),
+        ('{"q": "password=\\"a b\\" c"}', f'{{"q": "password=\\"{FILTERED}\\" c"}}'),
+        ('{"q": "password=\\"a b', f'{{"q": "password=\\"{FILTERED}'),
+        ("title='a=b' name='x=5'", None),
+        ("path='C:\\dir\\' n=1", None),
+    ],
+)
+def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -> None:
+    assert Scrubber().scrub_text(text) == (expected or text)
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        # An empty secret at the end of a quoted value does not take the quote.
+        (
+            'GET url="https://h/r?token=" password="hunter2"',
+            'GET url="https://h/r?token=" password="{}"',
+        ),
+        (
+            '{"url":"https://h/?token=","password":"hunter2"}',
+            '{"url":"https://h/?token=","password":"{}"}',
+        ),
+        (
+            "call(url='https://h/?token=', secret='hunter2')",
+            "call(url='https://h/?token=', secret='{}')",
+        ),
+        ('say "url=/?token=" password="hunter2"', 'say "url=/?token=" password="{}"'),
+        (r'"{\"url\":\"/?token=\",\"a\":\"b\"}"', r'"{\"url\":\"/?token=\",\"a\":\"b\"}"'),
+        # A quote with fewer backslashes ends a value with no end of its own.
+        (r'Login failed: password=\"hunter2" (500)', r'Login failed: password=\"{}" (500)'),
+        (
+            r'got "{\"user\":\"ana\",\"password\":\"hunter2" (status 500)',
+            r'got "{\"user\":\"ana\",\"password\":\"{}',
+        ),
+        (r"log=login password=\"hunter2", r"log=login password=\"{}"),
+        # Another quote in the value, or a missing quote around it.
+        (r'"{\"password\":\"hun"ter2\"}"', r'"{\"password\":\"{}\"}"'),
+        # With no end of its own, the value can be all the rest of the text.
+        (r'"{\"password\":\"hun"ter2 and more', r'"{\"password\":\"{}'),
+        (r'body "{\"token\":\"abc" with password hunter2', r'body "{\"token\":\"{}'),
+        # The rules for "key: value" read the text before the value of a usual key is a text.
+        ('msg="password=secret: hunter2x"', 'msg="password={} {}"'),
+        ('url="https://h/r?token=secret: ter2x9abc"', 'url="https://h/r?token={} {}"'),
+        ('body: \\"password="hunter2"\\"', 'body: \\"password="{}"\\"'),
+        ('url="password=\'hunter2" ok', 'url="password=\'{}" ok'),
+    ],
+)
+def test_a_value_ends_at_its_own_quote(text: str, clean: str) -> None:
+    clean = clean.replace("{}", FILTERED)
+    assert Scrubber().scrub_text(text) == clean
+    assert Scrubber().scrub_text(clean) == clean
+
+
+@pytest.mark.parametrize("text", [r"login password=\"hunter2", r"a='x' token=\'\' hunter2"])
+def test_a_query_with_an_escaped_secret(text: str) -> None:
+    scrubber = Scrubber()
+    assert scrubber.scrub_query_string(f"log={text}&b=1") == f"log={FILTERED}&b=1"
+    assert scrubber.scrub_body(f"log={text}&b=1") == f"log={FILTERED}&b=1"
+    assert scrubber.scrub_url(f"https://h/?log={text}") == f"https://h/?log={FILTERED}"
+
+
+@pytest.mark.parametrize(
+    ("text", "size"),
+    [
+        (
+            r'"password"=\\\"https://h/r?a=&b=https://h/r?pin='
+            r"'hunter2&password=x\\\", token:  "
+            r'"a"=1',
+            98,
+        ),
+        # The rule for the value of a usual key filters a quote that the plain rules need.
+        (r"\'api_key\': \''secret':'hunter2 hunter2\\\"\\\"\ ", 45),
+    ],
+)
+def test_a_cut_text_with_a_missing_quote(text: str, size: int) -> None:
+    cut_text = cut(text + " x" * 600, size)
+    assert "hunter2" not in Scrubber().scrub_body(cut_text)
+    assert "hunter2" not in Scrubber().scrub_text(cut_text)

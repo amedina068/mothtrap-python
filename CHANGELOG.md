@@ -4,6 +4,26 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+### Added
+
+- The RQ integration, for RQ 1.16 and later. `init()` turns it on when the app imported RQ before. A failed job makes one event with `handled` false, when no retry is left. Each job has its own scope with the function name as the transaction, the tag `rq_job_id` and the context `job`. It never sends the arguments of a job.
+- A lost child process of RQ makes one event, when the main process of the worker calls `init()`.
+
+### Fixed
+
+- **Security:** a small text could fill the memory of the app. The scrubber of 0.4.0 reads JSON in JSON, and each level doubles the backslashes of the result. A text of 1,990 characters with 20 levels needed 165 MB, for example in `set_extra()` or in `extra` of `logging`. The scrubber now reads 4 levels, and a deeper JSON text becomes `[Filtered]`. The size of the result also has a limit. Versions before 0.4.0 do not have this fault.
+- The scrubber reads the value of a key that is not sensitive. Before, a URL kept its secrets in a text such as `url='https://host/?api_key=value'`, `{"url": "..."}` or JSON in JSON. The text of such an event changes, so it can make a new issue.
+- The scrubber keeps these usual keys: `className`, `businessName`, `accessNumber`, `goodsName`, `authentic`, `possession`, `assessId`, `secretary` and their similar forms. Before, it found `ssn`, `dsn`, `auth`, `session`, `sessid` or `secret` in them.
+- A captured exception and its local variables no longer stay in memory until the garbage collector runs.
+- The default worker of RQ ends its child process with `os._exit()`, and the events of the job were lost. The child now sends them first. When Mothtrap is down and the main process of the worker calls `init()`, only the first child waits, for `shutdown_timeout` or less.
+- When Mothtrap is down, only the first child process of a Celery worker waits. Before, the next child waited too when the SDK dropped the event of the first child before the end of `shutdown_timeout`.
+- `capture_event()` cuts the long texts of your event before the scrubber reads them, for example `request.url` at 2,048 characters and a message at 8,192. It keeps 10 exceptions and 250 frames. These are the limits of the protocol. Before, the full text went out.
+- The SDK no longer stops the time limit of an RQ job. Before, a call of the SDK caught the exception of the time limit when it came at that moment, and the job did not end.
+- With `logging_event_level`, the log line of RQ about a failed job no longer makes an event, because the integration sends the exception. This is a new issue. The line had the arguments of the job in `extra`. The lines of `rq.worker` with these arguments also give no breadcrumb.
+- An uncaught exception makes an event when a library replaces `sys.excepthook` after `init()`, as Typer and `rich.traceback` do. The SDK captures it at the exit.
+- `MothtrapHandler`, `logging_event_level` and `logging_breadcrumb_level` take a level name, for example `"ERROR"`. Before, a name in `dictConfig` stopped the app at its start.
+- `flush()` and `close()` return `False` when Python cannot start the thread of the SDK, and the log has the cause. Before, they returned `True` and the events were lost.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

@@ -24,6 +24,7 @@ from celery.exceptions import Ignore, Reject, Retry
 from celery.utils.log import get_task_logger
 
 import mothtrap
+from mothtrap._outage import SharedOutage
 from mothtrap.integrations import celery as integration
 from mothtrap.scope import get_current_scope
 
@@ -538,6 +539,7 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
     class Client:
         options = mothtrap.Options(shutdown_timeout=2.0, outage_pause=60.0)
         has_unsent = True
+        is_paused = False
         answer = False
 
         def flush_before_exit(self, timeout: float) -> bool:
@@ -545,7 +547,7 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
             return self.answer
 
     client = Client()
-    outage = integration._Outage()
+    outage = SharedOutage()
     outage.share()
     monkeypatch.setattr(integration, "_outage", outage)
     monkeypatch.setattr(integration, "_client", lambda: client)
@@ -553,8 +555,11 @@ def test_an_outage_stops_only_the_first_child(monkeypatch: pytest.MonkeyPatch) -
         integration._on_process_shutdown()
     client.answer = True
     integration._on_process_shutdown()
+    # The SDK dropped the event, so the queue is empty, and this is an outage.
+    client.is_paused = True
     integration._on_process_shutdown()
-    expected = [2.0, 0.0, 0.0, 0.0, 2.0] if hasattr(os, "fork") else [2.0] * 5
+    integration._on_process_shutdown()
+    expected = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0] if hasattr(os, "fork") else [2.0] * 6
     assert waits == expected
 
 
@@ -732,10 +737,18 @@ def wait_for(condition: Any, process: subprocess.Popen[bytes] | None = None) -> 
 
 def send(folder: Path, kinds: list[str], **options: Any) -> None:
     app = Celery("sender", broker="filesystem://", set_as_current=False)
-    folders = dict.fromkeys(("data_folder_in", "data_folder_out", "control_folder"), str(folder))
-    app.conf.broker_transport_options = folders
+    # The worker stops when it reads a message that is not complete, so move each full file.
+    outbox = folder / "outbox"
+    outbox.mkdir(exist_ok=True)
+    app.conf.broker_transport_options = {
+        "data_folder_in": str(folder),
+        "data_folder_out": str(outbox),
+        "control_folder": str(folder),
+    }
     for kind in kinds:
         app.send_task("t", args=[kind], **(options if kind == "limit" else {}))
+        for message in outbox.iterdir():
+            message.replace(folder / message.name)
 
 
 def runs(folder: Path) -> list[str]:

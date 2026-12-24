@@ -94,8 +94,8 @@ class Options:
     outage_pause: float = OUTAGE_PAUSE_SECONDS
     shutdown_timeout: float = 2.0
     register_error_handlers: bool = True
-    logging_breadcrumb_level: int | None = logging.INFO
-    logging_event_level: int | None = None
+    logging_breadcrumb_level: int | str | None = logging.INFO
+    logging_event_level: int | str | None = None
     asyncio_task_errors: bool = True
     debug: bool = False
     logger: Callable[[str], None] | None = None

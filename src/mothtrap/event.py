@@ -222,9 +222,11 @@ def is_exception_group(error: BaseException) -> bool:
     return group is not None and isinstance(error, group)
 
 
-def exception_tree(
-    error: BaseException,
-) -> list[tuple[BaseException, str | None, int | None]]:
+# An exception, its source and the index of its parent.
+Link = tuple[BaseException, str | None, int | None]
+
+
+def exception_tree(error: BaseException) -> list[Link]:
     """Walks the linked exceptions depth first (PROTOCOL.md, section 10).
 
     The walk adds an exception, then each member of its group in order,
@@ -233,29 +235,36 @@ def exception_tree(
     item is the exception, its ``source`` and the index of its parent. The
     walk keeps the first 10 exceptions and adds no exception two times.
     """
-    out: list[tuple[BaseException, str | None, int | None]] = []
-    seen: set[int] = set()
-
-    def visit(current: BaseException, source: str | None, parent_id: int | None) -> None:
-        if len(out) >= MAX_EXCEPTIONS or id(current) in seen:
-            return
-        seen.add(id(current))
-        index = len(out)
-        out.append((current, source, parent_id))
-        if is_exception_group(current):
-            members = getattr(current, "exceptions", ())
-            for position, member in enumerate(members):
-                if len(out) >= MAX_EXCEPTIONS:
-                    break
-                if isinstance(member, BaseException):
-                    visit(member, f"exceptions[{position}]", index)
-        if current.__cause__ is not None:
-            visit(current.__cause__, "__cause__", index)
-        elif current.__context__ is not None and not current.__suppress_context__:
-            visit(current.__context__, "__context__", index)
-
-    visit(error, None, None)
+    out: list[Link] = []
+    _visit(error, None, None, out, set())
     return out
+
+
+def _visit(
+    current: BaseException,
+    source: str | None,
+    parent_id: int | None,
+    out: list[Link],
+    seen: set[int],
+) -> None:
+    # Not an inner function: one that calls itself is a cycle. The exception, with the local
+    # data of its frames, then stays in memory until the garbage collector runs.
+    if len(out) >= MAX_EXCEPTIONS or id(current) in seen:
+        return
+    seen.add(id(current))
+    index = len(out)
+    out.append((current, source, parent_id))
+    if is_exception_group(current):
+        members = getattr(current, "exceptions", ())
+        for position, member in enumerate(members):
+            if len(out) >= MAX_EXCEPTIONS:
+                break
+            if isinstance(member, BaseException):
+                _visit(member, f"exceptions[{position}]", index, out, seen)
+    if current.__cause__ is not None:
+        _visit(current.__cause__, "__cause__", index, out, seen)
+    elif current.__context__ is not None and not current.__suppress_context__:
+        _visit(current.__context__, "__context__", index, out, seen)
 
 
 def exception_message(error: BaseException) -> str:

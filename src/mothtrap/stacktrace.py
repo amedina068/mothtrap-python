@@ -6,12 +6,18 @@ A Python traceback already names each frame that way.
 
 from __future__ import annotations
 
+import inspect
 import linecache
 import logging
+import operator
 import os
 import sys
 import sysconfig
+import threading
 import traceback
+from collections import deque
+from collections.abc import Mapping
+from itertools import compress, repeat
 from types import FrameType, TracebackType
 from typing import Any
 
@@ -21,6 +27,8 @@ from mothtrap.serializer import cut, serialize
 
 MAX_FRAMES = 250
 MAX_VARS = 50
+# The frame, "found", repeat(), found.pop and the argument of getrefcount() have the dict.
+_DICT_REFERENCES = 5
 _SDK_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -99,10 +107,7 @@ class StacktraceBuilder:
 
     def _frames(self, found: list[tuple[FrameType, int]]) -> list[dict[str, Any]]:
         """Builds the frames. It cuts the list first, because a frame costs time."""
-        if len(found) > MAX_FRAMES:
-            # Keep the newest 200 and the oldest 50, as the server does.
-            found = found[:200] + found[-50:]
-        return [self.frame(frame, lineno) for frame, lineno in found]
+        return [self.frame(frame, lineno) for frame, lineno in limit_frames(found)]
 
     def frame(self, frame: FrameType, lineno: int | None) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -189,7 +194,7 @@ class StacktraceBuilder:
     def variables(self, frame: FrameType) -> dict[str, Any]:
         out: dict[str, Any] = {}
         try:
-            items = list(frame.f_locals.items())
+            items = list(frame_locals(frame).items())
         except _logger.time_limits:
             raise
         except Exception:
@@ -200,6 +205,37 @@ class StacktraceBuilder:
                 break
             out[cut(str(name), 200)] = serialize(value, max_depth=3)
         return out
+
+
+def frame_locals(frame: FrameType) -> Mapping[str, Any]:
+    """The local variables of a frame.
+
+    Before Python 3.13, a frame keeps the dict of its last ``f_locals``. The dict can have
+    the exception, and the exception has the frame. This cycle holds the memory of the app
+    until the garbage collector runs, so this function removes the variables from the dict.
+
+    The function of the frame can still run. Python writes its variables again at the next
+    ``locals()``. The names of ``exec()`` are only in the dict, so they stay.
+    """
+    found = frame.f_locals
+    # In a module or a class, the dict is the real namespace, and not a copy.
+    if sys.version_info >= (3, 13) or not frame.f_code.co_flags & inspect.CO_OPTIMIZED:
+        return found
+    out = dict(found)
+    # After a trace or a profile function, Python writes the dict back to the variables.
+    if (
+        sys.gettrace() is None
+        and sys.getprofile() is None
+        and threading.getprofile() is None
+        and frame.f_trace is None
+    ):
+        code = frame.f_code
+        names = (*code.co_varnames, *code.co_cellvars, *code.co_freevars)
+        # With more references, the app has the dict, because it called locals(). Only C code
+        # runs between the count and the removal, so no other thread can run there.
+        is_free = map(operator.eq, map(sys.getrefcount, repeat(found)), repeat(_DICT_REFERENCES))
+        deque(map(found.pop, compress(names, is_free), repeat(None)), maxlen=0)
+    return out
 
 
 def function_name(frame: FrameType) -> str:
@@ -215,7 +251,7 @@ def function_name(frame: FrameType) -> str:
     name = code.co_name
     try:
         if code.co_argcount > 0 and code.co_varnames[0] in ("self", "cls"):
-            owner = frame.f_locals.get(code.co_varnames[0])
+            owner = frame_locals(frame).get(code.co_varnames[0])
             if owner is not None:
                 # Not isinstance(): it loads a lazy object of Django.
                 cls = owner if issubclass(type(owner), type) else type(owner)
@@ -225,6 +261,11 @@ def function_name(frame: FrameType) -> str:
     except Exception:
         pass
     return name
+
+
+def limit_frames(frames: list[Any]) -> list[Any]:
+    """The newest 200 and the oldest 50 frames of a long stack, as the server keeps them."""
+    return frames if len(frames) <= MAX_FRAMES else frames[:200] + frames[-50:]
 
 
 def _clean(text: str) -> str:

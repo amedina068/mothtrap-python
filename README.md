@@ -13,7 +13,7 @@ pip install mothtrap
 uv add mothtrap
 ```
 
-The package has no dependencies. The extras `django`, `flask`, `fastapi`, `starlette` and `celery` install a supported version of the framework.
+The package has no dependencies. The extras `django`, `flask`, `fastapi`, `starlette`, `celery` and `rq` install a supported version of the framework.
 
 ## Quick start
 
@@ -126,6 +126,10 @@ async def on_http_exception(request, error):
 Import Celery before you call `init()`. If you cannot, add `from mothtrap.integrations import celery; celery.setup()` after `init()`.
 
 Call `init()` in the module of the Celery app, so that it also runs in the main process of the worker. Only the main process knows about a hard time limit and a lost child process. The SDK never sends the arguments of a task.
+
+### RQ
+
+Call `init()` in a settings module, and start the worker with `rq worker -c your_settings`. If you have your own worker script, call `init()` there after `import rq`. The SDK never sends the arguments of a job.
 
 ### Other WSGI and ASGI apps
 
@@ -311,7 +315,7 @@ Give the options to `init()`. An unknown option raises `TypeError`.
 | `in_app_include` | `()` | Module or path prefixes of the frames that are in your app. |
 | `in_app_exclude` | `()` | Module or path prefixes of the frames that are not in your app. |
 | `project_root` | the current folder | Frame paths are relative to this folder. |
-| `register_error_handlers` | `True` | Installs `sys.excepthook` and `threading.excepthook`, and connects Celery. |
+| `register_error_handlers` | `True` | Installs `sys.excepthook` and `threading.excepthook`, and connects Celery and RQ. |
 | `asyncio_task_errors` | `True` | Sends the error of an asyncio task that no code awaits. |
 | `logging_breadcrumb_level` | `logging.INFO` | The lowest level of a log record that becomes a breadcrumb. `None` turns it off. |
 | `logging_event_level` | `None` | The lowest level of a log record that becomes an event. `None` turns it off. |
@@ -416,8 +420,7 @@ The SDK writes its problems to the Python logger `mothtrap` with the prefix `[mo
 | An event is missing | Set `MOTHTRAP_DEBUG=1`, and read the cause. |
 | No event for `logger.exception()` | Set `logging_event_level=logging.ERROR`. |
 | No breadcrumbs from `logging.info()` | Set the level of the logger to `INFO`, for example with `logging.basicConfig(level=logging.INFO)`. |
-| No event for an uncaught exception | Call `init()` after the library that replaces `sys.excepthook`. |
-| No event for a failed Celery task | See [Celery](#celery). |
+| No event for a failed Celery task or RQ job | See [Celery](#celery) and [RQ](#rq). |
 | A Django event has no user | Read `request.user.pk` in a middleware, or call `mothtrap.set_user()`. |
 
 ## Support

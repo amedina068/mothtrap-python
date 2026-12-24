@@ -17,11 +17,7 @@ app already imported Celery. If ``init()`` runs before that import, call ``setup
 from __future__ import annotations
 
 import logging
-import mmap
-import os
-import struct
 import sys
-import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Any
@@ -38,9 +34,10 @@ from celery.exceptions import (
 
 from mothtrap import _fork, _logger
 from mothtrap._app_data import CAPTURED_MARKER, attributes
+from mothtrap._outage import SharedOutage
 from mothtrap.scope import Scope, get_current_scope, isolated_copy, store_scope, use_scope
 
-_logger.time_limits = (SoftTimeLimitExceeded,)
+_logger.time_limits += (SoftTimeLimitExceeded,)
 
 _UID = "mothtrap"
 _MECHANISM = {"type": "celery", "handled": False}
@@ -72,33 +69,7 @@ _is_child = False
 _timeouts: OrderedDict[Any, str] = OrderedDict()
 
 
-class _Outage:
-    """The end of the current outage, for all the child processes of a worker.
-
-    With ``--max-tasks-per-child=1``, each child lives for one task. A child that waits for
-    Mothtrap at its end makes the tasks slow, and the next child does not know about it.
-    """
-
-    def __init__(self) -> None:
-        self._memory: mmap.mmap | None = None
-
-    def share(self) -> None:
-        if self._memory is None and hasattr(os, "fork"):
-            # The children of a fork see the same memory.
-            self._memory = mmap.mmap(-1, 8)
-
-    def set(self, seconds: float) -> None:
-        if self._memory is not None:
-            until = time.monotonic() + seconds if seconds else 0.0
-            self._memory[:] = struct.pack("d", until)
-
-    def is_active(self) -> bool:
-        if self._memory is None:
-            return False
-        return bool(struct.unpack("d", self._memory[:])[0] > time.monotonic())
-
-
-_outage = _Outage()
+_outage = SharedOutage()
 
 
 def setup() -> None:
@@ -403,15 +374,7 @@ def is_task_logger(name: str) -> bool:
 
 def _on_process_shutdown(**_: Any) -> None:
     """Sends the last events of a child. Celery ends it with ``os._exit()``."""
-    client = _client()
-    if client is None or not client.has_unsent:
-        return
-    limit = client.options.shutdown_timeout
-    is_known = _outage.is_active()
-    if client.flush_before_exit(0.0 if is_known else limit):
-        _outage.set(0.0)
-    elif not is_known:
-        _outage.set(client.options.outage_pause)
+    _outage.finish_child(_client())
 
 
 def _on_worker_shutdown(**_: Any) -> None:

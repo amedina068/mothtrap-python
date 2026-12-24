@@ -38,6 +38,7 @@ flask = ["flask>=2.3"]
 fastapi = ["fastapi>=0.100"]
 starlette = ["starlette>=0.27"]
 celery = ["celery>=5.3"]
+rq = ["rq>=1.16"]
 
 [project.urls]
 Homepage = "https://mothtrap.amedina.me"
@@ -61,6 +62,7 @@ dev = [
   "mypy>=1.13",
   "pytest>=8.3",
   "pytest-cov>=6.0",
+  "rq>=1.16",
   "ruff>=0.8",
   "starlette>=0.27",
   "twine>=6.0",
@@ -104,7 +106,7 @@ files = ["src", "tests", "contract/drivers/python-plain"]
 warn_unreachable = true
 
 [[tool.mypy.overrides]]
-module = ["django.*", "flask.*", "starlette.*", "fastapi.*", "werkzeug.*", "celery.*", "billiard.*"]
+module = ["django.*", "flask.*", "starlette.*", "fastapi.*", "werkzeug.*", "celery.*", "billiard.*", "rq.*", "redis.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

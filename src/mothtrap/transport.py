@@ -552,6 +552,8 @@ class BackgroundWorker:
         self._unsent = 0
         self._thread: threading.Thread | None = None
         self._starting_until = 0.0
+        # The cause of a thread that did not start. The SDK dropped the events.
+        self._no_thread: str | None = None
         # How long the end of the process waited for the send that runs now.
         self._waited = 0.0
         # True at the end of a child process, where the events cannot wait for a batch.
@@ -567,6 +569,10 @@ class BackgroundWorker:
     def has_unsent(self) -> bool:
         """True when an event waits, or when the SDK dropped one with no log line."""
         return self._pid == os.getpid() and (self._pending > 0 or self._unsent > 0)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._state is not None and self._state.is_paused()
 
     def is_full(self) -> bool:
         """True when the queue takes no more items. It never waits for a lock."""
@@ -636,7 +642,7 @@ class BackgroundWorker:
         """Sends the queued items now. Returns False when the time is over."""
         thread = self._thread
         if self._pending == 0:
-            return True
+            return self._no_thread is None
         if self._pid != os.getpid() or thread is None or not self._is_running():
             return False
         if is_current(thread):
@@ -689,7 +695,7 @@ class BackgroundWorker:
             pass
         finally:
             end_work(mark)
-        if flushed:
+        if flushed or self._no_thread is not None:
             self.report_unsent()
         return flushed
 
@@ -714,7 +720,11 @@ class BackgroundWorker:
             end_work(mark)
 
     def _write_report(self, count: int) -> None:
-        cause = self._failure or (self._state.cause if self._state is not None else None)
+        cause = (
+            self._no_thread
+            or self._failure
+            or (self._state.cause if self._state is not None else None)
+        )
         endpoint = getattr(self._transport, "endpoint", None)
         target = f" to {_host(endpoint)}" if isinstance(endpoint, str) else ""
         self._logger.error(
@@ -752,10 +762,16 @@ class BackgroundWorker:
         except RuntimeError as error:
             # For example "can't create new thread at interpreter shutdown".
             self._thread = None
-            self._logger.debug(f"The SDK cannot start its worker thread: {error}")
+            self._no_thread = f"that the SDK cannot start its thread: {error}"
+            text = f"The SDK cannot start its thread, so it sends no events. The cause is: {error}."
+            if "shutdown" in str(error):
+                self._logger.debug(text)  # The line of the exit tells the loss.
+            else:
+                self._logger.error(text)
             return False
         finally:
             self._starting_until = 0.0
+        self._no_thread = None
         return True
 
     def _run(self) -> None:

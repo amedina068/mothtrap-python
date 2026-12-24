@@ -22,12 +22,13 @@
 
 | Rule | Words |
 |---|---|
-| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `dsn`, `credential`, `cvc`, `passcode`, `access_code` and more |
+| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `credential`, `cvc`, `passcode`, `access_code` and more |
 | The word is a whole part of the key, for example `otp_code` | `sig`, `otp`, `pin`, `sid` |
+| The key contains the word, but not in a usual name such as `className` or `goodsNumber` | `ssn`, `dsn` |
 | The word is the last part of the key | `pass` |
 | The word is the whole key or its last part, for example `user[code]` | `code`, `key` |
 
-Usual keys stay, for example `author`, `token_count`, `session_minutes`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
+Usual keys stay, for example `author`, `className`, `possession`, `secretary`, `token_count`, `session_minutes`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
 
 `scrub_fields` adds words. `scrub_allow` keeps the exact name of a key, and upper case, `-` and `_` do not count. If a name is in both options, the scrubber filters it. The rules for the values still apply to an allowed key.
 
@@ -39,9 +40,11 @@ These rules apply to each text of the event, also to the log messages, the sourc
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
 - The password in `scheme://user:password@host`.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
-- The value after a sensitive key: `key=value` and `"key": "value"`.
+- The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
 - The value in `password: value1`, when it has 6 or more characters with a letter and a digit.
 - The value of a placeholder with a sensitive name, for example `{password}`.
+
+The scrubber reads JSON in JSON to 4 levels. A deeper JSON text becomes `[Filtered]`.
 
 A secret with no known form stays in the text. Remove it in `before_send`.
 

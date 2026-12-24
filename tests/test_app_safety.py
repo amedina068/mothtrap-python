@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import gc
 import inspect
 import logging
 import os
@@ -18,7 +20,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import FrameType, SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -27,6 +29,7 @@ from mothtrap import _logger, serializer
 from mothtrap import scrubber as scrubber_module
 from mothtrap._logger import SdkLogger
 from mothtrap.integrations.logging import MothtrapHandler
+from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
 from mothtrap.options import build_options
 from mothtrap.scrubber import FILTERED, Scrubber
 from mothtrap.serializer import MAX_REPR_SECONDS, repr_budget, serialize
@@ -951,3 +954,303 @@ assert mothtrap.get_current_scope().breadcrumbs[-1]["message"] == "after"
     command = [sys.executable, "-c", script, os.devnull]
     result = subprocess.run(command, capture_output=True, text=True, timeout=100, check=False)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+class Local:
+    """An object that a weak reference can follow."""
+
+    seen: ClassVar[list[weakref.ref[Local]]] = []
+
+    def fail(self) -> None:
+        local = Local()
+        Local.seen.append(weakref.ref(local))
+        raise ValueError("x")
+
+
+@pytest.fixture
+def no_collector() -> Iterator[None]:
+    Local.seen.clear()
+    # The SDK does not change a frame that has a trace function, and the coverage tool has one.
+    trace = sys.gettrace()
+    sys.settrace(None)
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+    sys.settrace(trace)
+
+
+def is_gone() -> bool:
+    assert mothtrap.flush()
+    return bool(Local.seen) and all(ref() is None for ref in Local.seen)
+
+
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("include_frame_vars", [False, True])
+def test_a_captured_exception_does_not_stay_in_memory(include_frame_vars: bool) -> None:
+    memory = mothtrap.MemoryTransport()
+    mothtrap.init(transport=memory, include_frame_vars=include_frame_vars)
+
+    class App:
+        """Python 3.10 reads "self" for the name of the function."""
+
+        def chained(self) -> None:
+            try:
+                try:
+                    Local().fail()
+                except ValueError as inner:
+                    raise KeyError("y") from inner
+            except KeyError as error:
+                mothtrap.capture_exception(error)
+
+        def __call__(self, environ: Any, start_response: Any) -> list[bytes]:
+            Local().fail()
+            return []
+
+    App().chained()
+    # Not pytest.raises(), because it keeps the exception.
+    with contextlib.suppress(ValueError):
+        list(MothtrapWSGIMiddleware(App())({"PATH_INFO": "/"}, lambda *_: None))
+    assert len(Local.seen) == 2
+    assert is_gone()
+    assert len(memory.events) == 2
+
+
+def test_the_sdk_keeps_the_dict_that_locals_gave_to_the_app(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    mothtrap.init(transport=sdk, include_frame_vars=True)
+    value = 7
+    mine = locals()
+    try:
+        raise ValueError("x")
+    except ValueError as error:
+        mothtrap.capture_exception(error)
+    assert mine["value"] == value
+    assert sdk is mine["sdk"]
+
+
+# Before Python 3.13, these names are only in the dict of "f_locals".
+RUNNING_FRAMES = '''
+import asyncio, contextlib, sys, threading
+import mothtrap
+
+out = {}
+memory = mothtrap.MemoryTransport()
+if "sdk" in sys.argv:
+    mothtrap.init(transport=memory, include_frame_vars="vars" in sys.argv)
+
+def capture():
+    """Captures an exception of the function that calls this function."""
+    mothtrap.capture_exception(sys.exc_info()[1])
+
+def value(name, names):
+    return names.get(name, "is not there")
+
+def function(first, *rest, **named):
+    later = None
+    exec("x = 41; first = 5")
+    locals()["y"] = 7
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        capture()
+    exec("z = locals().get('x', 0) + 1")
+    later = 3
+    mine = {name: item for name, item in locals().items() if name != "mine"}
+    return value("x", locals()), value("z", locals()), eval("first"), sorted(mine.items(), key=str)
+
+class App:
+    def method(self):
+        exec("x = 41")
+        locals()["y"] = 7
+        for _ in range(2):
+            try:
+                1 / 0
+            except ZeroDivisionError:
+                capture()
+        names = sorted(locals())
+        return value("x", locals()), value("y", locals()), type(eval("self")).__name__, names
+
+def generator():
+    exec("x = 1")
+    for number in range(3):
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            capture()
+        yield value("x", locals()), value("number", locals()), sorted(locals())
+        exec("x = locals().get('x', 0) + 1")
+
+async def coroutine():
+    exec("x = 1")
+    for number in range(3):
+        try:
+            await asyncio.sleep(0)
+            1 / 0
+        except ZeroDivisionError:
+            capture()
+        await asyncio.sleep(0)
+        exec("x = locals().get('x', 0) + 1")
+    return value("x", locals()), eval("number"), sorted(locals())
+
+async def two_coroutines():
+    return await asyncio.gather(coroutine(), coroutine())
+
+def comprehension():
+    exec("x = 41")
+    def fail(number):
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            capture()
+        return number
+    def broken():
+        try:
+            return [1 / number for number in (1, 0)]
+        except ZeroDivisionError:
+            capture()
+        return sorted(locals())
+    found = [fail(number) + eval("number") for number in range(3)]
+    return found, value("x", locals()), broken(), [sorted(locals()) for _ in range(2)][1:]
+
+def nested():
+    cell = 1
+    exec("x = 41")
+    def inner():
+        nonlocal cell
+        exec("w = 5")
+        cell += 1
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            capture()
+        cell += 1
+        return value("w", locals()), eval("cell"), sorted(locals().items())
+    found = inner()
+    try:
+        inner()
+        1 / 0
+    except ZeroDivisionError:
+        capture()
+    return found, value("x", locals()), eval("cell"), cell, value("cell", locals())
+
+def held():
+    mine = locals()
+    mine["x"] = 41
+    kept = 1
+    locals()
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        capture()
+    return mine["x"], value("kept", mine), sorted(mine)
+
+def during_exec():
+    kept = 1
+    exec("x = 41\\ntry:\\n    1 / 0\\nexcept ZeroDivisionError:\\n    capture()\\ny = x + kept")
+    return value("y", locals()), sorted(locals())
+
+def other_thread():
+    exec("x = 41")
+    kept = 1
+    go, done, sent = threading.Event(), threading.Event(), []
+    def capture_it():
+        go.wait(10)
+        for _ in range(100):
+            mothtrap.capture_exception(ValueError().with_traceback(sent[0].__traceback__))
+        done.set()
+    thread = threading.Thread(target=capture_it)
+    thread.start()
+    try:
+        1 / 0
+    except ZeroDivisionError as error:
+        sent.append(error)
+    go.set()
+    wrong = turns = 0
+    # Python 3.13 and later do not keep "x".
+    missing = 41 if sys.version_info >= (3, 13) else None
+    while turns < 200 or not done.is_set():
+        turns += 1
+        names = locals()
+        wrong += names.get("kept") != 1 or names.get("x", missing) != 41
+        del names
+    thread.join()
+    sent.clear()
+    return wrong, value("x", locals()), kept
+
+class Manager:
+    def __enter__(self):
+        exec("x = 41")
+        return self
+    def __exit__(self, *error):
+        exec("x = 41")
+        mothtrap.capture_exception(error[1])
+        self.found = value("x", locals()), len(locals())
+        return True
+
+def manager():
+    exec("x = 41")
+    with Manager() as one:
+        1 / 0
+    return one.found, value("x", locals()), sorted(locals())
+
+def traced(set_function):
+    """A trace function writes the dict back to the variables of the frame."""
+    seen = []
+    def trace(frame, event, argument):
+        if frame.f_code is run.__code__ and errors and not seen:
+            seen.append(event)
+            mothtrap.capture_exception(errors[0])
+        return trace
+    errors = []
+    def run():
+        first = 1
+        try:
+            1 / 0
+        except ZeroDivisionError as error:
+            errors.append(error)
+        len("the profile function runs here")
+        second = 2
+        return first, second
+    set_function(trace)
+    try:
+        return run()
+    finally:
+        set_function(None)
+        errors.clear()
+
+out["function"] = function(1, 2, a=3)
+out["method"] = App().method()
+out["generator"] = list(generator())
+out["coroutine"] = asyncio.run(two_coroutines())
+out["comprehension"] = comprehension()
+out["nested"] = nested()
+out["held"] = held()
+out["during exec"] = during_exec()
+out["other thread"] = other_thread()
+out["manager"] = manager()
+out["trace"] = traced(sys.settrace)
+out["profile"] = traced(sys.setprofile)
+for name, result in out.items():
+    print(name, result)
+if "sdk" in sys.argv:
+    assert mothtrap.flush(20)
+    assert len(memory.events) > 100, len(memory.events)
+'''
+
+
+@pytest.mark.parametrize("arguments", [["sdk"], ["sdk", "vars"]])
+def test_a_capture_does_not_change_the_variables_of_a_running_function(
+    arguments: list[str], tmp_path: Path
+) -> None:
+    script = tmp_path / "app.py"
+    script.write_text(RUNNING_FRAMES)
+
+    def run(*names: str) -> list[str]:
+        command = [sys.executable, str(script), *names]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+        assert result.returncode == 0, result.stderr[-2000:]
+        return result.stdout.splitlines()
+
+    assert run(*arguments) == run()

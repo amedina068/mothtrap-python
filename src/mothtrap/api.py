@@ -7,6 +7,7 @@ errors. The SDK never throws into the app.
 from __future__ import annotations
 
 import atexit
+import importlib
 import logging
 import sys
 import threading
@@ -95,8 +96,8 @@ def init(
     outage_pause: float = OUTAGE_PAUSE_SECONDS,
     shutdown_timeout: float = 2.0,
     register_error_handlers: bool = True,
-    logging_breadcrumb_level: int | None = logging.INFO,
-    logging_event_level: int | None = None,
+    logging_breadcrumb_level: int | str | None = logging.INFO,
+    logging_event_level: int | str | None = None,
     asyncio_task_errors: bool = True,
     debug: bool | str | None = None,
     logger: Callable[[str], None] | None = None,
@@ -188,18 +189,18 @@ def init(
         client.add_integration("logging")
     if task_errors:
         client.add_integration("asyncio")
-    celery = sys.modules.get("mothtrap.integrations.celery")
-    if (options.register_error_handlers and "celery" in sys.modules) or (
-        celery is not None and celery.is_explicit()
-    ):
-        try:
-            from mothtrap.integrations import celery as celery_integration
-
-            celery_integration.connect(client)
-        except _logger.time_limits:
-            raise
-        except Exception as error:
-            client.logger.failure("The Celery integration", error)
+    for package, title in (("celery", "Celery"), ("rq", "RQ")):
+        name = f"mothtrap.integrations.{package}"
+        integration = sys.modules.get(name)
+        if (options.register_error_handlers and package in sys.modules) or (
+            integration is not None and integration.is_explicit()
+        ):
+            try:
+                importlib.import_module(name).connect(client)
+            except _logger.time_limits:
+                raise
+            except Exception as error:
+                client.logger.failure(f"The {title} integration", error)
     try:
         multiprocessing_integration.connect()
     except _logger.time_limits:
@@ -251,6 +252,9 @@ def _finish(close: bool) -> None:
     deadline = time.monotonic() + newest.options.shutdown_timeout
     if client is not None:
         if close:
+            from mothtrap.integrations import excepthook
+
+            excepthook.capture_last()
             client.close()
         else:
             client.finish_child()
