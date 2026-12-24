@@ -295,7 +295,7 @@ def test_an_event_of_the_app_has_the_limits_of_the_protocol(
 
 def test_a_cut_query_does_not_show_a_secret(memory: mothtrap.MemoryTransport) -> None:
     mothtrap.init(transport=memory, register_error_handlers=False)
-    for size in range(8160, 8200):
+    for size in range(8120, 8200):
         query = "a=" + "x" * size + "&url=https%3A%2F%2Fuser%3Ahunter2hunter2%40h.test&b=1"
         mothtrap.capture_event({"message": {"formatted": "m"}, "request": {"query": query}})
     assert "hunter" not in json.dumps(events(memory))

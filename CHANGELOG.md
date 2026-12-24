@@ -4,6 +4,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
 ### Added
 
 - The RQ integration, for RQ 1.16 and later. `init()` turns it on when the app imported RQ before. A failed job makes one event with `handled` false, when no retry is left. Each job has its own scope with the function name as the transaction, the tag `rq_job_id` and the context `job`. It never sends the arguments of a job.
