@@ -291,6 +291,11 @@ _UUID_IN_TEXT = re.compile(
 )
 _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
+# The words of a phone number. Its digits can pass the check of a card number.
+_PHONE = re.compile(
+    r"phone|mobile|whatsapp|telefono|tel\u00e9fono|celular"
+    r"|(?:\A|_)(?:cell|tel|movil|m\u00f3vil)(?:es|s)?[0-9]*(?:_|\Z)"
+)
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
 # _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
@@ -340,6 +345,17 @@ class Scrubber:
         # The frames of one app have the same source lines in many events.
         self._line = functools.lru_cache(maxsize=4096)(self.scrub_text)
         self._reads_usual_keys = True
+        self._reads_user = False
+
+    def for_user(self) -> Scrubber:
+        """The same rules for the user that the app gave.
+
+        They find the credentials and keep the personal data: an email address stays, and
+        the digits of a phone number are not a card number.
+        """
+        scrubber = copy.copy(self)
+        scrubber._reads_user = True
+        return scrubber
 
     def is_sensitive(self, key: str, parent: str = "") -> bool:
         """True when the value must not go out. ``parent`` is the key of the outer dict."""
@@ -436,6 +452,12 @@ class Scrubber:
             return self._scrub_cut(text, Scrubber.scrub_text)
         return self.scrub_card_numbers(self._scrub_values(text))
 
+    def scrub_name(self, text: str) -> str:
+        """The rules for the values, with no rule for card numbers. An id can have its digits."""
+        if type(text) is CutText:
+            return self._scrub_cut(text, Scrubber.scrub_name)
+        return self._scrub_values(text)
+
     def scrub_line(self, text: str) -> str:
         return self.scrub_text(text) if type(text) is CutText else self._line(text)
 
@@ -525,6 +547,8 @@ class Scrubber:
         return self.scrub_text(body)
 
     def _scrub_string(self, text: str, parent: str, level: int = 0) -> str:
+        if self._reads_user and _PHONE.search(split_key(parent)):
+            return self.scrub_name(text)
         if not _is_json_like(text):
             return self.scrub_text(text)
         if type(text) is CutText:
@@ -644,7 +668,8 @@ class Scrubber:
             text = self._colon.sub(self._colon_replacement, text)
         # This rule reads the value of a usual key. It can read a text with a missing quote
         # in another way, so it is the last one: it only removes more.
-        text = _filter_emails(text)
+        if not self._reads_user:
+            text = _filter_emails(text)
         return self._filter_nested_values(text) if self._reads_usual_keys else text
 
     def _filter_escaped_values(self, text: str) -> str:
@@ -861,13 +886,6 @@ def _filter_emails(text: str) -> str:
         out.append(text[done:start] + FILTERED)
         done = searched = match.end()
     return "".join(out) + text[done:] if out else text
-
-
-def is_email(text: str) -> bool:
-    """True when the full text is one email address."""
-    local, _, domain = text.partition("@")
-    match = _EMAIL_DOMAIN.fullmatch("@" + domain)
-    return match is not None and bool(local) and not local.strip(_EMAIL_LOCAL)
 
 
 def _filter_web_tokens(text: str) -> str:

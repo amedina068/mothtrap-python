@@ -145,6 +145,67 @@ With uWSGI before 2.0.27, add `enable-threads = true` to its configuration. With
 
 [Integrations](https://github.com/amedina068/mothtrap-python/blob/main/docs/integrations.md) has the details of each framework, and the rules for `multiprocessing`.
 
+## Identify the user
+
+Call `set_user()` in each request, after your authentication.
+
+Django, in a middleware after `AuthenticationMiddleware`. The first read of `request.user` starts a database query:
+
+```python
+import mothtrap
+
+
+def identify_user(get_response):
+    def middleware(request):
+        user = request.user
+        if user.is_authenticated:
+            mothtrap.set_user({"id": user.pk, "username": user.get_username()})
+        return get_response(request)
+
+    return middleware
+```
+
+Flask, after `init_app(app)`. Here, your app keeps its user in `g.user`:
+
+```python
+from flask import Flask, g
+import mothtrap
+
+app = Flask(__name__)
+
+
+@app.before_request
+def identify_user():
+    user = g.get("user")
+    if user is not None:
+        mothtrap.set_user({"id": user.id, "username": user.username})
+```
+
+FastAPI, in an `async def` dependency. A `def` dependency runs in another thread, and the event then has no user:
+
+```python
+from fastapi import Depends, FastAPI
+import mothtrap
+
+
+async def identify_user():
+    user = await load_user()  # Your authentication.
+    mothtrap.set_user({"id": user.id, "username": user.username})
+
+
+app = FastAPI(dependencies=[Depends(identify_user)])
+```
+
+In a Celery task or an RQ job, call `mothtrap.set_user()` at the start of the function. In a worker, a task never has the user of the request that queued it.
+
+Your code decides. Each field that you give goes out: `id`, `email`, `username`, `name`, `ip_address` and your own fields, for example `plan` or `phone`. Your own fields go into `user.data`. No option is necessary.
+
+- Passwords, tokens, card numbers and other credentials become `[Filtered]`, also in nested fields.
+- If you give an object that is not a dict, for example a Django model, only its `id` goes out. Give a dict with the fields that you choose.
+- `set_user(None)` removes the user.
+
+If your code gives no user, the SDK looks for the user of Django or of Flask-Login, and it starts no database query. It then sends only the `id`. The options `send_user_email`, `send_user_name` and `send_user_ip` add the other fields. They do not change a user that you give, but `send_user_ip` adds the address when you gave no `ip_address`.
+
 ## Send events
 
 ```python
@@ -300,9 +361,9 @@ Give the options to `init()`. An unknown option raises `TypeError`.
 | `before_send` | `None` | `fn(event, hint)`. Returns the event, or `None` to drop it. If it raises, the SDK drops the event. |
 | `before_breadcrumb` | `None` | `fn(breadcrumb, hint)`. Returns the breadcrumb, or `None` to drop it. |
 | `max_breadcrumbs` | `50` | The breadcrumbs that an event keeps, from 0 to 100. |
-| `send_user_email` | `False` | Sends the email of the user. |
-| `send_user_name` | `False` | Sends the names of the user. |
-| `send_user_ip` | `False` | Sends the client address and the header `X-Forwarded-For`. |
+| `send_user_email` | `False` | Adds the `email` of the user that the SDK finds. |
+| `send_user_name` | `False` | Adds the `username` and the `name` of the user that the SDK finds. |
+| `send_user_ip` | `False` | Adds the client address to the user, and sends the header `X-Forwarded-For`. |
 | `send_exception_properties` | `False` | Sends all the fields of an exception, but no request, response or config. |
 | `request_body` | `never` | `never`, `small` (10 KiB or less) or `always` (64 KiB or less). The SDK sends only JSON and forms, and never a file. |
 | `request_headers` | `()` | More request headers to send. |
@@ -380,14 +441,14 @@ If an event is missing, set `MOTHTRAP_DEBUG=1` and read the cause in the log.
 
 By default, the SDK does not send:
 
-- The email, the names and the IP address of the user.
+- The email, the names and the IP address of the user that it finds. The user of `set_user()` goes out as you give it, with no credentials.
 - The request body, the cookies, the environment variables and the local variables.
 - Request headers that are not in this list: `Accept`, `Accept-Language`, `Content-Type`, `Content-Length`, `Host`, `Origin`, `Referer`, `User-Agent` and `X-Request-Id`.
 
 The scrubber replaces passwords, tokens, API keys, card numbers and email addresses with `[Filtered]`, in keys and in text.
 
 - The scrubber cannot find each secret, for example a short token in a URL path. Remove it in `before_send`.
-- The SDK sends each other field of the user, for example `plan`. A phone number, an address and a birth date become `[Filtered]`.
+- In the user that you give, email addresses and phone numbers stay. See [Identify the user](#identify-the-user).
 - `scrub_allow` applies everywhere. Never give it the name of a credential.
 
 [Privacy](https://github.com/amedina068/mothtrap-python/blob/main/docs/privacy.md) has all the rules. [Event data](https://github.com/amedina068/mothtrap-python/blob/main/docs/event-data.md) has the content and the size limits of an event.
@@ -427,7 +488,7 @@ The SDK writes its problems to the Python logger `mothtrap` with the prefix `[mo
 
 | SDK | Python | Protocol | Oldest Mothtrap server |
 |---|---|---|---|
-| 0.2 to 0.4 | 3.10, 3.11, 3.12, 3.13, 3.14 | 1.3 | v0.4.0 |
+| 0.2 to 0.5 | 3.10, 3.11, 3.12, 3.13, 3.14 | 1.3 | v0.4.0 |
 
 Until version 1.0.0, the SDK also reads the old `RUSTYBAR_*` variables, and logs one warning for each.
 

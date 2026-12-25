@@ -7,6 +7,7 @@ values come from the ``__dict__`` of an object and from the ``__dict__`` of its 
 from __future__ import annotations
 
 import functools
+import ipaddress
 import itertools
 import logging
 import re
@@ -15,8 +16,8 @@ import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from mothtrap.scrubber import FILTERED, split_key, squash_key
-from mothtrap.serializer import MAX_KEYS, serialize
+from mothtrap.scrubber import split_key
+from mothtrap.serializer import MAX_KEYS, safe_str, serialize
 
 # The mark on a captured exception object.
 CAPTURED_MARKER = "__mothtrap_captured__"
@@ -56,55 +57,10 @@ _RECORD_FIELDS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) 
     "color_message",
 }
 
-# The rules read the words of a key with "_" between them, for example "last_login_ip". A
-# key can also have no separator, for example "phonenumber". Then "_?" in a rule finds the
-# word. The words are in English and in Spanish.
-#
-# A usual end after a private word, for example "phone_verified" and "email_count".
-_NOT_PRIVATE = (
-    r"(?!(?:.*_)?(?:ids?|count|type|status|verified|confirmed|enabled|subscribed|provider"
-    r"|domain|frequency|app|os|version|[a-z]+_at)$)"
-)
-# A name alone. Under one of the parents below, it is not the name of a person: the name in
-# "current_team" stays, and the name in "team_owner" does not.
-_LONE_NAME = re.compile(r"(?:(?:user_?)?(?:names?|login)|nombres?)_?\d*\Z")
-_NO_PERSON = re.compile(
-    r"(?:\A|_)(?:team|plan|company|companie|organi[sz]ation|tenant|role|group|project|store|shop)"
-    r"s?\Z"
-)
-_NAME_PART = r"(?:first|middle|last|full|given|family)"
-_PERSON_NAME = re.compile(
-    rf"(?:\A|_)(?:(?:{_NAME_PART}|[fl]|display|maiden|legal|preferred|real|screen|nick|user|sur"
-    rf"|fore)_?names?|names?_?{_NAME_PART}|nombres?_?completos?"
-    r"|apellidos?(?:_?(?:paterno|materno))?)\d*(?:_|\Z)"
-    r"|(?:\A|_)nombres?\d*_|_nombres?\d*\Z"
-)
-_EMAIL = re.compile(
-    r"(?:\A|_)(?:(?:user|work|home|personal|contact|billing)_?)?"
-    r"(?:e_?mails?|mails?|correos?(?:_?electronicos?)?)(?:_?address(?:es)?)?\d*(?:_|\Z)"
-    + _NOT_PRIVATE
-)
-_IP = re.compile(
-    r"(?:\A|_)(?:(?:last_?)?(?:login|sign_?in|client|remote|user)?_?ips?\d*|ip_?v[46]"
-    r"|(?:client|remote|user)?_?ip_?addr(?:ess(?:es)?)?|remote_?addr(?:ess)?)(?:_|\Z)"
-)
-_CONTACT = re.compile(
-    r"(?:\A|_)(?:(?:(?:tele|cell|mobile|home|work|contact|user)_?)?phones?(?:_?numbers?)?"
-    r"|mobiles?(?:_?numbers?)?|cell|tel|whatsapp"
-    r"|(?:(?:home|work|street|billing|shipping|postal|mailing|user)_?)?address(?:es)?|streets?"
-    r"|birth|birth_?da(?:y|te)s?|date_?of_?birth|dob"
-    r"|(?:numero_?(?:de_?)?)?(?:telefonos?|celular(?:es)?|movil(?:es)?)(?:_?fijos?)?"
-    r"|direccion(?:es)?|domicilios?|calles?|(?:fecha_?(?:de_?)?)?nacimiento|cumpleanos)"
-    r"\d*(?:_|\Z)" + _NOT_PRIVATE
-)
-# The names that the protocol knows, also in a ``user.data`` that the app wrote.
-_OWN_NAMES = {
-    "email": "send_user_email",
-    "name": "send_user_name",
-    "username": "send_user_name",
-    "ip": "send_user_ip",
-    "ipaddress": "send_user_ip",
-}
+# The fields of the user in the protocol that are a text, with their maximum length.
+USER_LIMITS = {"email": 256, "username": 128, "name": 256, "ip_address": 45}
+_ADDRESSES = (ipaddress.IPv4Address, ipaddress.IPv6Address)
+
 _NO_WORD = re.compile(r"[^a-z0-9]+")
 
 
@@ -202,84 +158,31 @@ def record_extra(record: logging.LogRecord) -> dict[str, Any]:
     )
 
 
-def custom_user_fields(
-    user: Mapping[Any, Any], known: Mapping[str, str], options: Any
-) -> tuple[dict[Any, Any], set[str]]:
+def user_text(value: Any) -> str | None:
+    """The value of a user field of the protocol as text, or None for another type."""
+    # Not isinstance(): it loads a lazy object of Django, and that starts a query.
+    kind = type(value)
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if kind in (int, float, *_ADDRESSES):
+        return safe_str(value, 256)
+    return None
+
+
+def own_user_fields(user: Mapping[Any, Any]) -> dict[Any, Any]:
     """The fields of the user that the protocol does not know, for ``user.data``.
 
-    An email address, a name and an IP address need their options there too. A phone number,
-    an address and a birth date become ``[Filtered]``. The second value has the options that
-    removed a field, also a field that the protocol knows.
+    A field of the protocol with a value that is not a text, for example a dict in
+    ``name``, is one of them.
     """
-    names = {name: option for name, option in known.items() if name in user}
-    removed = {
-        option
-        for name, option in names.items()
-        if option and isinstance(user[name], str) and not getattr(options, option)
-    }
-    moved = serialize(
-        dict(_limited((key, value) for key, value in user.items() if key not in names)),
-        max_depth=3,
-        max_nodes=500,
+    others = (
+        (key, value)
+        for key, value in user.items()
+        if key not in ("id", "data")
+        and not (key in USER_LIMITS and (value is None or user_text(value) is not None))
     )
-    allowed = frozenset(squash_key(name) for name in options.scrub_allow)
-
-    def clean(value: Any, parent: str = "") -> Any:
-        if isinstance(value, list):
-            return [clean(item, parent) for item in value]
-        if not isinstance(value, dict):
-            return value
-        out: dict[str, Any] = {}
-        for key, item in value.items():
-            option = None if isinstance(item, bool) else _option_of(key, parent)
-            if option == "scrub_allow":
-                out[key] = item if squash_key(key) in allowed else FILTERED
-            elif option is None:
-                out[key] = clean(item, key)
-            elif getattr(options, option):
-                out[key] = item
-            else:
-                removed.add(option)
-        return out
-
-    found: dict[Any, Any] = clean(moved)
-    return found, removed
-
-
-def own_user_data(data: Mapping[Any, Any], options: Any) -> tuple[dict[Any, Any], set[str]]:
-    """The ``user.data`` that the app wrote, and the options that removed a field of it.
-
-    The app chose these fields. Thus only the names of the protocol obey their options.
-    """
-    removed = {
-        key: option
-        for key in data
-        if isinstance(key, str)
-        and (option := _OWN_NAMES.get(squash_key(key)))
-        and not getattr(options, option)
-    }
-    return {key: data[key] for key in data if key not in removed}, set(removed.values())
-
-
-def _option_of(key: str, parent: str) -> str | None:
-    """The option that a private field of the user needs, or None for another field.
-
-    ``parent`` is the key of the outer dict. A list gives its own key to its items.
-    """
-    words = _words(key)
-    if is_email_key(key):
-        return "send_user_email"
-    if _IP.search(words):
-        return "send_user_ip"
-    if _PERSON_NAME.search(words) or (
-        _LONE_NAME.match(words) and not _NO_PERSON.search(_words(parent))
-    ):
-        return "send_user_name"
-    return "scrub_allow" if _CONTACT.search(words) else None
-
-
-def is_email_key(key: str) -> bool:
-    return _EMAIL.search(_words(key)) is not None
+    moved: dict[Any, Any] = serialize(dict(_limited(others)), max_depth=3, max_nodes=500)
+    return moved
 
 
 @functools.lru_cache(maxsize=512)

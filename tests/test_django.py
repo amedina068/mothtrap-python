@@ -48,6 +48,16 @@ def order_view(request: HttpRequest, order_id: int) -> HttpResponse:
     raise RuntimeError(f"order {order_id} failed")
 
 
+def user_view(request: HttpRequest, kind: str) -> HttpResponse:
+    if kind == "record":
+        mothtrap.set_user(request.user)
+    elif kind == "removed":
+        mothtrap.set_user(None)
+    else:
+        mothtrap.set_user({"id": 1, "email": "ana@example.com", "phone": "5215512345678"})
+    raise RuntimeError(kind)
+
+
 def ok_view(request: HttpRequest) -> HttpResponse:
     mothtrap.set_tag("leak", "yes")
     return HttpResponse("ok")
@@ -56,6 +66,7 @@ def ok_view(request: HttpRequest) -> HttpResponse:
 urlpatterns = [
     path("orders/<int:order_id>/", order_view),
     path("ok/", ok_view),
+    path("user/<kind>/", user_view),
 ]
 
 if not settings.configured:
@@ -115,6 +126,19 @@ def test_the_user_options_add_the_email(memory: mothtrap.MemoryTransport) -> Non
     )
     client().get("/orders/1/")
     assert only_event(memory)["user"] == {"id": "7", "email": "ana@example.com", "username": "ana"}
+
+
+def test_the_app_decides_about_the_user(sdk: mothtrap.MemoryTransport) -> None:
+    for kind in ("fields", "record", "removed"):
+        client().get(f"/user/{kind}/")
+    fields, record, removed = events(sdk)
+    assert fields["user"] == {
+        "id": "1",
+        "email": "ana@example.com",
+        "data": {"phone": "5215512345678"},
+    }
+    assert record["user"] == {"id": "7"}
+    assert "user" not in removed
 
 
 def test_the_app_config_starts_the_sdk_from_the_settings(

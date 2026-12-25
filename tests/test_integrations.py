@@ -332,6 +332,85 @@ def test_wsgi_requests_do_not_share_the_scope(sdk: mothtrap.MemoryTransport) -> 
     assert "breadcrumbs" not in event
 
 
+def test_parallel_requests_of_asgi_never_mix_users(sdk: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("starlette")
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        name = scope["path"].strip("/")
+        if name != "none":
+            mothtrap.set_user({"id": name, "email": f"{name}@example.com"})
+        await asyncio.sleep(0.01)
+        if name == "out":
+            mothtrap.set_user(None)
+        mothtrap.capture_message(name)
+        await asyncio.gather(*(child(f"{name} task {number}") for number in range(2)))
+
+    async def child(text: str) -> None:
+        await asyncio.sleep(0.005)
+        mothtrap.capture_message(text)
+
+    middleware: Any = MothtrapASGIMiddleware(app)
+
+    async def request(name: str) -> None:
+        await middleware(
+            {"type": "http", "method": "GET", "path": f"/{name}", "headers": []}, None, None
+        )
+
+    async def main() -> None:
+        await asyncio.gather(*(request(name) for name in ("ana", "none", "eva", "out") * 3))
+
+    asyncio.run(main())
+    found = events(sdk)
+    assert len(found) == 36
+    for event in found:
+        name = event["message"]["formatted"].split()[0]
+        user = {"id": name, "email": f"{name}@example.com"} if name in ("ana", "eva") else None
+        assert event.get("user") == user
+
+
+def test_flask_login_gives_the_id_of_the_loaded_user(memory: mothtrap.MemoryTransport) -> None:
+    pytest.importorskip("flask")
+    from flask import Flask, g
+
+    from mothtrap.integrations.flask import init_app
+
+    class Account:
+        def __init__(self, number: int) -> None:
+            self.id = number
+            self.email = f"{number}@example.com"
+            self.password = "hunter2"
+
+        @property
+        def name(self) -> str:
+            raise AssertionError("The SDK ran the code of the app.")
+
+    app = Flask(__name__)
+    init_app(app)
+
+    @app.get("/<kind>/<int:number>")
+    def view(kind: str, number: int) -> str:
+        # Flask-Login keeps the loaded user here.
+        if kind != "nobody":
+            g._login_user = Account(number)
+        if kind == "chosen":
+            mothtrap.set_user({"id": "mine", "plan": "pro"})
+        if kind == "removed":
+            mothtrap.set_user(None)
+        raise RuntimeError("x")
+
+    def users(**options: Any) -> list[Any]:
+        memory.clear()
+        mothtrap.init(transport=memory, register_error_handlers=False, **options)
+        for path in ("/found/7", "/nobody/8", "/chosen/9", "/removed/10"):
+            app.test_client().get(path)
+        return [event.get("user") for event in events(memory)]
+
+    chosen = {"id": "mine", "data": {"plan": "pro"}}
+    assert users() == [{"id": "7"}, None, chosen, None]
+    allowed = users(send_user_email=True, send_user_name=True)
+    assert allowed == [{"id": "7", "email": "7@example.com"}, None, chosen, None]
+
+
 def test_wsgi_captures_an_error_of_the_response_iterator(sdk: mothtrap.MemoryTransport) -> None:
     class Body:
         closed = False

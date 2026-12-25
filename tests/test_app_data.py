@@ -3,7 +3,9 @@ exception, the data of a log call, and the custom fields of the user."""
 
 from __future__ import annotations
 
+import copy
 import http
+import ipaddress
 import json
 import logging
 import sys
@@ -14,7 +16,7 @@ from typing import Any
 import pytest
 
 import mothtrap
-from mothtrap._app_data import _option_of
+from mothtrap._request import RequestInfo
 from mothtrap.scrubber import FILTERED
 
 from .conftest import events, only_event
@@ -314,123 +316,252 @@ def test_the_custom_fields_of_the_user(memory: mothtrap.MemoryTransport) -> None
     )
     mothtrap.capture_message("x")
     assert only_event(memory)["user"] == {
-        "id": 7,
+        "id": "7",
         "data": {
             "plan": "from data",
             "session_token": FILTERED,
-            "contact": FILTERED,
+            "contact": "ana@example.com",
             "team": 3,
         },
     }
 
 
-PRIVATE = {
+KNOWN = {
+    "id": "7",
     "email": "ana@example.com",
     "username": "ana",
     "name": "Ana",
+    "ip_address": "10.0.0.1",
+}
+OWN = {
     "first_name": "Ana",
     "lastName": "Gil",
-    "full-name": "Ana Gil",
-    "nickname": "ana",
-    "ip_address": "10.0.0.1",
-    "ip": "10.0.0.1",
-    "last_login_ip": "10.0.0.1",
-    "loginIPv4": "10.0.0.1",
-    "remote_addr": "10.0.0.1",
-}
-
-
-def test_the_private_fields_of_the_user_obey_their_options(
-    memory: mothtrap.MemoryTransport,
-) -> None:
-    lines: list[str] = []
-    start(memory, debug=True, logger=lines.append)
-    mothtrap.set_user({"id": 7, **PRIVATE, "profile": {"first_name": "Ana", "level": 2}})
-    lines.clear()
-    mothtrap.capture_message("x")
-    assert only_event(memory)["user"] == {"id": 7, "data": {"profile": {"level": 2}}}
-    assert len(lines) == 3
-    for option in ("send_user_email", "send_user_name", "send_user_ip"):
-        assert sum(option in line for line in lines) == 1
-    assert "ana" not in "".join(lines).lower()
-
-
-def test_the_private_fields_with_their_options(memory: mothtrap.MemoryTransport) -> None:
-    start(memory, send_user_email=True, send_user_name=True, send_user_ip=True)
-    mothtrap.set_user({"id": 7, **PRIVATE})
-    mothtrap.capture_message("x")
-    top = ("email", "username", "name", "ip_address")
-    assert only_event(memory)["user"] == {
-        "id": 7,
-        **{name: PRIVATE[name] for name in top},
-        "data": {name: value for name, value in PRIVATE.items() if name not in top},
-    }
-
-
-CONTACT = {
-    "phone": "5512345678",
-    "mobilePhone": "5512345678",
-    "address": {"city": "Puebla"},
-    "home_address": "x",
-    "street": "x",
+    "work_email": "ana@work.example.com",
+    "note": "Write to ana@example.com",
+    "last_login_ip": "10.0.0.2",
+    "phone": "+52 1 55 1234 5678",
+    "mobilePhone": "5215512345678",
+    "tel\u00e9fono": "5215512345678",
+    "address": {"city": "Puebla", "street": "Reforma 1"},
     "birthday": "2000-01-01",
-    "birth_date": "2000-01-01",
-    "dob": "2000-01-01",
+    "email_verified": True,
+    "team": {"name": "Blue", "owner": {"name": "Eva", "email": "eva@example.com"}},
+    "emails": ["a@example.com", "b@example.com"],
 }
-
-
-def test_the_contact_data_of_the_user_is_filtered(memory: mothtrap.MemoryTransport) -> None:
-    start(memory)
-    mothtrap.set_user({"id": 7, **CONTACT, "city": "Puebla", "tel": "1", "hotel": "Sol"})
-    mothtrap.capture_message("x")
-    assert only_event(memory)["user"]["data"] == {
-        **dict.fromkeys(CONTACT, FILTERED),
-        "city": "Puebla",
-        "tel": FILTERED,
-        "hotel": "Sol",
-    }
-    memory.clear()
-    start(memory, scrub_allow=["birthday", "home-address"])
-    mothtrap.set_user({"birthday": "2000-01-01", "home_address": "x", "phone": "1"})
-    mothtrap.capture_message("x")
-    assert only_event(memory)["user"]["data"] == {
-        "birthday": "2000-01-01",
-        "home_address": "x",
-        "phone": FILTERED,
-    }
+USER_OPTIONS = ("send_user_name", "send_user_email", "send_user_ip")
 
 
 @pytest.mark.parametrize("scrub", [True, False])
-def test_the_names_of_the_protocol_in_user_data_obey_their_options(
-    memory: mothtrap.MemoryTransport, scrub: bool
+@pytest.mark.parametrize("allowed", [True, False])
+def test_the_user_of_the_app_goes_out_complete(
+    memory: mothtrap.MemoryTransport, scrub: bool, allowed: bool
 ) -> None:
     lines: list[str] = []
-    private = {
-        "Email": "ana@example.com",
-        "name": "Ana",
-        "user_name": "ana",
-        "ip": "10.0.0.1",
-        "IP-Address": "10.0.0.1",
-    }
-    # Your code chose the other names, so they go out as in the version before.
-    data = {"phone": "5512345678", "plan": "pro", "first_name": "Ana", "boss": {"name": "Eva"}}
-    start(memory, scrub=scrub, debug=True, logger=lines.append)
-    mothtrap.set_user({"id": 7, "data": {**private, **data}})
+    options: dict[str, Any] = dict.fromkeys(USER_OPTIONS, allowed)
+    start(memory, scrub=scrub, debug=True, logger=lines.append, **options)
     lines.clear()
+    for user in ({**KNOWN, **OWN}, {**KNOWN, "data": OWN}):
+        memory.clear()
+        mothtrap.set_user(user)
+        mothtrap.capture_message("x")
+        assert only_event(memory)["user"] == {**KNOWN, "data": OWN}
+    assert not [line for line in lines if "user" in line]
+
+
+CREDENTIALS = {
+    "password": "hunter2",
+    "api_token": "hunter2",
+    "sessionCookie": "hunter2",
+    "client_secret": "hunter2",
+    "card_number": "4111 1111 1111 1111",
+}
+
+
+def test_the_credentials_of_the_user_never_go_out(memory: mothtrap.MemoryTransport) -> None:
+    start(memory)
+    filtered = dict.fromkeys(CREDENTIALS, FILTERED)
+    mothtrap.set_user(
+        {
+            **KNOWN,
+            **CREDENTIALS,
+            "profile": {"email": "ana@example.com", "deep": CREDENTIALS},
+            "note": "card 4111 1111 1111 1111 password=hunter2 of ana@example.com",
+            "site": "https://ana:hunter2@example.com/x",
+        }
+    )
     mothtrap.capture_message("x")
-    assert only_event(memory)["user"] == {"id": 7, "data": data}
-    assert len(lines) == 3
+    user = only_event(memory)["user"]
+    assert user == {
+        **KNOWN,
+        "data": {
+            **filtered,
+            "profile": {"email": "ana@example.com", "deep": filtered},
+            "note": f"card {FILTERED} password={FILTERED} of ana@example.com",
+            "site": f"https://ana:{FILTERED}@example.com/x",
+        },
+    }
+
+
+def test_a_credential_in_a_field_of_the_protocol(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user({"id": "4111111111111111", "name": "password=hunter2"})
+    mothtrap.capture_message("x")
+    # An id can have the digits of a card number.
+    assert only_event(sdk)["user"] == {"id": "4111111111111111", "name": f"password={FILTERED}"}
+
+
+def test_the_credentials_next_to_data_with_no_scrub(memory: mothtrap.MemoryTransport) -> None:
+    start(memory, scrub=False)
+    mothtrap.set_user({"id": 7, "password": "hunter2", "data": {"password": "as it is"}})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"]["data"] == {"password": "as it is"}
     memory.clear()
-    start(memory, scrub=scrub, send_user_email=True, send_user_name=True, send_user_ip=True)
-    mothtrap.set_user({"id": 7, "data": {**private, **data}})
+    mothtrap.set_user({"id": 7, "password": "hunter2"})
     mothtrap.capture_message("x")
-    assert only_event(memory)["user"] == {"id": 7, "data": {**private, **data}}
+    assert only_event(memory)["user"]["data"] == {"password": FILTERED}
 
 
-def test_the_user_data_with_only_private_names(sdk: mothtrap.MemoryTransport) -> None:
-    mothtrap.set_user({"data": {"email": "ana@example.com"}})
+def test_the_allow_list_applies_to_the_user(memory: mothtrap.MemoryTransport) -> None:
+    start(memory, scrub_allow=["token_plan"], scrub_fields=["badge"])
+    mothtrap.set_user({"id": 7, "token_plan": "pro", "badge": "x"})
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"]["data"] == {"token_plan": "pro", "badge": FILTERED}
+
+
+def test_a_field_of_the_protocol_with_another_type(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user(
+        {
+            "id": 7,
+            "name": {"first": "Ana"},
+            "username": 42,
+            "email": None,
+            "ip_address": ipaddress.ip_address("10.0.0.1"),
+        }
+    )
+    mothtrap.capture_message("x")
+    assert only_event(sdk)["user"] == {
+        "id": "7",
+        "username": "42",
+        "ip_address": "10.0.0.1",
+        "data": {"name": {"first": "Ana"}},
+    }
+
+
+def test_the_user_with_no_id(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user({"email": "ana@example.com"})
+    mothtrap.capture_message("x")
+    assert only_event(sdk)["user"] == {"email": "ana@example.com"}
+
+
+class Record:
+    """A record of a database, for example a model of Django or of SQLAlchemy."""
+
+    def __init__(self, **fields: Any) -> None:
+        vars(self).update(fields)
+
+
+@pytest.mark.parametrize("record", [Record(id=7, email="a@b.co"), Record(pk=7, password="x")])
+def test_a_record_gives_only_its_id(memory: mothtrap.MemoryTransport, record: Any) -> None:
+    lines: list[str] = []
+    start(memory, debug=True, logger=lines.append)
+    mothtrap.set_user(record)
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"] == {"id": "7"}
+    assert sum("takes only its id" in line for line in lines) == 1
+
+
+def test_a_record_that_fails_never_keeps_the_user_before(sdk: mothtrap.MemoryTransport) -> None:
+    class Broken:
+        @property
+        def id(self) -> int:
+            raise RuntimeError
+
+    mothtrap.set_user({"id": "before"})
+    mothtrap.set_user(Broken())  # type: ignore[arg-type]
     mothtrap.capture_message("x")
     assert "user" not in only_event(sdk)
+
+
+def test_before_send_sees_and_changes_the_final_user(memory: mothtrap.MemoryTransport) -> None:
+    seen: list[Any] = []
+
+    def before_send(event: dict[str, Any], _hint: Any) -> dict[str, Any]:
+        seen.append(copy.deepcopy(event["user"]))
+        del event["user"]["email"]
+        return event
+
+    start(memory, before_send=before_send)
+    mothtrap.set_user({**KNOWN, "plan": "pro", "password": "hunter2"})
+    mothtrap.capture_message("x")
+    data = {"plan": "pro", "password": FILTERED}
+    assert seen == [{**KNOWN, "data": data}]
+    assert "email" not in only_event(memory)["user"]
+
+
+# The user that the SDK finds
+
+
+def found_user(user: dict[str, Any] | None, ip: str | None = "10.0.0.9") -> None:
+    info = RequestInfo(request={"method": "GET"}, user=user, ip=ip)
+    mothtrap.get_current_scope().set_request_factory(lambda: info)
+
+
+FOUND = {"id": 7, "email": "ana@example.com", "username": "ana", "name": "Ana", "phone": "1"}
+
+
+def test_the_sdk_sends_only_the_id_of_the_user_that_it_finds(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    found_user(FOUND)
+    mothtrap.capture_message("x")
+    assert only_event(sdk)["user"] == {"id": "7"}
+
+
+@pytest.mark.parametrize(
+    ("option", "added"),
+    [
+        ("send_user_email", {"email": "ana@example.com"}),
+        ("send_user_name", {"username": "ana", "name": "Ana"}),
+        ("send_user_ip", {"ip_address": "10.0.0.9"}),
+    ],
+)
+def test_each_option_adds_its_fields_to_the_found_user(
+    memory: mothtrap.MemoryTransport, option: str, added: dict[str, str]
+) -> None:
+    start(memory, **{option: True})
+    found_user(FOUND)
+    mothtrap.capture_message("x")
+    assert only_event(memory)["user"] == {"id": "7", **added}
+
+
+def test_the_user_of_the_app_wins(memory: mothtrap.MemoryTransport) -> None:
+    start(memory, **dict.fromkeys(USER_OPTIONS, True))
+    found_user(FOUND)
+    mothtrap.set_user({"id": "mine", "ip_address": "10.0.0.1"})
+    mothtrap.capture_message("x")
+    mothtrap.set_user({"id": "mine"})
+    mothtrap.capture_message("x")
+    first, second = events(memory)
+    assert first["user"] == {"id": "mine", "ip_address": "10.0.0.1"}
+    # The app gave no address, so the option adds the address of the request.
+    assert second["user"] == {"id": "mine", "ip_address": "10.0.0.9"}
+
+
+def test_none_removes_the_user(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.get_global_scope().set_user({"id": "global"})
+    found_user(FOUND)
+    mothtrap.set_user({"id": "mine"})
+    mothtrap.set_user(None)
+    mothtrap.capture_message("x")
+    assert "user" not in only_event(sdk)
+
+
+def test_none_in_the_global_scope_keeps_the_user_of_a_request(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    mothtrap.get_global_scope().set_user(None)
+    found_user(FOUND)
+    mothtrap.capture_message("x")
+    assert only_event(sdk)["user"] == {"id": "7"}
 
 
 def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
@@ -443,7 +574,7 @@ def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
     mothtrap.set_user({"id": 1, **{f"k{n}": n for n in range(100_000)}, **loop})
     mothtrap.capture_message("x")
     user = only_event(sdk)["user"]
-    assert user["id"] == 1
+    assert user["id"] == "1"
     assert len(user["data"]) <= 101
 
 
@@ -482,7 +613,7 @@ def test_2_mb_of_new_data_never_cost_the_data_of_the_app(
     assert {key: event["extra"][key] for key in SMALL} == SMALL
     assert event["contexts"]["shop"] == {"cart": "z" * 1000}
     assert len(event["contexts"]["app7"]) == 90
-    assert event["user"]["id"] == 7
+    assert event["user"]["id"] == "7"
     assert event["user"]["data"]["plan"] == "pro"
     assert event["exceptions"][0]["frames"]
 
@@ -517,142 +648,18 @@ def test_the_tags_option_never_cost_a_tag_of_the_app(memory: mothtrap.MemoryTran
 # The table of keys for all the languages
 
 TABLE = json.loads((Path(__file__).parent / "keys.json").read_text(encoding="utf-8"))
-USER_OPTIONS = ("send_user_name", "send_user_email", "send_user_ip")
 
 
-@pytest.mark.parametrize("scrub", [True, False])
-@pytest.mark.parametrize("option", USER_OPTIONS)
-def test_the_table_of_user_fields(
-    memory: mothtrap.MemoryTransport, option: str, scrub: bool
-) -> None:
-    group = option.replace("send_", "") + "_option"
-
-    def sent(**options: Any) -> dict[str, Any]:
-        memory.clear()
-        mothtrap.init(transport=memory, register_error_handlers=False, scrub=scrub, **options)
-        found = {}
-        for key in TABLE[group]:
-            mothtrap.set_user({key: "text"})
-            mothtrap.capture_message("x")
-        for key, event in zip(TABLE[group], events(memory), strict=True):
-            user = event.get("user", {})
-            found[key] = user.get(key) or user.get("data", {}).get(key)
-        return found
-
-    assert set(sent().values()) == {None}
-    others = {name: True for name in USER_OPTIONS if name != option}
-    assert set(sent(**others).values()) == {None}
-    assert set(sent(**{option: True}).values()) == {"text"}
-
-
-@pytest.mark.parametrize("scrub", [True, False])
-def test_the_table_of_contact_fields(memory: mothtrap.MemoryTransport, scrub: bool) -> None:
-    keys = [*TABLE["user_contact_filtered"], *TABLE["user_stays"]]
-    mothtrap.init(transport=memory, register_error_handlers=False, scrub=scrub)
-    mothtrap.set_user({**dict.fromkeys(keys, "text"), "password": "hunter2"})
-    mothtrap.capture_message("x")
-    assert only_event(memory)["user"]["data"] == {
-        **dict.fromkeys(TABLE["user_contact_filtered"], FILTERED),
-        **dict.fromkeys(TABLE["user_stays"], "text"),
-        "password": FILTERED,
-    }
-
-
-GLUED = {
-    "send_user_name": "middlename givenname familyname nickname displayname namelast name_2",
-    "send_user_email": "useremail emailaddress workemail correoelectronico",
-    "send_user_ip": "ipaddress clientip userip remoteaddr loginip lastloginip",
-    "scrub_allow": "cellphone homephone phonenumbers birthdate streetaddress postaladdress"
-    " numerocelular telefonofijo fechadenacimiento mobilenumber2",
-}
-
-
-def test_the_words_of_a_person_with_no_separator(memory: mothtrap.MemoryTransport) -> None:
-    for option, names in GLUED.items():
-        for name in names.split():
-            for key in (name, name.upper(), name.capitalize()):
-                assert _option_of(key, "") == option, key
-    assert [
-        key
-        for key in (
-            "filename",
-            "hostname",
-            "tablename",
-            "addressee",
-            "hotel",
-            "zip",
-            "shipping",
-            "tip",
-        )
-        if _option_of(key, "")
-    ] == []
-
-
-def test_a_nested_name_is_the_name_of_a_person(sdk: mothtrap.MemoryTransport) -> None:
-    stay = {
-        "current_team": {"name": "Blue", "id": 1},
-        "teams": [{"name": "Blue"}, {"name": "Red"}],
-        "company": {"name": "Acme"},
-        "companies": [{"name": "Acme"}],
-        "organisation": {"name": "Acme", "plan": {"name": "Pro"}},
-    }
-    names = {
-        "profile": {"name": "Ana", "age": 3},
-        "emergency_contact": {"name": "Ana"},
-        "team_owner": {"name": "Ana"},
-        "teams_x": [{"nombre": "Ana"}],
-        "company": {**stay["company"], "owner": {"name": "Ana"}},  # type: ignore[dict-item]
-    }
-    mothtrap.set_user({**stay, **names})
-    mothtrap.capture_message("x")
-    data = only_event(sdk)["user"]["data"]
-    assert "Ana" not in json.dumps(data)
-    assert data["profile"] == {"age": 3}
-    assert data["company"] == {"name": "Acme", "owner": {}}
-    assert {key: data[key] for key in stay if key != "company"} == {
-        key: value for key, value in stay.items() if key != "company"
-    }
-
-
-def test_usual_user_fields_stay(sdk: mothtrap.MemoryTransport) -> None:
-    fields = {
-        "email_verified": True,
-        "email_verified_at": "2026-01-01",
-        "phone_verified": "yes",
-        "address_id": 7,
-        "last_login": "2026-01-01",
-        "company_name": "Acme",
-        "team": {"name": "Blue"},
-        "zip": "01000",
-        "hotel": "Sol",
-    }
-    mothtrap.set_user(fields)
-    mothtrap.capture_message("x")
-    assert only_event(sdk)["user"]["data"] == fields
-
-
-def test_an_email_address_that_the_app_allows(memory: mothtrap.MemoryTransport) -> None:
-    mothtrap.init(
-        transport=memory,
-        register_error_handlers=False,
-        send_user_email=True,
-        scrub_fields=["boss"],
-    )
-    mothtrap.set_user(
-        {
-            "work_email": "a@example.com",
-            "email2": "x a@example.com",
-            "b": "b@c.com",
-            "boss_email": "c@example.com",
-        }
-    )
-    mothtrap.capture_message("x")
-    assert only_event(memory)["user"]["data"] == {
-        "boss_email": FILTERED,
-        "work_email": "a@example.com",
-        "email2": f"x {FILTERED}",
-        "b": FILTERED,
-    }
+def test_the_table_of_user_fields(sdk: mothtrap.MemoryTransport) -> None:
+    groups = [name for name in TABLE if name.startswith("user_")]
+    assert len(groups) == 5
+    keys = [key for name in groups for key in TABLE[name]]
+    for key in keys:
+        mothtrap.set_user({key: "text"})
+        mothtrap.capture_message("x")
+    for key, event in zip(keys, events(sdk), strict=True):
+        user = event["user"]
+        assert (user.get(key) or user["data"][key]) == "text", key
 
 
 def test_the_requests_of_an_exception_never_go_out(memory: mothtrap.MemoryTransport) -> None:
@@ -718,22 +725,6 @@ def test_a_cut_text_with_no_secret_stays_the_same(memory: mothtrap.MemoryTranspo
 
 
 # Rules that no other test needed
-
-
-def test_an_email_address_in_user_data_needs_the_option(memory: mothtrap.MemoryTransport) -> None:
-    for allowed, text in ((False, FILTERED), (True, "a@example.com")):
-        memory.clear()
-        start(memory, send_user_email=allowed)
-        mothtrap.set_user({"id": 7, "data": {"work_email": "a@example.com"}})
-        mothtrap.capture_message("x")
-        assert only_event(memory)["user"]["data"] == {"work_email": text}
-
-
-def test_the_accents_of_a_key_do_not_hide_it(sdk: mothtrap.MemoryTransport) -> None:
-    keys = ["teléfono", "Dirección", "móvil", "cumpleaños", "tele\u0301fono"]
-    mothtrap.set_user(dict.fromkeys(keys, "private"))
-    mothtrap.capture_message("x")
-    assert only_event(sdk)["user"]["data"] == dict.fromkeys(keys, FILTERED)
 
 
 def test_the_start_of_a_secret_at_the_end_of_a_cut_text(sdk: mothtrap.MemoryTransport) -> None:

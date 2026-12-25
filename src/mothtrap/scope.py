@@ -20,7 +20,7 @@ import sys
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ContextDecorator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
@@ -62,7 +62,11 @@ class Scope:
     breadcrumbs of the next events."""
 
     def __init__(self) -> None:
+        # The user that the app gave. The user that the SDK finds is in ``RequestInfo.user``.
         self.user: dict[str, Any] | None = None
+        # True after ``set_user(None)``. Then the event has no user from the global scope or
+        # from the request.
+        self.user_removed = False
         self.tags: dict[str, str] = {}
         self.contexts: dict[str, dict[str, Any]] = {}
         self.extra: dict[str, Any] = {}
@@ -80,6 +84,7 @@ class Scope:
     def copy(self) -> Scope:
         scope = Scope()
         scope.user = dict(self.user) if self.user is not None else None
+        scope.user_removed = self.user_removed
         scope.tags = dict(self.tags)
         scope.contexts = {name: dict(value) for name, value in list(self.contexts.items())}
         scope.extra = dict(self.extra)
@@ -92,13 +97,17 @@ class Scope:
         scope.started = self.started
         return scope
 
-    def set_user(self, user: dict[str, Any] | None) -> None:
+    def set_user(self, user: Mapping[str, Any] | None) -> None:
         """Sets the user. Give None to remove it.
 
-        The SDK sends only ``id``, unless the options allow the email, the
-        name or the IP address.
+        Each field that you give goes out, except the credentials. An object that is not a
+        dict, for example a database record, gives only its id.
         """
-        self.user = dict(user) if user is not None else None
+        # If the read of the object fails, the user from before must not stay.
+        self.user = None
+        self.user_removed = user is None
+        if user is not None:
+            self.user = dict(user) if isinstance(user, Mapping) else {"id": _record_id(user)}
 
     def set_tag(self, key: str, value: object) -> None:
         if isinstance(value, bool):
@@ -154,6 +163,7 @@ class Scope:
     def clear(self) -> None:
         """Removes all data from the scope."""
         self.user = None
+        self.user_removed = False
         self.tags = {}
         self.contexts = {}
         self.extra = {}
@@ -175,6 +185,11 @@ class Scope:
         if task is None or self._task is None:
             return task is None and self._task is None
         return task() is self._task()
+
+
+def _record_id(record: Any) -> Any:
+    found = getattr(record, "id", None)
+    return getattr(record, "pk", None) if found is None else found
 
 
 _current: ContextVar[Scope | None] = ContextVar("mothtrap_scope", default=None)
@@ -334,6 +349,7 @@ def isolated_copy(scope: Scope) -> Scope:
     scope = scope.copy()
     scope.breadcrumbs.clear()
     scope.user = None
+    scope.user_removed = False
     scope.request_factory = None
     scope.transaction_factory = None
     scope.started = next(sequence)

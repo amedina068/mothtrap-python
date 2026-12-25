@@ -24,6 +24,6 @@
 
 - An object of Django starts no database query. A `QuerySet` becomes `[QuerySet of shop.models.Order]`. A model becomes `[shop.models.Order 7]`. If its primary key is not an `int` or a `uuid.UUID`, the event has no key.
 - The SDK cannot stop a query in your own code, for example in a `repr()` or in the `str()` of an exception.
-- The id in `set_user()` can be a `str`, an `int`, a `uuid.UUID`, a `decimal.Decimal` or an `ObjectId`. Give `user.id`, not `user`.
+- The id in `set_user()` can be a `str`, an `int`, a `uuid.UUID`, a `decimal.Decimal` or an `ObjectId`. It goes out as a string. In the dict, give `user.id` as the id, not `user`.
 
 A server with a protocol before 1.3 reads the exceptions as a chain and not as a tree.

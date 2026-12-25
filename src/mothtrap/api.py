@@ -353,8 +353,22 @@ def _change_scope(change: Callable[[Scope], None]) -> None:
 
 
 def set_user(user: Mapping[str, Any] | None) -> None:
-    """Sets the user of the current scope. The SDK sends only ``id`` by default."""
-    _change_scope(lambda scope: scope.set_user(dict(user) if user is not None else None))
+    """Sets the user of the current scope. Give None to remove it.
+
+    Each field that you give goes out, except the credentials. An object that is not a
+    dict, for example a database record, gives only its id.
+    """
+
+    given: object = user
+
+    def change(scope: Scope) -> None:
+        scope.set_user(user)
+        if given is not None and not isinstance(given, Mapping) and _client is not None:
+            _client.logger.debug(
+                "set_user() got an object that is not a dict. The SDK takes only its id."
+            )
+
+    _change_scope(change)
 
 
 def set_tag(key: str, value: object) -> None:

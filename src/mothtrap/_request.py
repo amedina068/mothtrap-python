@@ -27,8 +27,9 @@ _TRACEPARENT = re.compile(r"^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{
 class RequestInfo:
     """The request object, the client address, the traceparent header and the user.
 
-    ``user`` is the user that a framework knows, for example the user of a
-    Django session. The client keeps only the fields that the options allow.
+    ``user`` is the user that the SDK finds itself, for example the user of a Django
+    session. The client keeps only its id and the fields that the options allow. The user
+    that the app gives is in ``Scope.user``, and it wins.
     """
 
     request: dict[str, Any]

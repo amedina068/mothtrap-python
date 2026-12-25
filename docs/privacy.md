@@ -4,9 +4,13 @@
 
 ## The user
 
-- `email`, the names and the IP address need `send_user_email`, `send_user_name` and `send_user_ip`. This also applies to a field such as `first_name` or `last_login_ip`, and to these names in `user.data`.
-- A phone number, an address and a birth date become `[Filtered]`, unless `scrub_allow` has the key.
-- Another field, for example `plan`, goes out in `user.data`.
+[Identify the user](../README.md#identify-the-user) has the main rules.
+
+- The user that your code gives goes out complete. The SDK takes away only the credentials: the rules for the keys and the values of this page apply, but not the rule for email addresses.
+- The digits of `id`, of `username` and of a phone number are never a card number. Another field can have an id with 13 to 19 digits. One of ten such ids has the form of a card number, and becomes `[Filtered]`.
+- The user that the SDK finds has only its `id`. `send_user_email`, `send_user_name` and `send_user_ip` add the other fields.
+- After `set_user(None)`, the event has no `id`, email or name. With `send_user_ip`, it still has the address of the request.
+- With `scrub=False`, `user.data` goes out as you give it. A credential next to `data` still becomes `[Filtered]`.
 
 ## The request
 
@@ -36,7 +40,7 @@ Usual keys stay, for example `author`, `className`, `possession`, `secretary`, `
 
 These rules apply to each text of the event, also to the log messages, the source lines and the local variables.
 
-- Email addresses and card numbers. A number that starts with 0, 1 or 20 is not a card number.
+- Email addresses and card numbers. In the user that you give, email addresses stay. A number that starts with 0, 1 or 20 is not a card number.
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
 - The password in `scheme://user:password@host`.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.

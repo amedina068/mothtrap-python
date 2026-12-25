@@ -368,7 +368,13 @@ def test_the_scope_data_goes_into_the_event(sdk: mothtrap.MemoryTransport) -> No
     mothtrap.add_breadcrumb("Cart loaded", "app", data={"count": 3})
     mothtrap.capture_message("Check")
     event = only_event(sdk)
-    assert event["user"] == {"id": 42, "data": {"plan": "pro"}}
+    assert event["user"] == {
+        "id": "42",
+        "email": "ana@example.com",
+        "username": "ana",
+        "ip_address": "10.0.0.1",
+        "data": {"plan": "pro"},
+    }
     assert event["tags"] == {"service": "api", "tenant": "acme", "beta": "true"}
     assert event["contexts"]["order"] == {"id": 7}
     assert event["extra"] == {"cart": {"items": 3}}
@@ -380,28 +386,8 @@ def test_the_scope_data_goes_into_the_event(sdk: mothtrap.MemoryTransport) -> No
     assert crumb["data"] == {"count": 3}
 
 
-def test_the_user_options_allow_more_fields(memory: mothtrap.MemoryTransport) -> None:
-    mothtrap.init(
-        transport=memory,
-        send_user_email=True,
-        send_user_name=True,
-        send_user_ip=True,
-        register_error_handlers=False,
-    )
-    user = {
-        "id": "u-1",
-        "email": "ana@example.com",
-        "username": "ana",
-        "name": "Ana",
-        "ip_address": "10.0.0.1",
-    }
-    mothtrap.set_user(user)
-    mothtrap.capture_message("Check")
-    assert only_event(memory)["user"] == user
-
-
-def test_a_user_with_no_allowed_field_is_removed(sdk: mothtrap.MemoryTransport) -> None:
-    mothtrap.set_user({"email": "ana@example.com", "id": True})
+def test_a_user_with_no_value_is_removed(sdk: mothtrap.MemoryTransport) -> None:
+    mothtrap.set_user({"email": None, "name": "", "id": True})
     mothtrap.capture_message("Check")
     assert "user" not in only_event(sdk)
 
@@ -759,7 +745,7 @@ def test_capture_event_cleans_bad_shapes(sdk: mothtrap.MemoryTransport) -> None:
     assert event["extra"] == {"value": "text"}
     assert event["request"]["body"] == "password=[Filtered]"
     assert event["request"]["query"] == "token=[Filtered]"
-    assert event["user"] == {"id": 1}
+    assert event["user"] == {"id": "1"}
 
 
 def test_a_large_event_loses_optional_data(sdk: mothtrap.MemoryTransport) -> None:
@@ -880,7 +866,8 @@ def test_the_events_match_the_schema(memory: mothtrap.MemoryTransport) -> None:
         (uuid.UUID(int=5), "00000000-0000-0000-0000-000000000005"),
         (decimal.Decimal("7"), "7"),
         ("7", "7"),
-        (7, 7),
+        (7, "7"),
+        (2**70, str(2**70)),
         ("", None),
         (None, None),
     ],

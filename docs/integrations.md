@@ -5,19 +5,21 @@ The [README](../README.md#frameworks) has the setup of each framework. This page
 ## Django
 
 - Each request has its own scope. The transaction is the route, for example `POST /orders/<int:order_id>/`.
-- The user comes from `request.user`. The SDK starts no database query, so an event has a user only when your app read `request.user` before the error.
+- If your code gives no user, the id comes from `request.user`. The SDK starts no database query, so an event has this id only when your app read `request.user` before the error.
 - The SDK does not send `Http404`, `PermissionDenied`, `SuspiciousOperation`, `BadRequest` and `MultiPartParserError`. It also does not send them from the loggers of Django. To send one, call `mothtrap.capture_exception(error)`.
 - The middleware is sync only. Django runs it in a thread for an async view.
 
 ## Flask
 
-The transaction is the URL rule, for example `GET /orders/<int:order_id>`.
+- The transaction is the URL rule, for example `GET /orders/<int:order_id>`.
+- If your code gives no user, the id comes from the field `id` of the user that Flask-Login loaded. If the user has no such field, or a commit expired it, call `mothtrap.set_user()`.
 
 ## FastAPI and Starlette
 
 - The middleware sends the exceptions that the app does not handle, and an exception that a handler answers with the status 500.
 - It does not send the end of a connection (`ClientDisconnect`, `WebSocketDisconnect`) or a cancelled request.
 - The transaction is the route template with the prefixes of its routers and mounts, for example `GET /api/orders/{order_id}`. If the prefix of a mount is not certain, the transaction has only the template of the mounted app.
+- The SDK finds no user. Call `mothtrap.set_user()` in an `async def` dependency or in the view. A `def` dependency runs in another thread, and its user is lost.
 - You can also wrap the app at the end of the module: `app = MothtrapASGIMiddleware(app)`.
 - When the server stops, the middleware sends the queued events. A server or an app with no ASGI lifespan, for example Django on uvicorn, can lose the events of the last 5 seconds.
 

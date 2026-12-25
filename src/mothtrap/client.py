@@ -19,13 +19,13 @@ from mothtrap import _logger
 from mothtrap._app_data import (
     CAPTURED_MARKER,
     SAFE_FIELDS,
+    USER_LIMITS,
     attributes,
-    custom_user_fields,
     exception_fields,
     exception_notes,
-    is_email_key,
-    own_user_data,
+    own_user_fields,
     record_extra,
+    user_text,
 )
 from mothtrap._logger import SdkLogger, Work, end_work, is_busy, start_work
 from mothtrap._request import RequestInfo, trace_from
@@ -50,7 +50,7 @@ from mothtrap.scope import (
     sequence,
     writable_scope,
 )
-from mothtrap.scrubber import FILTERED, Scrubber, is_email
+from mothtrap.scrubber import FILTERED, Scrubber
 from mothtrap.serializer import (
     MAX_DEPTH,
     MAX_KEYS,
@@ -76,14 +76,11 @@ BREADCRUMB_TYPES = ("default", "http", "navigation", "query", "error", "user", "
 
 _NO_BUDGET = nullcontext()
 
-# The fields of the user in the protocol, and the option that each one needs.
-_USER_FIELDS = {
-    "id": "",
+# The option for each field of a user that the SDK finds itself. It always sends the id.
+_FOUND_USER_OPTIONS = {
     "email": "send_user_email",
     "username": "send_user_name",
     "name": "send_user_name",
-    "ip_address": "send_user_ip",
-    "data": "",
 }
 
 Event = dict[str, Any]
@@ -117,6 +114,7 @@ class Client:
         self._tags = self._read_tags(options.tags)
         self.events = EventFactory(options)
         self.scrubber = Scrubber(options.scrub_fields, options.scrub_allow)
+        self._user_scrubber = self.scrubber.for_user()
         self._integrations: list[str] = list(options.integrations)
         self._processors: list[EventProcessor] = []
         self._last_event_id: str | None = None
@@ -685,7 +683,7 @@ class Client:
                 return None
             event = changed
         source = event.get("user")
-        event = self._filter_user(event)
+        event = self._build_user(event)
         event = self._apply_budget(event)
         added = self._add_found_data(event, hint, source)
         if self.options.scrub:
@@ -735,18 +733,19 @@ class Client:
         if extra:
             event["extra"] = extra
         if isinstance(user, dict):
-            moved, removed = custom_user_fields(user, _USER_FIELDS, self.options)
-            self._tell_removed(removed)
+            moved = own_user_fields(user)
             if not self.options.scrub:
-                # The app never saw these fields go out, so they always obey the key rules.
-                moved = self._scrub_user_data(moved)
+                # Only ``data`` goes out as it is. The other fields never have a credential.
+                moved = self._user_scrubber.scrub_deep(moved)
             if moved:
                 kept = event.setdefault("user", {})
                 _add_values(kept.setdefault("data", {}), moved, added["user"])
         return added
 
     def _apply_scopes(self, event: Event, base: Scope, current: Scope) -> Event:
-        user = current.user if current.user is not None else base.user
+        user = current.user
+        if user is None and not current.user_removed:
+            user = base.user
         if user is not None and "user" not in event:
             event["user"] = dict(user)
         for name in ("tags", "extra"):
@@ -785,10 +784,12 @@ class Client:
             event["breadcrumbs"] = [*crumbs, *existing][-self.options.max_breadcrumbs :]
         factory = current.request_factory or base.request_factory
         if factory is not None and "request" not in event:
-            self._add_request(event, factory)
+            self._add_request(event, factory, current.user_removed)
         return event
 
-    def _add_request(self, event: Event, factory: Callable[[], RequestInfo | None]) -> None:
+    def _add_request(
+        self, event: Event, factory: Callable[[], RequestInfo | None], user_removed: bool
+    ) -> None:
         try:
             info = factory()
         except _logger.time_limits:
@@ -799,17 +800,28 @@ class Client:
         if info is None:
             return
         event["request"] = info.request
-        if info.user and not isinstance(event.get("user"), dict):
-            event["user"] = dict(info.user)
-        if info.ip and self.options.send_user_ip:
-            user = event.get("user")
-            event["user"] = {**(user if isinstance(user, dict) else {}), "ip_address": info.ip}
+        given = event.get("user")
+        user = given if isinstance(given, dict) else {}
+        if info.user and not isinstance(given, dict) and not user_removed:
+            # The SDK found this user, and the app did not choose its fields.
+            user = {
+                name: value
+                for name, value in info.user.items()
+                if name == "id" or getattr(self.options, _FOUND_USER_OPTIONS.get(name, ""), False)
+            }
+        if info.ip and self.options.send_user_ip and not user.get("ip_address"):
+            user = {**user, "ip_address": info.ip}
+        if user:
+            event["user"] = user
         trace = trace_from(info.traceparent)
         if trace and "trace" not in event:
             event["trace"] = trace
 
-    def _filter_user(self, event: Event) -> Event:
-        """Keeps only the user fields that the options allow."""
+    def _build_user(self, event: Event) -> Event:
+        """Gives the user fields the form of the protocol. Each field with a value stays.
+
+        ``_add_found_data()`` adds the fields that the protocol does not know.
+        """
         user = event.get("user")
         if not isinstance(user, dict):
             event.pop("user", None)
@@ -822,7 +834,7 @@ class Client:
             if user_id:
                 out["id"] = cut(user_id, 128)
         elif issubclass(id_type, int) and id_type is not bool:
-            out["id"] = user_id if -(2**63) <= user_id < 2**63 else safe_str(user_id, 128)
+            out["id"] = safe_str(user_id, 128)
         elif issubclass(id_type, _ID_TYPES) or id_type.__name__ == "ObjectId":
             out["id"] = in_budget(safe_str, user_id, 128)
         elif user_id is not None:
@@ -831,30 +843,17 @@ class Client:
                 f"The id of the user has the type {type_name_of(id_type)}. The SDK does not "
                 "send it. Pass the id, for example `user.id`."
             )
-        options = self.options
-        if options.send_user_email and isinstance(user.get("email"), str):
-            out["email"] = cut(user["email"], 256)
-        if options.send_user_name:
-            if isinstance(user.get("username"), str):
-                out["username"] = cut(user["username"], 128)
-            if isinstance(user.get("name"), str):
-                out["name"] = cut(user["name"], 256)
-        if options.send_user_ip and isinstance(user.get("ip_address"), str):
-            out["ip_address"] = cut(user["ip_address"], 45)
-        if isinstance(user.get("data"), dict):
-            data, removed = own_user_data(user["data"], options)
-            self._tell_removed(removed)
-            if data:
-                out["data"] = data
+        for name, limit in USER_LIMITS.items():
+            text = user_text(user.get(name))
+            if text:
+                out[name] = cut(text, limit)
+        if isinstance(user.get("data"), dict) and user["data"]:
+            out["data"] = user["data"]
         if out:
             event["user"] = out
         else:
             event.pop("user", None)
         return event
-
-    def _tell_removed(self, options: set[str]) -> None:
-        for option in sorted(options):
-            self.logger.debug(f"The SDK removed a field of the user. Set {option} to send it.")
 
     def _apply_budget(self, event: Event) -> Event:
         """Cuts each free-form value to the budget of PROTOCOL.md, section 9."""
@@ -949,8 +948,8 @@ class Client:
         if isinstance(event.get("transaction"), str):
             event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))
         user = event.get("user")
-        if isinstance(user, dict) and "data" in user:
-            event["user"] = {**user, "data": self._scrub_user_data(user["data"])}
+        if isinstance(user, dict):
+            event["user"] = self._scrub_user(user)
         crumbs = event.get("breadcrumbs")
         if isinstance(crumbs, list):
             event["breadcrumbs"] = [self._scrub_breadcrumb(crumb) for crumb in crumbs]
@@ -971,19 +970,14 @@ class Client:
             event["stacktrace"] = {**stacktrace, "frames": frames}
         return event
 
-    def _scrub_user_data(self, data: Any) -> Any:
-        out = self.scrubber.scrub_deep(data)
-        if isinstance(out, dict) and self.options.send_user_email:
-            for key, value in data.items():
-                # The text rules filter an email address. Here, the app asked for it.
-                if (
-                    isinstance(value, str)
-                    and is_email_key(key)
-                    and is_email(value)
-                    and not self.scrubber.is_sensitive(key)
-                ):
-                    out[key] = value
-        return out
+    def _scrub_user(self, user: dict[str, Any]) -> dict[str, Any]:
+        scrubber = self._user_scrubber
+        return {
+            key: scrubber.scrub_name(value)
+            if isinstance(value, str)
+            else scrubber.scrub_deep(value)
+            for key, value in user.items()
+        }
 
     def _scrub_request(self, request: dict[str, Any]) -> dict[str, Any]:
         scrubber = self.scrubber

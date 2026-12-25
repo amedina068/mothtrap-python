@@ -4,6 +4,23 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Changed
+
+- CAUTION: Each field that your code gives to `set_user()` now goes out: `email`, `username`, `name`, `ip_address` and your own fields, for example `phone` or `first_name`. Before, the SDK removed these fields without `send_user_email`, `send_user_name` or `send_user_ip`. It changed a phone number, an address, a birth date and an email address in another field to `[Filtered]`.
+- Before you upgrade, read each call of `set_user()` in your code. If a field must not go to Mothtrap, do not give it.
+- Credentials in the user are still `[Filtered]`, also in nested fields. The rules for the values now also apply to `email`, `username` and `name`.
+- `send_user_email` and `send_user_name` apply only to a user that the SDK finds itself. `send_user_ip` adds the client address only when you gave no `ip_address`. Before, it replaced your address.
+- If you give an object that is not a dict to `set_user()`, for example a Django model, only its `id` goes out. With `debug`, the log tells it. To send more fields, give a dict.
+- `set_user(None)` also removes the user of the global scope and the user that the SDK finds. Before, the event had the user of `request.user`.
+- The `id` of the user goes out as a string. If `before_send` compares `event["user"]["id"]` with a number, change it. The server already stored a string.
+- A dict in `name`, for example `{"first": "Ana"}`, goes into `user.data`.
+
+### Added
+
+- If your code gives no user, the Flask integration sends the `id` of the user that Flask-Login loaded. It starts no database query. To send no user, call `set_user(None)` in the request.
+
 ## [0.4.1] - 2026-12-24
 
 ### Added
