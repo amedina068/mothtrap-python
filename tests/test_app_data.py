@@ -551,7 +551,7 @@ def test_none_removes_the_user(sdk: mothtrap.MemoryTransport) -> None:
     mothtrap.set_user({"id": "mine"})
     mothtrap.set_user(None)
     mothtrap.capture_message("x")
-    assert "user" not in only_event(sdk)
+    assert only_event(sdk)["user"] == {"ip_address": "10.0.0.9"}
 
 
 def test_none_in_the_global_scope_keeps_the_user_of_a_request(

@@ -16,7 +16,8 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - Credentials in the user are still `[Filtered]`, also in nested fields. The rules for the values now also apply to `email`, `username` and `name`.
 - `send_user_email` and `send_user_name` apply only to a user that the SDK finds itself. An `ip_address` that you give wins over the address of the request. Before, `send_user_ip` replaced your address.
 - If you give an object that is not a dict to `set_user()`, for example a Django model, only its `id` goes out. With `debug`, the log tells it. To send more fields, give a dict.
-- `set_user(None)` also removes the user of the global scope, the user that the SDK finds and the IP address. Before, the event had the user of `request.user`.
+- `set_user(None)` also removes the user of the global scope and the user that the SDK finds. Before, the event had the user of `request.user`. The event keeps the IP address of the request.
+- If a task or a thread still runs after the end of its request, its events have no URL, no route and no IP address. Before, the consumer of a queue sent the URL of the request that started it. The data that your code gave stays. A thread with `bind_scope()` keeps all the data.
 - The `id` of the user goes out as a string. If `before_send` compares `event["user"]["id"]` with a number, change it. The server already stored a string.
 - A dict in `name`, for example `{"first": "Ana"}`, goes into `user.data`.
 

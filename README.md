@@ -202,7 +202,7 @@ Your code decides. Each field that you give goes out: `id`, `email`, `username`,
 
 - Passwords, tokens, card numbers and other credentials become `[Filtered]`, also in nested fields.
 - If you give an object that is not a dict, for example a Django model, only its `id` goes out. Give a dict with the fields that you choose.
-- `set_user(None)` removes the user. The event then also has no IP address.
+- `set_user(None)` removes the user. The event keeps the IP address of the request.
 
 CAUTION: Do not give a full row of a database as a dict. `.values()` and `model_to_dict()` of Django, `vars(user)` and a row mapping of SQLAlchemy have each column, and each column goes out. The SDK cannot know that a column with the name `pw_digest` is a secret. Select the fields:
 
@@ -307,6 +307,8 @@ def run_job(job):
         mothtrap.set_transaction(job.name)
         job.run()
 ```
+
+A task that still runs after the end of its request has no URL, no route and no IP address in its events. The user, the tags and the breadcrumbs of your code stay. For a queue worker, use `isolation_scope()`.
 
 A new thread starts with an empty scope. To give it the scope of the request, use `bind_scope()`:
 
@@ -465,7 +467,7 @@ If an event is missing, set `MOTHTRAP_DEBUG=1` and read the cause in the log.
 
 By default, the SDK does not send:
 
-- The email, the names and the IP address of the user that it finds. The user of `set_user()` goes out as you give it, with no credentials.
+- The email and the names of the user that it finds. The user of `set_user()` goes out as you give it, with no credentials.
 - The request body, the cookies, the environment variables and the local variables.
 - Request headers that are not in this list: `Accept`, `Accept-Language`, `Content-Type`, `Content-Length`, `Host`, `Origin`, `Referer`, `User-Agent` and `X-Request-Id`.
 

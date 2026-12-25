@@ -10,7 +10,7 @@ current context only:
   the breadcrumbs of one task do not leak into its parent or its siblings.
 
 The user has one exception. In an ASGI request, a child task or a thread can set the user,
-for example a dependency of FastAPI behind an HTTP middleware. The scope of the request then
+for example a dependency of FastAPI behind an HTTP middleware. The task of the request then
 finds this user in its ``SharedUser``. ``new_scope()`` never writes to it.
 
 The global scope applies to all events of the process, in all threads.
@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import ContextDecorator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from mothtrap._collector import is_collecting
 
@@ -62,21 +62,33 @@ def _owner() -> tuple[int, weakref.ref[Any] | None]:
     return threading.get_ident(), task_ref
 
 
-class FoundUser(NamedTuple):
-    """The user of ``SharedUser``. With no user, one of the flags can tell the cause."""
+def _is_running(thread: int | None, owner: weakref.ref[Any] | None) -> bool:
+    """True in the thread and in the asyncio task that ``_owner()`` told."""
+    now, task = _owner()
+    if now != thread:
+        return False
+    if task is None or owner is None:
+        return task is None and owner is None
+    return task() is owner()
 
-    user: dict[str, Any] | None = None
-    is_removed: bool = False
-    # The tasks gave different users, so no one knows which user is correct.
-    is_mixed: bool = False
+
+class RequestMark:
+    """Tells if a request is over. All the copies of the scope of the request have it.
+
+    A task or a thread that the request started can still run, for example the consumer of a
+    queue. Its events then have no data that the SDK reads from this request.
+    """
+
+    is_over = False
 
 
 class SharedUser:
     """The users that the tasks and the threads of one ASGI request gave.
 
     Each writer has its own entry, so no writer can hide the user of another one. When two
-    writers disagree, no event gets a user from here. An operation on the dict is atomic, so
-    a lock is not necessary.
+    writers disagree, no event gets a user from here. Only the task that runs the request
+    reads it, so a task never gets the user of the task next to it. An operation on the dict
+    is atomic, so a lock is not necessary.
     """
 
     MAX_WRITERS = 64
@@ -85,6 +97,7 @@ class SharedUser:
         self._entries: dict[object, tuple[int, dict[str, Any] | None]] = {}
         self._is_mixed = False
         self._is_closed = False
+        self._thread, self._task = _owner()
 
     def write(self, writer: object, user: dict[str, Any] | None) -> None:
         if self._is_closed or self._is_mixed:
@@ -101,19 +114,20 @@ class SharedUser:
                 self._is_mixed = True
                 self._entries.clear()
 
-    def read(self) -> FoundUser:
+    def read(self) -> tuple[dict[str, Any] | None, bool]:
+        """The user, and True when the event must have no user from another place."""
+        if not _is_running(self._thread, self._task):
+            return None, False
         entries = list(self._entries.values())
         if self._is_closed or not (entries or self._is_mixed):
-            return FoundUser()
+            return None, False
         if self._is_mixed:
-            return FoundUser(is_mixed=True)
+            return None, True
         _, user = max(entries, key=lambda entry: entry[0])
-        if user is None:
-            return FoundUser(is_removed=True)
         ids = {_plain_id(value) for _, value in entries}
-        if len(entries) > 1 and (len(ids) > 1 or None in ids):
-            return FoundUser(is_mixed=True)
-        return FoundUser(user)
+        if user is None or (len(entries) > 1 and (len(ids) > 1 or None in ids)):
+            return None, True
+        return user, False
 
     def close(self) -> None:
         """The request ended. A task that still runs must not read or change its user."""
@@ -146,6 +160,7 @@ class Scope:
         self.breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory: RequestFactory | None = None
         self.transaction_factory: TransactionFactory | None = None
+        self.request_mark: RequestMark | None = None
         # The place in ``sequence`` of the isolation scope that this scope comes from.
         self.started = 0
         # The users of the tasks of one request, and this writer. A writer of None only reads.
@@ -167,9 +182,19 @@ class Scope:
         scope.breadcrumbs = deque(self.breadcrumbs, maxlen=MAX_BREADCRUMBS)
         scope.request_factory = self.request_factory
         scope.transaction_factory = self.transaction_factory
+        scope.request_mark = self.request_mark
         scope.started = self.started
         scope._shared = self._shared
         return scope
+
+    def start_request(self) -> RequestMark:
+        """Internal. The integration sets ``is_over`` at the end of the request."""
+        self.request_mark = RequestMark()
+        return self.request_mark
+
+    def is_request_over(self) -> bool:
+        """Internal. True when the two factories have the data of a request that is over."""
+        return self.request_mark is not None and self.request_mark.is_over
 
     def share_user(self) -> SharedUser:
         """Internal. Collects the users that the child tasks of this scope give."""
@@ -177,9 +202,9 @@ class Scope:
         self._writer = object()
         return self._shared
 
-    def find_shared_user(self) -> FoundUser:
-        """Internal. The user that a child task or a thread of this request gave."""
-        return self._shared.read() if self._shared is not None else FoundUser()
+    def find_shared_user(self) -> tuple[dict[str, Any] | None, bool]:
+        """Internal. The user of the request, and True when an event must have no user."""
+        return self._shared.read() if self._shared is not None else (None, False)
 
     def set_user(self, user: Mapping[str, Any] | None) -> None:
         """Sets the user. Give None to remove it.
@@ -263,6 +288,7 @@ class Scope:
         self.breadcrumbs = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory = None
         self.transaction_factory = None
+        self.request_mark = None
         self._share(None)
         self._shared = None
 
@@ -271,12 +297,7 @@ class Scope:
         return self
 
     def _is_owned(self) -> bool:
-        thread, task = _owner()
-        if thread != self._thread:
-            return False
-        if task is None or self._task is None:
-            return task is None and self._task is None
-        return task() is self._task()
+        return _is_running(self._thread, self._task)
 
 
 def _record_id(record: Any) -> Any:
@@ -418,6 +439,9 @@ def bind_scope(function: Callable[P, T]) -> Callable[P, T]:
     need it. An ``async def`` function and a generator cannot use it.
     """
     bound = read_scope().copy()
+    # The app asked for the data of the request, also after its end.
+    if not bound.is_request_over():
+        bound.request_mark = None
 
     @functools.wraps(function)
     def run(*args: P.args, **kwargs: P.kwargs) -> T:
@@ -454,6 +478,7 @@ def isolated_copy(scope: Scope) -> Scope:
     scope.user_removed = False
     scope.request_factory = None
     scope.transaction_factory = None
+    scope.request_mark = None
     scope._shared = None
     scope.started = next(sequence)
     return scope._claim()

@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from mothtrap import _request
-from mothtrap.scope import Scope, isolation_scope, use_scope
+from mothtrap.scope import RequestMark, Scope, isolation_scope, use_scope
 
 Environ = dict[str, Any]
 StartResponse = Callable[..., Any]
@@ -89,6 +89,7 @@ class MothtrapWSGIMiddleware:
 
     def __call__(self, environ: Environ, start_response: StartResponse) -> Iterable[bytes]:
         with isolation_scope() as scope:
+            request = scope.start_request()
             try:
                 scope.set_request_factory(request_factory(environ))
             except Exception:
@@ -97,6 +98,7 @@ class MothtrapWSGIMiddleware:
                 result = self.app(environ, start_response)
             except BaseException as error:
                 _capture(error)
+                request.is_over = True
                 raise
         # These results run no code of the app. The server needs the original object to
         # send a file with sendfile, or to set Content-Length.
@@ -104,15 +106,17 @@ class MothtrapWSGIMiddleware:
         if type(result) in (list, tuple) or (
             isinstance(file_wrapper, type) and isinstance(result, file_wrapper)
         ):
+            request.is_over = True
             return result
-        return _ResponseIterator(result, scope)
+        return _ResponseIterator(result, scope, request)
 
 
 class _ResponseIterator:
     """Captures an exception that the response iterator raises, in the request scope."""
 
-    def __init__(self, result: Iterable[bytes], scope: Scope) -> None:
+    def __init__(self, result: Iterable[bytes], scope: Scope, request: RequestMark) -> None:
         self._result = result
+        self._request = request
         self._scope = scope
 
     def __iter__(self) -> Iterator[bytes]:
@@ -130,13 +134,16 @@ class _ResponseIterator:
 
     def close(self) -> None:
         close = getattr(self._result, "close", None)
-        if callable(close):
-            with use_scope(self._scope):
-                try:
-                    close()
-                except BaseException as error:
-                    _capture(error)
-                    raise
+        try:
+            if callable(close):
+                with use_scope(self._scope):
+                    try:
+                        close()
+                    except BaseException as error:
+                        _capture(error)
+                        raise
+        finally:
+            self._request.is_over = True
 
 
 def _capture(error: BaseException) -> None:

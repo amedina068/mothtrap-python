@@ -11,7 +11,7 @@
 - The user that the SDK finds has only its `id`. `send_user_email` and `send_user_name` add the other fields.
 - If the `id` that the SDK finds is an email address, it goes out only with `send_user_email`. If it is a secret, it does not go out.
 - The events of a request have the IP address of the client. To turn it off, set `send_user_ip=False`, or add `ip_address` to `scrub_fields`.
-- After `set_user(None)`, the event has no user and no IP address.
+- After `set_user(None)`, the event has only the IP address of the request.
 - With `scrub=False`, `user.data` goes out as you give it. A credential next to `data` still becomes `[Filtered]`.
 
 ## The request
@@ -44,7 +44,7 @@ These rules apply to each text of the event, also to the log messages, the sourc
 
 - Email addresses and card numbers. In the user that you give, email addresses stay. A number that starts with 0, 1 or 20 is not a card number.
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
-- The user info of a URL: all the text before the last `@` of `https://user:password@host`. The SDK also finds it with no scheme, for example in `admin:PASSWORD@proxy:8080`.
+- The user info of a URL: all the text before the last `@` of `https://user:password@host`. With no scheme, a host must follow the `@`, for example in `admin:PASSWORD@proxy:8080`. The text `queue:emails@redis` stays.
 - A secret in a percent-encoded text, for example `next=https%3A%2F%2Fh.test%2F%3Ftoken%3DTOKEN`. Then no part of this text goes out.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
 - The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.

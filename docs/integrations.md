@@ -20,7 +20,7 @@ The [README](../README.md#frameworks) has the setup of each framework. This page
 - It does not send the end of a connection (`ClientDisconnect`, `WebSocketDisconnect`) or a cancelled request.
 - The transaction is the route template with the prefixes of its routers and mounts, for example `GET /api/orders/{order_id}`. If the prefix of a mount is not certain, the transaction has only the template of the mounted app.
 - The SDK finds no user. Call `mothtrap.set_user()` in a dependency or in the view. This also works in a `def` dependency, and behind an `@app.middleware("http")`.
-- If two tasks of one request give different users, the error of the request has no user. To give a user to one task only, use `with mothtrap.new_scope():` in the task.
+- If two tasks of one request give different users, the error of the request has no user. The user of a task or of a `def` dependency goes into the error of the request, but not into the messages of other tasks. To give a user to one task only, use `with mothtrap.new_scope():` in the task.
 - You can also wrap the app at the end of the module: `app = MothtrapASGIMiddleware(app)`.
 - When the server stops, the middleware sends the queued events. A server or an app with no ASGI lifespan, for example Django on uvicorn, can lose the events of the last 5 seconds.
 
@@ -56,6 +56,10 @@ A task that fails and that no code awaits makes one event, when Python removes t
 ## Uncaught exceptions
 
 If a library replaces `sys.excepthook` after `init()`, as Typer and rich do, the SDK captures the exception at the exit of the process.
+
+## Tasks after the end of a request
+
+If a task still runs after the end of its request, its events have no data that the SDK reads from the request: the URL, the headers, the route, the IP address and the user that the SDK finds. The data that your code gave to the scope stays, for example the user and the tags. A thread with `bind_scope()` keeps all the data.
 
 ## Threads
 

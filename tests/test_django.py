@@ -144,7 +144,7 @@ def test_the_app_decides_about_the_user(sdk: mothtrap.MemoryTransport) -> None:
         "data": {"phone": "5215512345678"},
     }
     assert record["user"] == {"id": "7", "ip_address": "127.0.0.1"}
-    assert "user" not in removed
+    assert removed["user"] == {"ip_address": "127.0.0.1"}
 
 
 def test_the_app_config_starts_the_sdk_from_the_settings(

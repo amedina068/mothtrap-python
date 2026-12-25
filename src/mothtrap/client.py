@@ -618,7 +618,7 @@ class Client:
     def _transaction(self, current: Scope, base: Scope) -> str | None:
         if current.transaction:
             return current.transaction
-        if current.transaction_factory is not None:
+        if current.transaction_factory is not None and not current.is_request_over():
             try:
                 found = current.transaction_factory()
                 if found:
@@ -746,8 +746,8 @@ class Client:
         user, user_removed = current.user, current.user_removed
         if user is None and not user_removed:
             # A child task or a thread of the same request can have the user.
-            user, user_removed, is_mixed = current.find_shared_user()
-            if user is None and not user_removed and not is_mixed:
+            user, user_removed = current.find_shared_user()
+            if user is None and not user_removed:
                 user = base.user
         if user is not None and "user" not in event:
             event["user"] = dict(user)
@@ -786,6 +786,8 @@ class Client:
             existing = own_crumbs if isinstance(own_crumbs, list) else []
             event["breadcrumbs"] = [*crumbs, *existing][-self.options.max_breadcrumbs :]
         factory = current.request_factory or base.request_factory
+        if current.is_request_over():
+            factory = None
         if factory is not None and "request" not in event:
             self._add_request(event, factory, user_removed)
         return event
@@ -813,13 +815,7 @@ class Client:
                 if (name == "id" and self._is_plain_id(value))
                 or getattr(self.options, _FOUND_USER_OPTIONS.get(name, ""), False)
             }
-        if (
-            info.ip
-            and self.options.send_user_ip
-            # The app asked for an event with no user.
-            and not (user_removed and not isinstance(given, dict))
-            and not user.get("ip_address")
-        ):
+        if info.ip and self.options.send_user_ip and not user.get("ip_address"):
             user = {**user, "ip_address": info.ip}
         if user:
             event["user"] = user

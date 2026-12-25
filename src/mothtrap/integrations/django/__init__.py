@@ -47,14 +47,18 @@ class MothtrapMiddleware:
 
     def __call__(self, request: Any) -> Any:
         with isolation_scope() as scope:
+            mark = scope.start_request()
             scope.set_request_factory(request_factory(request))
-            return self.get_response(request)
+            try:
+                return self.get_response(request)
+            finally:
+                mark.is_over = True
 
     def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
         try:
             transaction = _transaction(request)
             if transaction:
-                writable_scope().set_transaction(transaction)
+                writable_scope().set_transaction_factory(lambda: transaction)
         except _logger.time_limits:
             raise
         except Exception:

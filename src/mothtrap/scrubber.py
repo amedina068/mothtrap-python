@@ -211,15 +211,15 @@ _WORD = re.compile(r"""[^\s"'`<>]+""")
 _LINK = re.compile(r"(:\\*)?/\\*/([^/?#]+)\Z")
 # A ":" that is not before the port of http://host:8080/path@2, and not in "://".
 _COLON = r""":(?![0-9]{1,5}\\*[/,;)\]}]|\\*/\\*/)"""
-_PASSWORD_WITH_SLASH = re.compile(rf"(?<!/)/\\*/(?=[^/?#:\[]*{_COLON}.)")
+_PASSWORD_WITH_SLASH = re.compile(rf"(:\\*)?(?<!/)/\\*/(?=[^/?#:\[]*{_COLON}.)")
 # The rule for email addresses puts this character after its [Filtered], in the place of the
 # "@". The rule for the user info then removes it. No text of an app has it.
 _WAS_EMAIL = "\U0010fffe"
 _AT = re.compile(f"[@{_WAS_EMAIL}]")
 # The rest of a password that has an "@".
 _USER_INFO_REST = re.compile(
-    rf"[^/?#@{_WAS_EMAIL}]*([@{_WAS_EMAIL}])"
-    rf"|[^/?#:\[@{_WAS_EMAIL}]*{_COLON}[^@{_WAS_EMAIL}]*([@{_WAS_EMAIL}])"
+    rf"[^/?#@{_WAS_EMAIL}]*[@{_WAS_EMAIL}]"
+    rf"|[^/?#:\[@{_WAS_EMAIL}]*{_COLON}[^@{_WAS_EMAIL}]*[@{_WAS_EMAIL}]"
 )
 # The name in name:password@host with no "//". A Windows path is not a password.
 _USER_NAME = re.compile(r"(?<![\w.%+~\]\-])\[?([\w.%+~\]\-]+):(?=[^\\])")
@@ -229,6 +229,19 @@ _NO_USER_NAME = re.compile(
     r"(?:[0-9]+|mailto|e?mail|correo|to|from|cc|bcc|npm|sips?|xmpp|acct)\Z", re.IGNORECASE
 )
 _HOST_AND_PORT = re.compile(r"[\w.\-]+:[0-9]")
+# With no "//", the text after the "@" must be a host: db.example.com, an IP address,
+# localhost or proxy:8080. The version in workspace:utils@1.0.0 is not a host.
+_HOST = re.compile(
+    r"""
+    (?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w\-]|\.[\w\-])
+    |\[[0-9a-f.]*:[0-9a-f:.]*\]
+    |[0-9a-f:]*::
+    |(?!v?[0-9]+(?:\.[0-9]+)+(?:\.[a-z]+)?(?![\w.]))
+    (?:(?:localhost|(?:[\w\-]+\.)+(?:[a-z]{2,24}|xn--[\w\-]+))(?![\w\-]|\.[\w\-])
+    |(?=[0-9.]*[a-z_\-])[\w.\-]+:[0-9]{1,5}(?!\w))
+    """,
+    re.IGNORECASE | re.VERBOSE | re.ASCII,
+)
 # The digest of an image after the "@": nginx:1.25@sha256:...
 _DIGEST = re.compile(r"sha[0-9]+:")
 
@@ -942,35 +955,55 @@ def _filter_word(match: re.Match[str]) -> str:
     out: list[str] = []
     done = 0
     mark = ""
+    # The index after the last "@" of a password that has an "@".
+    end = 0
     while (at := _AT.search(word, done)) is not None:
         was_email = mark == _WAS_EMAIL
         before = word[done : at.start()]
         mark = at.group()
         done = at.end()
+        if end < done:
+            end = done
+            while (rest := _USER_INFO_REST.match(word, end)) is not None:
+                end = rest.end()
+        # The rule for email addresses removed the host.
+        is_host = word[end - 1] == _WAS_EMAIL or bool(_HOST.match(word[end : end + 300]))
         if was_email and before.startswith(":") and "/" not in before:
-            size = len(before)  # user@example.com:password@host
+            size = len(before) if is_host else 0  # user@example.com:password@host.com
+        elif _DIGEST.match(word, done):
+            size = 0
         else:
-            size = 0 if _DIGEST.match(word, done) else _user_info_size(before, word, done)
+            size = _user_info_size(before, word[end : end + 300], is_host)
         # "contact:ana@example.com" is "contact:[Filtered]" at this time.
         if size and not (mark == _WAS_EMAIL and before.endswith(":" + FILTERED)):
             before = before[: len(before) - size] + FILTERED
-            while (rest := _USER_INFO_REST.match(word, done)) is not None:
-                mark = rest.group(1) or rest.group(2)
-                done = rest.end()
+            done = end
+            mark = word[end - 1]
         out.append(before + mark)
     return "".join(out) + word[done:]
 
 
-def _user_info_size(before: str, word: str, end: int) -> int:
-    """The length of the user info before an "@", or 0. The host starts at ``end``."""
+def _user_info_size(before: str, after: str, is_host: bool) -> int:
+    """The length of the user info before an "@", or 0. ``after`` starts with the host."""
     link = _LINK.search(before)
-    if link is not None and (link.group(1) or ":" in link.group(2)):
+    if link is not None and link.group(1):
         return len(link.group(2))
     password = _PASSWORD_WITH_SLASH.search(before)
+    # The "@" of an XPath: //ns:item[@id=1] and //ns:item/@id.
+    if (
+        not is_host
+        and before.endswith(("[", "(", "/"))
+        and not (password is not None and password.group(1))
+    ):
+        return 0
+    if link is not None and ":" in link.group(2):
+        return len(link.group(2))
     if password is not None:
         return len(before) - password.end()
+    if not is_host:
+        return 0
     start = max(before.rfind(mark) for mark in "/?#") + 1
-    has_port = _HOST_AND_PORT.match(word, end) is not None
+    has_port = _HOST_AND_PORT.match(after) is not None
     for name in _USER_NAME.finditer(before, start):
         if has_port or not (_NO_USER_NAME.match(name.group(1)) or before[-1] in ",;([{"):
             return len(before) - name.start()

@@ -4,9 +4,11 @@ database, and the user of a child task of an ASGI request."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import random
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -17,7 +19,7 @@ import mothtrap
 from mothtrap._request import RequestInfo
 from mothtrap.integrations.asgi import MothtrapASGIMiddleware
 from mothtrap.integrations.flask import _user
-from mothtrap.scope import FoundUser, SharedUser
+from mothtrap.scope import SharedUser
 from mothtrap.scrubber import FILTERED, Scrubber
 
 from .conftest import events, only_event
@@ -39,7 +41,17 @@ CREDENTIALS = [
     f"//admin:{SECRET}@proxy",
     f"smtp://user@corp.com:{SECRET}@mail",
     f"smtp://user@corp.com:a/{SECRET}@mail",
-    f"user@corp.com:{SECRET}@mail",
+    f"user@corp.com:{SECRET}@mail.corp.com",
+    f"admin:{SECRET}@db.example.com",
+    f"admin:{SECRET}@db.example.com.",
+    f"admin:{SECRET}@10.0.0.1/x",
+    f"admin:{SECRET}@10.0.0.1:5432",
+    f"admin:{SECRET}@10.0.0.1.nip.io",
+    f"admin:{SECRET}@[2001:db8::1]:80",
+    f"admin:{SECRET}@::1",
+    f"admin:{SECRET}@localhost",
+    f"admin:a@{SECRET}@proxy:8080",
+    f"admin:{SECRET}@a@db.example.com",
     f"https://admin:abc@{SECRET}@host",
     f"https://admin:a/{SECRET}@host/x",
     f"https://admin:a/b@{SECRET}@host",
@@ -56,6 +68,16 @@ USUAL = [
     "https://x.com/r?next=https://y.com/@ana&q=a%20b",
     "npm:lodash@4.17.21",
     "nginx:1.25@sha256:abcdef",
+    "user:42@node1",
+    "queue:emails@redis",
+    "workspace:utils@1.0.0",
+    "workspace:utils@v1.0.0:12:5",
+    "dependency:lodash@4.17.21",
+    "standup:daily@10:30",
+    "//ns:item[@id=1]",
+    "//ns:item[contains(@id,1)]/@name",
+    "//ns:list/ns:item/@id",
+    "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Lora:ital,wght@0,400;1,700",
     "Cannot find C:\\app\\node_modules\\@scope\\x",
     "def run(first:int,@second)",
     "At 10:30@office",
@@ -68,6 +90,9 @@ EMAILS = [
     "email:ana@example.com,to:eva@example.com",
     "https://x.com?email=ana@example.com",
     "https://x.com/r?email=ana%40example.com",
+    # The rule for email addresses also hides these versions in a message.
+    "workspace:utils@1.0.0-beta.next",
+    "dependency:spring@5.3.1.RELEASE",
 ]
 
 
@@ -156,16 +181,20 @@ def test_a_long_run_of_a_mark_costs_linear_time() -> None:
     def cost(text: str) -> float:
         best = 9.0
         for _ in range(3):
-            begin = time.perf_counter()
+            begin = time.thread_time()
             scrubber.scrub_text(text)
-            best = min(best, time.perf_counter() - begin)
+            best = min(best, time.thread_time() - begin)
         return best
+
+    def is_linear(small: str, large: str) -> bool:
+        # Linear is 8 times and quadratic is 64 times. 20 ms are for a slow computer. A loaded
+        # computer can make one try slow, but quadratic time fails in each try.
+        return any(cost(large) < 24 * cost(small) + 0.02 for _ in range(5))
 
     for part in parts:
         for end in ("", "@", "/@"):
-            small, large = (cost(part * (size // len(part)) + end) for size in (2_000, 16_000))
-            # Linear is 8 times and quadratic is 64 times. 20 ms are for a slow computer.
-            assert large < 24 * small + 0.02, (part, end, small, large)
+            small, large = (part * (size // len(part)) + end for size in (2_000, 16_000))
+            assert is_linear(small, large), (part, end)
 
 
 # The names of a phone number, and card numbers
@@ -343,8 +372,8 @@ def test_the_address_of_the_app_wins(sdk: mothtrap.MemoryTransport) -> None:
             "ip_address": "1.2.3.4",
         }
         assert sent(sdk, {"id": 1}) == {"id": "1", "ip_address": "10.0.0.7"}
-        # The app asked for an event with no user.
-        assert sent(sdk, None) is None
+        # A logout or a guest: the address belongs to the request, not to the user of the app.
+        assert sent(sdk, None) == {"ip_address": "10.0.0.7"}
 
 
 def test_scrub_fields_can_keep_the_address_out(memory: mothtrap.MemoryTransport) -> None:
@@ -363,6 +392,138 @@ def test_x_forwarded_for_goes_out_only_with_its_name(memory: mothtrap.MemoryTran
         assert filter_headers(headers, build_options(send_user_ip=value)) == {"Accept": "a"}
     named = build_options(request_headers=["x-forwarded-for"])
     assert filter_headers(headers, named) == headers
+
+
+def test_a_guest_a_login_and_a_logout_keep_the_address(sdk: mothtrap.MemoryTransport) -> None:
+    flask = pytest.importorskip("flask")
+    from mothtrap.integrations.flask import init_app
+
+    app = flask.Flask("shop")
+    init_app(app)
+
+    def identify_user() -> None:
+        name = flask.request.args.get("user")
+        mothtrap.set_user({"id": name} if name else None)
+
+    app.before_request(identify_user)
+    app.add_url_rule("/", "home", lambda: mothtrap.capture_message("x") or "ok")
+    for query in ("", "?user=7", ""):
+        app.test_client().get(f"/{query}")
+    guest = {"ip_address": "127.0.0.1"}
+    assert [event["user"] for event in events(sdk)] == [guest, {"id": "7", **guest}, guest]
+
+
+def test_a_task_outside_of_the_request_has_no_data_of_the_request(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        async def refresh() -> None:
+            mothtrap.capture_message("inside")
+            with mothtrap.isolation_scope():
+                mothtrap.capture_message("outside")
+
+        mothtrap.set_user({"id": "ana"})
+        await asyncio.create_task(refresh())
+
+    run_request(app)
+    inside, outside = events(sdk)
+    assert inside["user"]["id"] == "ana"
+    assert "request" in inside
+    assert "user" not in outside
+    assert "request" not in outside
+
+
+def test_a_task_that_runs_after_its_request_has_no_request_data(
+    sdk: mothtrap.MemoryTransport,
+) -> None:
+    async def nothing(*_: Any) -> dict[str, Any]:
+        return {}
+
+    async def run() -> None:
+        jobs: asyncio.Queue[str] = asyncio.Queue()
+        workers: list[Any] = []
+
+        async def consume() -> None:
+            while True:
+                mothtrap.capture_message(await jobs.get())
+                jobs.task_done()
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            if not workers:
+                mothtrap.set_user({"id": "ana"})
+                mothtrap.set_tag("shop", "mx")
+                workers.append(asyncio.create_task(consume()))
+            jobs.put_nowait(scope["path"])
+            await jobs.join()
+
+        for number in (1, 2):
+            middleware: Any = MothtrapASGIMiddleware(app)
+            await middleware(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": f"/{number}",
+                    "headers": [],
+                    "client": (f"10.0.0.{number}", 1),
+                },
+                nothing,
+                nothing,
+            )
+        workers[0].cancel()
+
+    asyncio.run(run())
+    first, second = events(sdk)
+    assert first["user"] == {"id": "ana", "ip_address": "10.0.0.1"}
+    assert first["request"]["url"].endswith("/1")
+    # The data that the app gave stays. The data of request 1 does not go into the job of request 2.
+    assert second["user"] == {"id": "ana"}
+    assert second["tags"] == {"shop": "mx"}
+    for name in ("request", "transaction", "trace"):
+        assert name not in second
+
+
+@pytest.mark.parametrize("is_bound", [False, True])
+def test_a_thread_that_runs_after_its_flask_request(
+    sdk: mothtrap.MemoryTransport, is_bound: bool
+) -> None:
+    flask = pytest.importorskip("flask")
+    from mothtrap.integrations.flask import init_app
+
+    app = flask.Flask("shop")
+    init_app(app)
+    is_over = threading.Event()
+    threads = []
+
+    def work() -> None:
+        mothtrap.capture_message("inside")
+        is_over.wait(5)
+        mothtrap.capture_message("late")
+
+    def view() -> str:
+        # Python with thread_inherit_context, and gevent, copy the context in this way.
+        copied = contextvars.copy_context()
+        run = mothtrap.bind_scope(work) if is_bound else lambda: copied.run(work)
+        threads.append(threading.Thread(target=run))
+        threads[0].start()
+        while not events(sdk):
+            time.sleep(0.001)
+        return "ok"
+
+    app.add_url_rule("/orders", "orders", view)
+    app.test_client().get("/orders").close()
+    is_over.set()
+    threads[0].join()
+    inside, late = events(sdk)
+    assert inside["user"] == {"ip_address": "127.0.0.1"}
+    assert inside["transaction"] == "GET /orders"
+    if is_bound:
+        # The app asked for the data of the request.
+        assert late["user"] == inside["user"]
+        assert late["request"] == inside["request"]
+        assert late["transaction"] == inside["transaction"]
+    else:
+        for name in ("user", "request", "transaction"):
+            assert name not in late
 
 
 # A row of a database
@@ -492,6 +653,28 @@ def test_tasks_with_different_users_do_not_mix(sdk: mothtrap.MemoryTransport) ->
     assert users(sdk) == {"a": "a", "b": "b", "after": None}
 
 
+@pytest.mark.parametrize("has_own_scope", [False, True])
+def test_a_task_never_has_the_user_of_the_task_next_to_it(
+    sdk: mothtrap.MemoryTransport, has_own_scope: bool
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        async def bill_bob() -> None:
+            mothtrap.set_user({"id": "bob"})
+            await asyncio.sleep(0.02)
+
+        async def other_work() -> None:
+            await asyncio.sleep(0.01)
+            if has_own_scope:
+                mothtrap.set_tag("a", "b")
+            mothtrap.capture_message("other")
+
+        await asyncio.gather(bill_bob(), other_work())
+        mothtrap.capture_message("after")
+
+    run_request(app)
+    assert users(sdk) == {"other": None, "after": "bob"}
+
+
 def test_a_task_with_new_scope_keeps_its_user(sdk: mothtrap.MemoryTransport) -> None:
     async def in_block(user: str) -> None:
         with mothtrap.new_scope():
@@ -591,11 +774,11 @@ def test_a_long_connection_keeps_a_small_number_of_writers() -> None:
     shared = SharedUser()
     for number in range(1_000):
         shared.write(object(), {"id": 7, "plan": number})
-    assert shared.read() == FoundUser({"id": 7, "plan": 999})
+    assert shared.read() == ({"id": 7, "plan": 999}, False)
     assert len(shared._entries) <= SharedUser.MAX_WRITERS
     for number in range(1_000):
         shared.write(object(), {"id": number})
-    assert shared.read() == FoundUser(is_mixed=True)
+    assert shared.read() == (None, True)
     assert not shared._entries
 
 
@@ -603,9 +786,9 @@ def test_a_user_with_no_id_is_not_the_user_of_another_task() -> None:
     shared = SharedUser()
     first, second = object(), object()
     shared.write(first, {"name": "Ana"})
-    assert shared.read() == FoundUser({"name": "Ana"})
+    assert shared.read() == ({"name": "Ana"}, False)
     shared.write(second, {"name": "Eva"})
-    assert shared.read() == FoundUser(is_mixed=True)
+    assert shared.read() == (None, True)
     shared.close()
     shared.write(first, {"id": 1})
-    assert shared.read() == FoundUser()
+    assert shared.read() == (None, False)

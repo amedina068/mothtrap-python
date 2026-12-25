@@ -58,7 +58,8 @@ def _before_request() -> None:
         _add_user(g._get_current_object())
         rule = request.url_rule
         if rule is not None:
-            writable_scope().set_transaction(f"{request.method} {rule.rule}")
+            transaction = f"{request.method} {rule.rule}"
+            writable_scope().set_transaction_factory(lambda: transaction)
     except Exception:
         pass
 
