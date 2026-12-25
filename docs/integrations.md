@@ -12,14 +12,15 @@ The [README](../README.md#frameworks) has the setup of each framework. This page
 ## Flask
 
 - The transaction is the URL rule, for example `GET /orders/<int:order_id>`.
-- If your code gives no user, the id comes from the field `id` of the user that Flask-Login loaded. If the user has no such field, or a commit expired it, call `mothtrap.set_user()`.
+- If your code gives no user, the id comes from the field `id` of the user that Flask-Login loaded. After a commit, SQLAlchemy removes this field. The SDK then reads the primary key that SQLAlchemy keeps, with no query. If the user has no field `id`, call `mothtrap.set_user()`. With `debug`, the log tells it one time.
 
 ## FastAPI and Starlette
 
 - The middleware sends the exceptions that the app does not handle, and an exception that a handler answers with the status 500.
 - It does not send the end of a connection (`ClientDisconnect`, `WebSocketDisconnect`) or a cancelled request.
 - The transaction is the route template with the prefixes of its routers and mounts, for example `GET /api/orders/{order_id}`. If the prefix of a mount is not certain, the transaction has only the template of the mounted app.
-- The SDK finds no user. Call `mothtrap.set_user()` in an `async def` dependency or in the view. A `def` dependency runs in another thread, and its user is lost.
+- The SDK finds no user. Call `mothtrap.set_user()` in a dependency or in the view. This also works in a `def` dependency, and behind an `@app.middleware("http")`.
+- If two tasks of one request give different users, the error of the request has no user. To give a user to one task only, use `with mothtrap.new_scope():` in the task.
 - You can also wrap the app at the end of the module: `app = MothtrapASGIMiddleware(app)`.
 - When the server stops, the middleware sends the queued events. A server or an app with no ASGI lifespan, for example Django on uvicorn, can lose the events of the last 5 seconds.
 

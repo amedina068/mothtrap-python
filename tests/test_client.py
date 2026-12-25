@@ -1035,7 +1035,7 @@ def test_api_keys_in_free_text_and_passwords_in_extra(sdk: mothtrap.MemoryTransp
     event = only_event(sdk)
     assert event["exceptions"][0]["message"] == "Invalid API Key provided: [Filtered]"
     assert event["extra"]["broker"] == {
-        "url": "amqp://app:[Filtered]@mq/",
+        "url": "amqp://[Filtered]@mq/",
         "note": "key [Filtered]",
     }
     assert "hunter2" not in json.dumps(event)

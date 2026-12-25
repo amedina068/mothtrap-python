@@ -36,7 +36,6 @@ DEFAULT_HEADERS = (
     "Referer",
     "User-Agent",
     "X-Request-Id",
-    "X-Forwarded-For",
 )
 
 # The size limit of the queue, as JSON.
@@ -72,7 +71,7 @@ class Options:
     max_breadcrumbs: int = 50
     send_user_email: bool = False
     send_user_name: bool = False
-    send_user_ip: bool = False
+    send_user_ip: bool = True
     send_exception_properties: bool = False
     in_app_include: tuple[str, ...] = ()
     in_app_exclude: tuple[str, ...] = ()

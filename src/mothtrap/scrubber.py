@@ -10,11 +10,13 @@ rules are the same as the rules of mothtrap-php:
   or 20.
 - A sensitive query parameter in a URL becomes key=[Filtered].
 - Value patterns in free text: an email address, a bearer token, a JSON Web
-  Token, a Mothtrap key, a private key, a bcrypt or Argon2 hash, the password of
+  Token, a Mothtrap key, a private key, a bcrypt or Argon2 hash, the user info of
   a URL, and key=value, "key": "value" and "password: value" with a sensitive key.
 - The API keys of common services that have a fixed prefix. Only this SDK has
   this rule.
 - A part of a URL path that looks like a token.
+- A percent-encoded text, for example the URL in a parameter, gets the same rules. When it
+  has a secret, no part of it goes out.
 
 Each text rule takes a time that grows in proportion to the length of the
 text. Python runs a regular expression with the global lock, so a slow rule
@@ -199,6 +201,42 @@ _USER_INFO = re.compile(r"(://[^\s/:@]*:)[^\s/@]+@")
 # The same in a JSON text, which can have a backslash before each "/".
 _ESCAPED_USER_INFO = re.compile(r"(?<=[A-Za-z0-9+.\-])(:\\+/\\+/[^\s/:@\"]*:)[^\s/@]+@")
 
+# The full user info of a URL: https://TOKEN@host, //name:password@host and
+# name:password@host:8080. mothtrap-js has the same patterns. In a JSON text, a slash has
+# backslashes. The patterns read one word, from the "@" before to the next "@". Each one
+# stops at the next slash or at the next "@".
+_WORD = re.compile(r"""[^\s"'`<>]+""")
+# After "//" with a ":" before it, the full text up to "@" is user info. With no such ":",
+# the text must have a password.
+_LINK = re.compile(r"(:\\*)?/\\*/([^/?#]+)\Z")
+# A ":" that is not before the port of http://host:8080/path@2, and not in "://".
+_COLON = r""":(?![0-9]{1,5}\\*[/,;)\]}]|\\*/\\*/)"""
+_PASSWORD_WITH_SLASH = re.compile(rf"(?<!/)/\\*/(?=[^/?#:\[]*{_COLON}.)")
+# The rule for email addresses puts this character after its [Filtered], in the place of the
+# "@". The rule for the user info then removes it. No text of an app has it.
+_WAS_EMAIL = "\U0010fffe"
+_AT = re.compile(f"[@{_WAS_EMAIL}]")
+# The rest of a password that has an "@".
+_USER_INFO_REST = re.compile(
+    rf"[^/?#@{_WAS_EMAIL}]*([@{_WAS_EMAIL}])"
+    rf"|[^/?#:\[@{_WAS_EMAIL}]*{_COLON}[^@{_WAS_EMAIL}]*([@{_WAS_EMAIL}])"
+)
+# The name in name:password@host with no "//". A Windows path is not a password.
+_USER_NAME = re.compile(r"(?<![\w.%+~\]\-])\[?([\w.%+~\]\-]+):(?=[^\\])")
+# These names are usual before an address, for example mailto:ana@example.com and
+# 10:30@office. Then only a port after the host shows that the text is a password.
+_NO_USER_NAME = re.compile(
+    r"(?:[0-9]+|mailto|e?mail|correo|to|from|cc|bcc|npm|sips?|xmpp|acct)\Z", re.IGNORECASE
+)
+_HOST_AND_PORT = re.compile(r"[\w.\-]+:[0-9]")
+# The digest of an image after the "@": nginx:1.25@sha256:...
+_DIGEST = re.compile(r"sha[0-9]+:")
+
+# A part of a percent-encoded text, and the largest number of such texts in one another.
+_ENCODED = re.compile(r"""[^\s"'`<>&=;?#/]+""")
+_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+_PERCENT_LEVELS = 3
+
 _EMAIL_LOCAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
 _EMAIL_DOMAIN = re.compile(r"@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 
@@ -291,11 +329,16 @@ _UUID_IN_TEXT = re.compile(
 )
 _TOKEN_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SCHEME_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/]*", re.IGNORECASE)
-# The words of a phone number. Its digits can pass the check of a card number.
+# The names of a phone number, but not "mobile_app" or "microphone". Its digits can pass the
+# check of a card number.
 _PHONE = re.compile(
-    r"phone|mobile|whatsapp|telefono|tel\u00e9fono|celular"
-    r"|(?:\A|_)(?:cell|tel|movil|m\u00f3vil)(?:es|s)?[0-9]*(?:_|\Z)"
+    r"(?:\A|_|tele|cell|home|work|user)"
+    r"(?:phone|mobile|whatsapp|tel[e\u00e9]fono|celular|cell|tel|m[o\u00f3]vil)(?:e?s)?"
+    r"(?:_?(?:numbers?|no|num|numero|home|work|mobile|cell|fijo|raw|primary|secondary)){0,2}"
+    r"_?[0-9]*\Z"
 )
+# The form of a phone number: 15 digits at most, as in the standard E.164. Most cards have 16.
+_PHONE_VALUE = re.compile(r"\s*\+?(?:[\s()./\-]*[0-9]){1,15}[\s()./\-]*")
 _KEY_PARTS = re.compile(r"[_.\[\]]+")
 _LAST_PARTS = re.compile(r"[.\[\]]+")
 # _ACRONYMS and _LAST_WORD look back. Thus they read a long run of letters only one time.
@@ -450,13 +493,37 @@ class Scrubber:
             return text
         if type(text) is CutText:
             return self._scrub_cut(text, Scrubber.scrub_text)
-        return self.scrub_card_numbers(self._scrub_values(text))
+        return self._scrub_encoded(text, Scrubber._scrub_plain_text)
 
     def scrub_name(self, text: str) -> str:
         """The rules for the values, with no rule for card numbers. An id can have its digits."""
         if type(text) is CutText:
             return self._scrub_cut(text, Scrubber.scrub_name)
-        return self._scrub_values(text)
+        return self._scrub_encoded(text, Scrubber._scrub_plain_name)
+
+    def _scrub_plain_text(self, text: str) -> str:
+        return _filter_user_info(self.scrub_card_numbers(self._scrub_values(text)))
+
+    def _scrub_plain_name(self, text: str) -> str:
+        return _filter_user_info(self._scrub_values(text))
+
+    def _scrub_encoded(
+        self, text: str, rule: Callable[[Scrubber, str], str], levels: int = _PERCENT_LEVELS
+    ) -> str:
+        """Applies a rule to the text, and to each percent-encoded text in it."""
+        text = rule(self, text)
+        if not levels or "%" not in text:
+            return text
+
+        def replace(match: re.Match[str]) -> str:
+            part = match.group()
+            # An incorrect code must not stop the read of the others.
+            read = _PERCENT.sub(lambda code: chr(int(code.group(1), 16)), part)
+            if read == part or self._scrub_encoded(read, rule, levels - 1) == read:
+                return part
+            return FILTERED
+
+        return _ENCODED.sub(replace, text)
 
     def scrub_line(self, text: str) -> str:
         return self.scrub_text(text) if type(text) is CutText else self._line(text)
@@ -509,7 +576,12 @@ class Scrubber:
         out = []
         for pair in query.split("&") if query else []:
             name, sep, value = pair.partition("=")
-            if self.is_sensitive(unquote_plus(name)):
+            is_sensitive = self.is_sensitive(unquote_plus(name))
+            # A text with no "=" is a name here, and a URL can be before the "=".
+            clean = self.scrub_text(name)
+            if clean != name:
+                name, pair = clean, clean + sep + value
+            if is_sensitive:
                 out.append(name + "=" + FILTERED)
             elif sep:
                 decoded = unquote_plus(value)
@@ -531,10 +603,11 @@ class Scrubber:
         match = _SCHEME_HOST.match(url)
         start = match.end() if match else 0
         parts = [
-            FILTERED if _is_token_like(part) else self.scrub_text(part)
+            FILTERED if _is_token_like(part) else self.scrub_card_numbers(self._scrub_values(part))
             for part in url[start:].split("/")
         ]
-        return url[:start] + "/".join(parts)
+        # The user info and a percent-encoded text can have more than one part.
+        return self.scrub_text(url[:start] + "/".join(parts))
 
     def scrub_body(self, body: str, form: bool = False) -> str:
         """Scrubs a request body that is a string."""
@@ -547,10 +620,13 @@ class Scrubber:
         return self.scrub_text(body)
 
     def _scrub_string(self, text: str, parent: str, level: int = 0) -> str:
-        if self._reads_user and _PHONE.search(split_key(parent)):
-            return self.scrub_name(text)
         if not _is_json_like(text):
-            return self.scrub_text(text)
+            is_phone = (
+                self._reads_user
+                and _PHONE_VALUE.fullmatch(text) is not None
+                and _PHONE.search(split_key(parent)) is not None
+            )
+            return self.scrub_name(text) if is_phone else self.scrub_text(text)
         if type(text) is CutText:
             rule = functools.partial(Scrubber._scrub_string, parent=parent, level=level)
             return self._scrub_cut(text, rule)
@@ -854,6 +930,53 @@ def _has_short_word(key: str, spare: bool) -> bool:
     return not (spare and len(names) > 1 and _is_normal_in(names[-2], names[-1]))
 
 
+def _filter_user_info(text: str) -> str:
+    """Replaces the full user info of each URL. It is the last rule: it only removes more."""
+    if _AT.search(text) is None:
+        return text
+    return _WORD.sub(_filter_word, text).replace(_WAS_EMAIL, "")
+
+
+def _filter_word(match: re.Match[str]) -> str:
+    word = match.group()
+    out: list[str] = []
+    done = 0
+    mark = ""
+    while (at := _AT.search(word, done)) is not None:
+        was_email = mark == _WAS_EMAIL
+        before = word[done : at.start()]
+        mark = at.group()
+        done = at.end()
+        if was_email and before.startswith(":") and "/" not in before:
+            size = len(before)  # user@example.com:password@host
+        else:
+            size = 0 if _DIGEST.match(word, done) else _user_info_size(before, word, done)
+        # "contact:ana@example.com" is "contact:[Filtered]" at this time.
+        if size and not (mark == _WAS_EMAIL and before.endswith(":" + FILTERED)):
+            before = before[: len(before) - size] + FILTERED
+            while (rest := _USER_INFO_REST.match(word, done)) is not None:
+                mark = rest.group(1) or rest.group(2)
+                done = rest.end()
+        out.append(before + mark)
+    return "".join(out) + word[done:]
+
+
+def _user_info_size(before: str, word: str, end: int) -> int:
+    """The length of the user info before an "@", or 0. The host starts at ``end``."""
+    link = _LINK.search(before)
+    if link is not None and (link.group(1) or ":" in link.group(2)):
+        return len(link.group(2))
+    password = _PASSWORD_WITH_SLASH.search(before)
+    if password is not None:
+        return len(before) - password.end()
+    start = max(before.rfind(mark) for mark in "/?#") + 1
+    has_port = _HOST_AND_PORT.match(word, end) is not None
+    for name in _USER_NAME.finditer(before, start):
+        if has_port or not (_NO_USER_NAME.match(name.group(1)) or before[-1] in ",;([{"):
+            return len(before) - name.start()
+    return 0
+
+
 def _filter_url_passwords(text: str) -> str:
     """Replaces each URL password. It reads each character a fixed number of times."""
     out: list[str] = []
@@ -883,7 +1006,7 @@ def _filter_emails(text: str) -> str:
         if match is None:
             searched = at + 1
             continue
-        out.append(text[done:start] + FILTERED)
+        out.append(text[done:start] + FILTERED + _WAS_EMAIL)
         done = searched = match.end()
     return "".join(out) + text[done:] if out else text
 

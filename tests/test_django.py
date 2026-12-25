@@ -108,7 +108,7 @@ def test_a_view_error_has_the_route_the_user_and_the_request(
     event = only_event(memory)
     assert event["transaction"] == "POST /orders/<int:order_id>/"
     assert event["exceptions"][0]["mechanism"] == {"type": "django", "handled": False}
-    assert event["user"] == {"id": "7"}
+    assert event["user"] == {"id": "7", "ip_address": "127.0.0.1"}
     assert event["request"]["url"] == "http://testserver/orders/9/"
     assert event["request"]["query"] == {"page": "2"}
     assert event["request"]["body"] == {"password": "[Filtered]", "name": "Ana"}
@@ -125,7 +125,12 @@ def test_the_user_options_add_the_email(memory: mothtrap.MemoryTransport) -> Non
         register_error_handlers=False,
     )
     client().get("/orders/1/")
-    assert only_event(memory)["user"] == {"id": "7", "email": "ana@example.com", "username": "ana"}
+    assert only_event(memory)["user"] == {
+        "id": "7",
+        "email": "ana@example.com",
+        "username": "ana",
+        "ip_address": "127.0.0.1",
+    }
 
 
 def test_the_app_decides_about_the_user(sdk: mothtrap.MemoryTransport) -> None:
@@ -135,9 +140,10 @@ def test_the_app_decides_about_the_user(sdk: mothtrap.MemoryTransport) -> None:
     assert fields["user"] == {
         "id": "1",
         "email": "ana@example.com",
+        "ip_address": "127.0.0.1",
         "data": {"phone": "5215512345678"},
     }
-    assert record["user"] == {"id": "7"}
+    assert record["user"] == {"id": "7", "ip_address": "127.0.0.1"}
     assert "user" not in removed
 
 

@@ -74,7 +74,7 @@ def init(
     max_breadcrumbs: int = 50,
     send_user_email: bool = False,
     send_user_name: bool = False,
-    send_user_ip: bool = False,
+    send_user_ip: bool = True,
     send_exception_properties: bool = False,
     in_app_include: Iterable[str] | str = (),
     in_app_exclude: Iterable[str] | str = (),

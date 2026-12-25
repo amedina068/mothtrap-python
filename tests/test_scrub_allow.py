@@ -247,8 +247,8 @@ LOG_TEXTS = [
     ),
     (r"cut {\"password\": \"hunter2", rf"cut {{\"password\": \"{FILTERED}"),
     (f"got {NESTED}", f"got {NESTED}".replace("x1", FILTERED).replace("x2", FILTERED)),
-    (r"GET https:\/\/u:hunter2@host\/a", rf"GET https:\/\/u:{FILTERED}@host\/a"),
-    (r"GET https:\\/\\/u:hunter2@host", rf"GET https:\\/\\/u:{FILTERED}@host"),
+    (r"GET https:\/\/u:hunter2@host\/a", rf"GET https:\/\/{FILTERED}@host\/a"),
+    (r"GET https:\\/\\/u:hunter2@host", rf"GET https:\\/\\/{FILTERED}@host"),
 ]
 
 
@@ -394,7 +394,7 @@ PEM = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA0vx7", "-----END RSA 
         ({"pan": 4111111111111111}, {"pan": FILTERED}),
         ([4111111111111111, 4111111111111111.0], [FILTERED, FILTERED]),
         ({"john@example.com": "bounced"}, {FILTERED: "bounced"}),
-        ({"https://u:hunter2pw@db": 1}, {f"https://u:{FILTERED}@db": 1}),
+        ({"https://u:hunter2pw@db": 1}, {f"https://{FILTERED}@db": 1}),
         ({"sk_live_abcdefghijklmnop1234": {"uses": 2}}, {FILTERED: {"uses": 2}}),
         ({"4111-1111-1111-1111": 1}, {FILTERED: 1}),
         ({WEB_TOKEN: 1}, {FILTERED: 1}),

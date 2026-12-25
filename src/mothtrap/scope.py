@@ -9,6 +9,10 @@ current context only:
   that copied the context of its parent) gets a copy first. Thus the user and
   the breadcrumbs of one task do not leak into its parent or its siblings.
 
+The user has one exception. In an ASGI request, a child task or a thread can set the user,
+for example a dependency of FastAPI behind an HTTP middleware. The scope of the request then
+finds this user in its ``SharedUser``. ``new_scope()`` never writes to it.
+
 The global scope applies to all events of the process, in all threads.
 """
 
@@ -18,12 +22,13 @@ import functools
 import itertools
 import sys
 import threading
+import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import ContextDecorator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar
 
 from mothtrap._collector import is_collecting
 
@@ -57,6 +62,71 @@ def _owner() -> tuple[int, weakref.ref[Any] | None]:
     return threading.get_ident(), task_ref
 
 
+class FoundUser(NamedTuple):
+    """The user of ``SharedUser``. With no user, one of the flags can tell the cause."""
+
+    user: dict[str, Any] | None = None
+    is_removed: bool = False
+    # The tasks gave different users, so no one knows which user is correct.
+    is_mixed: bool = False
+
+
+class SharedUser:
+    """The users that the tasks and the threads of one ASGI request gave.
+
+    Each writer has its own entry, so no writer can hide the user of another one. When two
+    writers disagree, no event gets a user from here. An operation on the dict is atomic, so
+    a lock is not necessary.
+    """
+
+    MAX_WRITERS = 64
+
+    def __init__(self) -> None:
+        self._entries: dict[object, tuple[int, dict[str, Any] | None]] = {}
+        self._is_mixed = False
+        self._is_closed = False
+
+    def write(self, writer: object, user: dict[str, Any] | None) -> None:
+        if self._is_closed or self._is_mixed:
+            return
+        self._entries[writer] = (next(sequence), user)
+        if len(self._entries) > self.MAX_WRITERS:
+            # A long connection can have one task for each message.
+            user_id = _plain_id(user)
+            entries = list(self._entries.items())
+            for other, (_, value) in entries:
+                if other is not writer and user_id is not None and _plain_id(value) == user_id:
+                    self._entries.pop(other, None)
+            if len(self._entries) > self.MAX_WRITERS:
+                self._is_mixed = True
+                self._entries.clear()
+
+    def read(self) -> FoundUser:
+        entries = list(self._entries.values())
+        if self._is_closed or not (entries or self._is_mixed):
+            return FoundUser()
+        if self._is_mixed:
+            return FoundUser(is_mixed=True)
+        _, user = max(entries, key=lambda entry: entry[0])
+        if user is None:
+            return FoundUser(is_removed=True)
+        ids = {_plain_id(value) for _, value in entries}
+        if len(entries) > 1 and (len(ids) > 1 or None in ids):
+            return FoundUser(is_mixed=True)
+        return FoundUser(user)
+
+    def close(self) -> None:
+        """The request ended. A task that still runs must not read or change its user."""
+        self._is_closed = True
+        self._entries.clear()
+
+
+def _plain_id(user: dict[str, Any] | None) -> str | None:
+    """The id as a string. The text of another object can start code of the app."""
+    value = user.get("id") if user is not None else None
+    return str(value) if type(value) in (str, int, uuid.UUID) else None
+
+
 class Scope:
     """The user, tags, contexts, extra, fingerprint, level, transaction and
     breadcrumbs of the next events."""
@@ -78,6 +148,9 @@ class Scope:
         self.transaction_factory: TransactionFactory | None = None
         # The place in ``sequence`` of the isolation scope that this scope comes from.
         self.started = 0
+        # The users of the tasks of one request, and this writer. A writer of None only reads.
+        self._shared: SharedUser | None = None
+        self._writer: object | None = None
         self._thread: int | None = None
         self._task: weakref.ref[Any] | None = None
 
@@ -95,7 +168,18 @@ class Scope:
         scope.request_factory = self.request_factory
         scope.transaction_factory = self.transaction_factory
         scope.started = self.started
+        scope._shared = self._shared
         return scope
+
+    def share_user(self) -> SharedUser:
+        """Internal. Collects the users that the child tasks of this scope give."""
+        self._shared = SharedUser()
+        self._writer = object()
+        return self._shared
+
+    def find_shared_user(self) -> FoundUser:
+        """Internal. The user that a child task or a thread of this request gave."""
+        return self._shared.read() if self._shared is not None else FoundUser()
 
     def set_user(self, user: Mapping[str, Any] | None) -> None:
         """Sets the user. Give None to remove it.
@@ -106,8 +190,14 @@ class Scope:
         # If the read of the object fails, the user from before must not stay.
         self.user = None
         self.user_removed = user is None
+        self._share(None)
         if user is not None:
             self.user = dict(user) if isinstance(user, Mapping) else {"id": _record_id(user)}
+            self._share(self.user)
+
+    def _share(self, user: dict[str, Any] | None) -> None:
+        if self._shared is not None and self._writer is not None:
+            self._shared.write(self._writer, user)
 
     def set_tag(self, key: str, value: object) -> None:
         if isinstance(value, bool):
@@ -173,6 +263,8 @@ class Scope:
         self.breadcrumbs = deque(maxlen=MAX_BREADCRUMBS)
         self.request_factory = None
         self.transaction_factory = None
+        self._share(None)
+        self._shared = None
 
     def _claim(self) -> Scope:
         self._thread, self._task = _owner()
@@ -189,7 +281,14 @@ class Scope:
 
 def _record_id(record: Any) -> Any:
     found = getattr(record, "id", None)
-    return getattr(record, "pk", None) if found is None else found
+    if found is None:
+        found = getattr(record, "pk", None)
+    if found is None and hasattr(record, "keys") and hasattr(record, "__getitem__"):
+        try:
+            return record["id"]  # A row of a database, for example sqlite3.Row.
+        except (LookupError, TypeError):
+            return None
+    return found
 
 
 _current: ContextVar[Scope | None] = ContextVar("mothtrap_scope", default=None)
@@ -235,7 +334,10 @@ def writable_scope() -> Scope:
     if scope is None:
         return store_scope(Scope()._claim())
     if not scope._is_owned():
-        return store_scope(scope.copy()._claim())
+        child = scope.copy()._claim()
+        # A copy of new_scope() or bind_scope() has no writer, so its child has none.
+        child._writer = object() if scope._writer is not None else None
+        return store_scope(child)
     return scope
 
 
@@ -352,5 +454,6 @@ def isolated_copy(scope: Scope) -> Scope:
     scope.user_removed = False
     scope.request_factory = None
     scope.transaction_factory = None
+    scope._shared = None
     scope.started = next(sequence)
     return scope._claim()

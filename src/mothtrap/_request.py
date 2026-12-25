@@ -7,6 +7,7 @@ unless the app adds the name to ``request_headers``.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -38,6 +39,14 @@ class RequestInfo:
     user: dict[str, Any] | None = None
 
 
+def client_ip(value: object) -> str | None:
+    """The address of the client. A test client or a Unix socket gives another text."""
+    try:
+        return str(ipaddress.ip_address(value)) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
 def header_case(name: str) -> str:
     return "-".join(part.capitalize() for part in name.lower().split("-"))
 
@@ -45,16 +54,9 @@ def header_case(name: str) -> str:
 def filter_headers(headers: Mapping[str, str], options: Options) -> dict[str, str]:
     """Keeps the headers of the allow list, in their usual case."""
     allowed = options.allowed_headers()
-    # X-Forwarded-For holds the IP address of the client. It needs
-    # send_user_ip, or the name in request_headers.
-    forwarded = options.send_user_ip or "x-forwarded-for" in {
-        name.lower() for name in options.request_headers
-    }
     out: dict[str, str] = {}
     for name, value in headers.items():
         lower = name.lower()
-        if lower == "x-forwarded-for" and not forwarded:
-            continue
         if lower in allowed:
             out[header_case(lower)] = cut(str(value), 1024)
     return out
@@ -165,7 +167,7 @@ def build(
         request["body"] = body
     if omitted is not None:
         request["body_omitted"] = omitted
-    return RequestInfo(request, remote_addr, lower.get("traceparent"))
+    return RequestInfo(request, client_ip(remote_addr), lower.get("traceparent"))
 
 
 def wsgi_headers(environ: Mapping[str, Any]) -> dict[str, str]:

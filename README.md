@@ -181,7 +181,7 @@ def identify_user():
         mothtrap.set_user({"id": user.id, "username": user.username})
 ```
 
-FastAPI, in an `async def` dependency. A `def` dependency runs in another thread, and the event then has no user:
+FastAPI, in a dependency:
 
 ```python
 from fastapi import Depends, FastAPI
@@ -202,9 +202,33 @@ Your code decides. Each field that you give goes out: `id`, `email`, `username`,
 
 - Passwords, tokens, card numbers and other credentials become `[Filtered]`, also in nested fields.
 - If you give an object that is not a dict, for example a Django model, only its `id` goes out. Give a dict with the fields that you choose.
-- `set_user(None)` removes the user.
+- `set_user(None)` removes the user. The event then also has no IP address.
 
-If your code gives no user, the SDK looks for the user of Django or of Flask-Login, and it starts no database query. It then sends only the `id`. The options `send_user_email`, `send_user_name` and `send_user_ip` add the other fields. They do not change a user that you give, but `send_user_ip` adds the address when you gave no `ip_address`.
+CAUTION: Do not give a full row of a database as a dict. `.values()` and `model_to_dict()` of Django, `vars(user)` and a row mapping of SQLAlchemy have each column, and each column goes out. The SDK cannot know that a column with the name `pw_digest` is a secret. Select the fields:
+
+```python
+import mothtrap
+
+row = {"id": 7, "username": "ana", "pw_digest": "..."}  # A row of your database.
+
+# Not safe: each column of the row goes out.
+mothtrap.set_user(dict(row))
+
+# Safe: only these two fields go out.
+mothtrap.set_user({"id": row["id"], "username": row["username"]})
+```
+
+If your code gives no user, the SDK looks for the user of Django or of Flask-Login, and it starts no database query. It then sends only the `id`. The options `send_user_email` and `send_user_name` add the other fields. They do not change a user that you give. If the `id` that the SDK finds is an email address, it goes out only with `send_user_email`. If it is a secret, it does not go out.
+
+### The IP address behind a proxy
+
+If a proxy or a load balancer is in front of your app, the address of the connection is the address of the proxy. The SDK does not read `X-Forwarded-For`, because any client can write it. Tell your server which proxy it can trust:
+
+- Flask and other WSGI apps: `app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)`, from `werkzeug.middleware.proxy_fix`.
+- FastAPI and Starlette: `uvicorn app:app --proxy-headers --forwarded-allow-ips=10.0.0.1`, with the address of your proxy.
+- Django: a middleware that sets `request.META["REMOTE_ADDR"]` from the header of your proxy.
+
+An `ip_address` that you give to `set_user()` wins.
 
 ## Send events
 
@@ -363,7 +387,7 @@ Give the options to `init()`. An unknown option raises `TypeError`.
 | `max_breadcrumbs` | `50` | The breadcrumbs that an event keeps, from 0 to 100. |
 | `send_user_email` | `False` | Adds the `email` of the user that the SDK finds. |
 | `send_user_name` | `False` | Adds the `username` and the `name` of the user that the SDK finds. |
-| `send_user_ip` | `False` | Adds the client address to the user, and sends the header `X-Forwarded-For`. |
+| `send_user_ip` | `True` | Adds the [IP address](#the-ip-address-behind-a-proxy) of the client to the user. `False` sends no address. |
 | `send_exception_properties` | `False` | Sends all the fields of an exception, but no request, response or config. |
 | `request_body` | `never` | `never`, `small` (10 KiB or less) or `always` (64 KiB or less). The SDK sends only JSON and forms, and never a file. |
 | `request_headers` | `()` | More request headers to send. |

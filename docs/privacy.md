@@ -7,15 +7,17 @@
 [Identify the user](../README.md#identify-the-user) has the main rules.
 
 - The user that your code gives goes out complete. The SDK takes away only the credentials: the rules for the keys and the values of this page apply, but not the rule for email addresses.
-- The digits of `id`, of `username` and of a phone number are never a card number. Another field can have an id with 13 to 19 digits. One of ten such ids has the form of a card number, and becomes `[Filtered]`.
-- The user that the SDK finds has only its `id`. `send_user_email`, `send_user_name` and `send_user_ip` add the other fields.
-- After `set_user(None)`, the event has no `id`, email or name. With `send_user_ip`, it still has the address of the request.
+- The digits of `id` and of `username` are never a card number. This also applies to a field with the name of a phone, for example `phone` or `mobile_number`, if its value has the form of a phone number. The other rules apply to these fields. Another field can have an id with 13 to 19 digits. One of ten such ids has the form of a card number, and becomes `[Filtered]`.
+- The user that the SDK finds has only its `id`. `send_user_email` and `send_user_name` add the other fields.
+- If the `id` that the SDK finds is an email address, it goes out only with `send_user_email`. If it is a secret, it does not go out.
+- The events of a request have the IP address of the client. To turn it off, set `send_user_ip=False`, or add `ip_address` to `scrub_fields`.
+- After `set_user(None)`, the event has no user and no IP address.
 - With `scrub=False`, `user.data` goes out as you give it. A credential next to `data` still becomes `[Filtered]`.
 
 ## The request
 
 - `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` go out only if you add them to `request_headers`.
-- `X-Forwarded-For` goes out only with `send_user_ip`, or with its name in `request_headers`.
+- `X-Forwarded-For` goes out only with its name in `request_headers`.
 - A long part of a URL path becomes `[Filtered]`: 32 or more letters, digits, `-` and `_`, with one digit or more. A UUID stays. A shorter token stays. If your routes have short tokens, remove them in `before_send`.
 
 ## Exceptions
@@ -42,7 +44,8 @@ These rules apply to each text of the event, also to the log messages, the sourc
 
 - Email addresses and card numbers. In the user that you give, email addresses stay. A number that starts with 0, 1 or 20 is not a card number.
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
-- The password in `scheme://user:password@host`.
+- The user info of a URL: all the text before the last `@` of `https://user:password@host`. The SDK also finds it with no scheme, for example in `admin:PASSWORD@proxy:8080`.
+- A secret in a percent-encoded text, for example `next=https%3A%2F%2Fh.test%2F%3Ftoken%3DTOKEN`. Then no part of this text goes out.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
 - The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
 - The value in `password: value1`, when it has 6 or more characters with a letter and a digit.

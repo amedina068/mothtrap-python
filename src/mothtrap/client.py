@@ -743,9 +743,12 @@ class Client:
         return added
 
     def _apply_scopes(self, event: Event, base: Scope, current: Scope) -> Event:
-        user = current.user
-        if user is None and not current.user_removed:
-            user = base.user
+        user, user_removed = current.user, current.user_removed
+        if user is None and not user_removed:
+            # A child task or a thread of the same request can have the user.
+            user, user_removed, is_mixed = current.find_shared_user()
+            if user is None and not user_removed and not is_mixed:
+                user = base.user
         if user is not None and "user" not in event:
             event["user"] = dict(user)
         for name in ("tags", "extra"):
@@ -784,7 +787,7 @@ class Client:
             event["breadcrumbs"] = [*crumbs, *existing][-self.options.max_breadcrumbs :]
         factory = current.request_factory or base.request_factory
         if factory is not None and "request" not in event:
-            self._add_request(event, factory, current.user_removed)
+            self._add_request(event, factory, user_removed)
         return event
 
     def _add_request(
@@ -807,15 +810,31 @@ class Client:
             user = {
                 name: value
                 for name, value in info.user.items()
-                if name == "id" or getattr(self.options, _FOUND_USER_OPTIONS.get(name, ""), False)
+                if (name == "id" and self._is_plain_id(value))
+                or getattr(self.options, _FOUND_USER_OPTIONS.get(name, ""), False)
             }
-        if info.ip and self.options.send_user_ip and not user.get("ip_address"):
+        if (
+            info.ip
+            and self.options.send_user_ip
+            # The app asked for an event with no user.
+            and not (user_removed and not isinstance(given, dict))
+            and not user.get("ip_address")
+        ):
             user = {**user, "ip_address": info.ip}
         if user:
             event["user"] = user
         trace = trace_from(info.traceparent)
         if trace and "trace" not in event:
             event["trace"] = trace
+
+    def _is_plain_id(self, value: Any) -> bool:
+        """False for a found id that is an email address or a secret. The app did not choose it."""
+        if not issubclass(type(value), str):
+            return True
+        text = str(value)
+        if self.options.send_user_email:
+            return self._user_scrubber.scrub_name(text) == text
+        return "@" not in text and self.scrubber.scrub_name(text) == text
 
     def _build_user(self, event: Event) -> Event:
         """Gives the user fields the form of the protocol. Each field with a value stays.
@@ -844,6 +863,8 @@ class Client:
                 "send it. Pass the id, for example `user.id`."
             )
         for name, limit in USER_LIMITS.items():
+            if name == "ip_address" and self.scrubber.is_sensitive(name):
+                continue  # The app has "ip_address" in scrub_fields.
             text = user_text(user.get(name))
             if text:
                 out[name] = cut(text, limit)
@@ -973,9 +994,12 @@ class Client:
     def _scrub_user(self, user: dict[str, Any]) -> dict[str, Any]:
         scrubber = self._user_scrubber
         return {
-            key: scrubber.scrub_name(value)
-            if isinstance(value, str)
-            else scrubber.scrub_deep(value)
+            key: scrubber.scrub_deep(value)
+            if not isinstance(value, str)
+            # The digits of an id can pass the check of a card number.
+            else scrubber.scrub_name(value)
+            if key in ("id", "username")
+            else scrubber.scrub_text(value)
             for key, value in user.items()
         }
 

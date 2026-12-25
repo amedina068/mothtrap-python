@@ -92,7 +92,44 @@ def _user(data: Any) -> dict[str, Any] | None:
     except Exception:
         return None  # No user, or an object with no fields of its own.
     names = ("id", "email", "username", "name")
-    return {name: fields[name] for name in names if fields.get(name) is not None}
+    found = {name: fields[name] for name in names if fields.get(name) is not None}
+    if "id" not in found:
+        key = _sqlalchemy_id(fields.get("_sa_instance_state"))
+        if key is not None:
+            found["id"] = key
+        elif fields:
+            _tell_no_id()
+    return found
+
+
+def _sqlalchemy_id(state: Any) -> Any:
+    """The id of a SQLAlchemy object that a commit expired. No query starts.
+
+    SQLAlchemy keeps the primary key of the row next to the object. It is the id only when the
+    attribute ``id`` has the one column of the primary key.
+    """
+    if state is None:
+        return None
+    try:
+        _, values, *_ = state.key
+        (column,) = state.mapper.primary_key
+        if state.mapper.get_property_by_column(column).key != "id":
+            return None
+        (value,) = values
+        return value
+    except _logger.time_limits:
+        raise
+    except Exception:
+        return None  # The object is not in the database, or its key has two columns.
+
+
+def _tell_no_id() -> None:
+    client = _client()
+    if client is not None and not getattr(client, "_told_no_id", False):
+        client._told_no_id = True
+        client.logger.debug(
+            "The user of Flask-Login has no plain id. Call set_user() with the id in the request."
+        )
 
 
 def _on_exception(sender: Any, exception: BaseException, **extra: Any) -> None:

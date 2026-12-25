@@ -252,7 +252,7 @@ def test_wsgi_captures_with_the_request_data(sdk: mothtrap.MemoryTransport) -> N
         "Content-Length": str(len(BODY)),
     }
     assert request["body_omitted"] == "policy"
-    assert "user" not in event
+    assert event["user"] == {"ip_address": "10.0.0.9"}
     assert event["trace"] == {
         "trace_id": "0af7651916cd43dd8448eb211c80319c",
         "parent_span_id": "b7ad6b7169203331",
@@ -262,9 +262,7 @@ def test_wsgi_captures_with_the_request_data(sdk: mothtrap.MemoryTransport) -> N
 
 
 def test_wsgi_body_and_ip_with_the_options(memory: mothtrap.MemoryTransport) -> None:
-    mothtrap.init(
-        transport=memory, request_body="small", send_user_ip=True, register_error_handlers=False
-    )
+    mothtrap.init(transport=memory, request_body="small", register_error_handlers=False)
     seen: list[bytes] = []
 
     def app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
@@ -276,7 +274,7 @@ def test_wsgi_body_and_ip_with_the_options(memory: mothtrap.MemoryTransport) -> 
     event = only_event(memory)
     assert seen == [BODY]
     assert event["request"]["body"] == {"email": "ana@example.com", "password": "[Filtered]"}
-    assert event["request"]["headers"]["X-Forwarded-For"] == "203.0.113.5"
+    assert "X-Forwarded-For" not in event["request"]["headers"]
     assert event["user"] == {"ip_address": "10.0.0.9"}
 
 
@@ -328,7 +326,7 @@ def test_wsgi_requests_do_not_share_the_scope(sdk: mothtrap.MemoryTransport) -> 
     with pytest.raises(RuntimeError):
         middleware(wsgi_environ(PATH_INFO="/second"), no_start)
     event = only_event(sdk)
-    assert "user" not in event
+    assert event["user"] == {"ip_address": "10.0.0.9"}
     assert "breadcrumbs" not in event
 
 
@@ -400,7 +398,9 @@ def test_flask_login_gives_the_id_of_the_loaded_user(memory: mothtrap.MemoryTran
 
     def users(**options: Any) -> list[Any]:
         memory.clear()
-        mothtrap.init(transport=memory, register_error_handlers=False, **options)
+        mothtrap.init(
+            transport=memory, register_error_handlers=False, send_user_ip=False, **options
+        )
         for path in ("/found/7", "/nobody/8", "/chosen/9", "/removed/10"):
             app.test_client().get(path)
         return [event.get("user") for event in events(memory)]
@@ -1012,7 +1012,7 @@ def test_flask_captures_with_the_rule(sdk: mothtrap.MemoryTransport) -> None:
     assert event["exceptions"][0]["mechanism"] == {"type": "flask", "handled": False}
     assert event["request"]["url"] == "http://localhost/orders/9"
     assert event["request"]["query"] == {"x": "1"}
-    assert "user" not in event
+    assert event["user"] == {"ip_address": "127.0.0.1"}
     assert [crumb["message"] for crumb in event["breadcrumbs"]] == ["in the view"]
     active = mothtrap.get_client()
     assert active is not None

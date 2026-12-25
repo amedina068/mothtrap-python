@@ -397,7 +397,7 @@ def test_the_credentials_of_the_user_never_go_out(memory: mothtrap.MemoryTranspo
             **filtered,
             "profile": {"email": "ana@example.com", "deep": filtered},
             "note": f"card {FILTERED} password={FILTERED} of ana@example.com",
-            "site": f"https://ana:{FILTERED}@example.com/x",
+            "site": f"https://{FILTERED}@example.com/x",
         },
     }
 
@@ -513,7 +513,7 @@ def test_the_sdk_sends_only_the_id_of_the_user_that_it_finds(
 ) -> None:
     found_user(FOUND)
     mothtrap.capture_message("x")
-    assert only_event(sdk)["user"] == {"id": "7"}
+    assert only_event(sdk)["user"] == {"id": "7", "ip_address": "10.0.0.9"}
 
 
 @pytest.mark.parametrize(
@@ -521,13 +521,12 @@ def test_the_sdk_sends_only_the_id_of_the_user_that_it_finds(
     [
         ("send_user_email", {"email": "ana@example.com"}),
         ("send_user_name", {"username": "ana", "name": "Ana"}),
-        ("send_user_ip", {"ip_address": "10.0.0.9"}),
     ],
 )
 def test_each_option_adds_its_fields_to_the_found_user(
     memory: mothtrap.MemoryTransport, option: str, added: dict[str, str]
 ) -> None:
-    start(memory, **{option: True})
+    start(memory, send_user_ip=False, **{option: True})
     found_user(FOUND)
     mothtrap.capture_message("x")
     assert only_event(memory)["user"] == {"id": "7", **added}
@@ -561,7 +560,7 @@ def test_none_in_the_global_scope_keeps_the_user_of_a_request(
     mothtrap.get_global_scope().set_user(None)
     found_user(FOUND)
     mothtrap.capture_message("x")
-    assert only_event(sdk)["user"] == {"id": "7"}
+    assert only_event(sdk)["user"] == {"id": "7", "ip_address": "10.0.0.9"}
 
 
 def test_a_hostile_user_does_no_harm(sdk: mothtrap.MemoryTransport) -> None:
