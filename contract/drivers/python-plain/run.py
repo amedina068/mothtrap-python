@@ -25,6 +25,7 @@ from wsgiref.simple_server import WSGIRequestHandler, make_server
 from in_app_helper import in_app_helper_fail
 
 import mothtrap
+from mothtrap._request import RequestInfo
 from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
 from mothtrap.options import build_options
 
@@ -253,7 +254,10 @@ def simple_message(text: str, **options: Any) -> None:
 
 def user_check(**options: Any) -> None:
     client(**options)
-    mothtrap.set_user({"id": 42, "email": "ana@example.com", "name": "Ana"})
+    # The SDK finds this user itself, as the Django integration does.
+    found = {"id": 42, "email": "ana@example.com", "name": "Ana"}
+    info = RequestInfo(request={"method": "GET"}, user=found)
+    mothtrap.get_current_scope().set_request_factory(lambda: info)
     mothtrap.capture_message("User check")
     mothtrap.flush(FLUSH)
 

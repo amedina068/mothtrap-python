@@ -46,7 +46,7 @@ def test_threads_do_not_share_the_user_or_the_breadcrumbs(sdk: mothtrap.MemoryTr
     found = by_message(sdk)
     for number in range(4):
         event = found[f"thread {number}"]
-        assert event["user"] == {"id": number}
+        assert event["user"] == {"id": str(number)}
         assert crumbs(event) == [f"crumb of {number}"]
 
 
@@ -84,7 +84,7 @@ def test_asyncio_tasks_do_not_share_the_user_or_the_breadcrumbs(
     found = by_message(sdk)
     for number in range(5):
         event = found[f"task {number}"]
-        assert event["user"] == {"id": number}
+        assert event["user"] == {"id": str(number)}
         assert crumbs(event) == ["parent crumb", f"crumb of {number}"]
     parent = found["parent"]
     assert "user" not in parent
@@ -421,7 +421,7 @@ def test_bind_scope_gives_the_scope_to_a_thread(sdk: mothtrap.MemoryTransport) -
     first, second, third = events(sdk)
     assert first["tags"] == {"request": "one", "work": "a"}
     assert second["tags"] == {"request": "one", "work": "b"}
-    assert first["user"] == second["user"] == {"id": 1}
+    assert first["user"] == second["user"] == {"id": "1"}
     assert third["tags"] == {"work": "c"}
     assert "user" not in third
 
@@ -444,7 +444,7 @@ def test_an_uncaught_exception_of_a_thread_has_the_scope_of_bind_scope(
         thread.join()
     bound, plain = events(memory)
     assert bound["tags"] == {"order": "42", "inner": "yes"}
-    assert bound["user"] == {"id": 7}
+    assert bound["user"] == {"id": "7"}
     assert bound["exceptions"][0]["mechanism"] == {"type": "threading", "handled": False}
     # The scope of the first thread is not in another one.
     # Python 3.14 calls the hook outside the context of the thread.

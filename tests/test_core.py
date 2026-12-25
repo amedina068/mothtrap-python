@@ -50,12 +50,12 @@ def test_an_argument_wins_over_the_environment(monkeypatch: pytest.MonkeyPatch) 
     assert build_options(environment="local").environment == "local"
 
 
-def test_the_defaults_keep_personal_data_off() -> None:
+def test_the_defaults_send_only_the_address_of_the_personal_data() -> None:
     options = build_options()
     assert options.environment == "production"
     assert not options.send_user_email
     assert not options.send_user_name
-    assert not options.send_user_ip
+    assert options.send_user_ip
     assert options.request_body == "never"
     assert not options.include_frame_vars
     assert options.scrub

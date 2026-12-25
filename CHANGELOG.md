@@ -4,6 +4,36 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Changed
+
+- CAUTION: Each field that your code gives to `set_user()` now goes out: `email`, `username`, `name`, `ip_address` and your own fields, for example `phone` or `first_name`. Before, the SDK removed these fields without `send_user_email`, `send_user_name` or `send_user_ip`. It changed a phone number, an address, a birth date and an email address in another field to `[Filtered]`.
+- CAUTION: Do not give a full row of a database as a dict to `set_user()`, because each column goes out. Select the fields, for example `set_user({"id": row["id"], "username": row["username"]})`.
+- The events now have the IP address of the client by default. To turn it off, set `send_user_ip=False`.
+- `send_user_ip` does not send the header `X-Forwarded-For` any more. If you want this header, add it to `request_headers`.
+- Before you upgrade, read each call of `set_user()` in your code. If a field must not go to Mothtrap, do not give it.
+- Credentials in the user are still `[Filtered]`, also in nested fields. The rules for the values now also apply to `email`, `username` and `name`.
+- `send_user_email` and `send_user_name` apply only to a user that the SDK finds itself. An `ip_address` that you give wins over the address of the request. Before, `send_user_ip` replaced your address.
+- If you give an object that is not a dict to `set_user()`, for example a Django model, only its `id` goes out. With `debug`, the log tells it. To send more fields, give a dict.
+- `set_user(None)` also removes the user of the global scope and the user that the SDK finds. Before, the event had the user of `request.user`. The event keeps the IP address of the request.
+- If a task or a thread still runs after the end of its request, its events have no URL, no route and no IP address. Before, the consumer of a queue sent the URL of the request that started it. The data that your code gave stays. A thread with `bind_scope()` keeps all the data.
+- In Flask and Django, a transaction that your code sets wins over the route, also when you set it before the request. An event in `isolation_scope()` has no route.
+- The `id` of the user goes out as a string. If `before_send` compares `event["user"]["id"]` with a number, change it. The server already stored a string.
+- A dict in `name`, for example `{"first": "Ana"}`, goes into `user.data`.
+
+### Added
+
+- If your code gives no user, the Flask integration sends the `id` of the user that Flask-Login loaded. It starts no database query, also after a commit of SQLAlchemy. If this `id` is an email address, it goes out only with `send_user_email`. To send no user, call `set_user(None)` in the request.
+- `set_user()` in a `def` dependency of FastAPI works. It also works in a dependency behind an `@app.middleware("http")`. Before, the event of the error had no user.
+- `set_user(row)` with a row of `sqlite3` sends its `id`.
+
+### Security
+
+- The full user info of a URL becomes `[Filtered]` in the user, in messages and in the other texts. The SDK now also finds `https://TOKEN@host`, `admin:PASSWORD@proxy:8080` and `//admin:PASSWORD@proxy`. It also finds a password with a `/` or an `@`.
+- `postgres://app:PASSWORD@db` becomes `postgres://[Filtered]@db`. Before, the result was `postgres://app:[Filtered]@db`. If a message has such a URL, Mothtrap can make a new issue for it.
+- The rules for a text also read a percent-encoded text. If it has a secret, no part of it goes out.
+
 ## [0.4.1] - 2026-12-24
 
 ### Added

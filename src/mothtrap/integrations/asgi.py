@@ -102,6 +102,8 @@ class MothtrapASGIMiddleware:
         before = sys.exc_info()[1]
         answered: list[tuple[BaseException, TracebackType | None]] = []
         with isolation_scope() as current:
+            request = current.start_request()
+            shared = current.share_user()
             current.set_request_factory(_factory(scope, recorder))
             # The router finds the route later, so a handled capture asks for it then.
             current.set_transaction_factory(lambda: _transaction(scope))
@@ -128,6 +130,8 @@ class MothtrapASGIMiddleware:
                     _capture_answered(*answered[0], scope, current)
             finally:
                 answered.clear()  # The traceback has the frame that has this list.
+                shared.close()
+                request.is_over = True
 
 
 def _capture_answered(
@@ -156,13 +160,18 @@ def _capture(error: BaseException, scope: Scope, current: Any, handled: bool) ->
         client = _client()
         if client is None or _is_normal_end(error):
             return
+        given = current.transaction
         try:
             transaction = _transaction(scope)
             if transaction:
                 current.set_transaction(transaction)
         except Exception:
             pass
-        client.capture_exception(error, mechanism={"type": "asgi", "handled": handled})
+        try:
+            client.capture_exception(error, mechanism={"type": "asgi", "handled": handled})
+        finally:
+            # A task that still runs after the request can read this scope.
+            current.set_transaction(given)
     except Exception:
         pass
 

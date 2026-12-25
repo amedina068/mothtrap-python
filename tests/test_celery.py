@@ -384,7 +384,7 @@ def test_an_eager_task_gives_the_scope_back(celery: mothtrap.MemoryTransport, ap
     assert (first["tags"]["outer"], first["tags"]["inner"], first["user"]) == (
         "yes",
         "yes",
-        {"id": 7},
+        {"id": "7"},
     )
     assert second["transaction"] == "outer"
     assert "inner" not in second["tags"]
