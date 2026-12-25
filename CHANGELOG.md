@@ -18,6 +18,7 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - If you give an object that is not a dict to `set_user()`, for example a Django model, only its `id` goes out. With `debug`, the log tells it. To send more fields, give a dict.
 - `set_user(None)` also removes the user of the global scope and the user that the SDK finds. Before, the event had the user of `request.user`. The event keeps the IP address of the request.
 - If a task or a thread still runs after the end of its request, its events have no URL, no route and no IP address. Before, the consumer of a queue sent the URL of the request that started it. The data that your code gave stays. A thread with `bind_scope()` keeps all the data.
+- In Flask and Django, a transaction that your code sets wins over the route, also when you set it before the request. An event in `isolation_scope()` has no route.
 - The `id` of the user goes out as a string. If `before_send` compares `event["user"]["id"]` with a number, change it. The server already stored a string.
 - A dict in `name`, for example `{"first": "Ana"}`, goes into `user.data`.
 

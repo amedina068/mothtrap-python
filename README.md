@@ -471,6 +471,8 @@ By default, the SDK does not send:
 - The request body, the cookies, the environment variables and the local variables.
 - Request headers that are not in this list: `Accept`, `Accept-Language`, `Content-Type`, `Content-Length`, `Host`, `Origin`, `Referer`, `User-Agent` and `X-Request-Id`.
 
+The IP address of the client goes out. To turn it off, set `send_user_ip=False`.
+
 The scrubber replaces passwords, tokens, API keys, card numbers and email addresses with `[Filtered]`, in keys and in text.
 
 - The scrubber cannot find each secret, for example a short token in a URL path. Remove it in `before_send`.
