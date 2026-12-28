@@ -8,6 +8,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -708,3 +709,123 @@ def test_a_cut_text_with_a_missing_quote(text: str, size: int) -> None:
     cut_text = cut(text + " x" * 600, size)
     assert "hunter2" not in Scrubber().scrub_body(cut_text)
     assert "hunter2" not in Scrubber().scrub_text(cut_text)
+
+
+# The secret parameter of a webhook
+
+WORKFLOW = (
+    "https://a.b.environment.api.powerplatform.com:443"
+    "/workflows/1/triggers/manual/paths/invoke?sv=1.0"
+)
+CHAT = "https://chat.googleapis.com/v1/spaces/AAAA/messages"
+CHAT_JSON = '{"u":"https:\\/\\/chat.googleapis.com\\/v1\\/spaces\\/A\\/messages?'
+
+
+# The first four are cases of tests/fixtures/scrub/filter-cases.json of the server, and the
+# others are cases of its unit tests.
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            f"POST {WORKFLOW}&sig=aB-c_1 (404), stop",
+            f"POST {WORKFLOW}&sig={FILTERED} (404), stop",
+        ),
+        (
+            f"POST {CHAT}?key=K1&token=T-1%3D (404), stop",
+            f"POST {CHAT}?key={FILTERED}&token={FILTERED} (404), stop",
+        ),
+        (
+            f'{{"url":"{WORKFLOW}\\u0026sig=aB-c_1","n":1}}',
+            f'{{"url":"{WORKFLOW}\\u0026sig={FILTERED}","n":1}}',
+        ),
+        (
+            "u=https%3A%2F%2Fchat.googleapis.com%2Fv1%3Fkey%3DK1%26token%3DT-1%253D&b=1",
+            f"u=https%3A%2F%2Fchat.googleapis.com%2Fv1%3Fkey%3D{FILTERED}%26token%3D{FILTERED}&b=1",
+        ),
+        (
+            "https://prod-1.westus.logic.azure.com/x?sv=1.0\\u0026sig=aB-c_1",
+            f"https://prod-1.westus.logic.azure.com/x?sv=1.0\\u0026sig={FILTERED}",
+        ),
+        (
+            CHAT_JSON + 'key\\u003dK1\\u0026token\\u003dT1\\u003d","b":1}',
+            CHAT_JSON + f'key\\u003d{FILTERED}\\u0026token\\u003d{FILTERED}","b":1}}',
+        ),
+        (
+            "u=x.logic.azure.us%252Fw%253Fsv%253D1%2526sig%253DaB%25252Bc%2526b%253D1",
+            f"u=x.logic.azure.us%252Fw%253Fsv%253D1%2526sig%253D{FILTERED}%2526b%253D1",
+        ),
+        (f"{CHAT} is down. See https://a.test/?sort=key", None),
+        ("https://a.test/?a=1 and logic.azure.com.a.test", None),
+    ],
+)
+def test_the_secret_parameter_of_a_webhook(text: str, expected: str | None) -> None:
+    for scrubber in (Scrubber(), Scrubber().for_user()):
+        assert scrubber.scrub_text(text) == (expected or text)
+        assert scrubber.scrub_text(expected or text) == (expected or text)
+
+
+def test_the_secret_of_a_webhook_never_stays_in_any_form() -> None:
+    # The parts keep a check for secrets in the source from a false alarm.
+    sig = "AbC-dEf" + "_123ghiJKL456mnoPQR789stuVWX0yzABC"
+    token = "tOkEnAbC" + "dEf_123-ghiJKL456mnoPQR789stu"
+    query = "api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0"
+    scrubber = Scrubber()
+    for url in (
+        f"{WORKFLOW}&{query}&sig={sig}",
+        f"https://prod-12.westus.logic.azure.com:443/workflows/1/invoke?{query}&sig={sig}",
+        f"{CHAT}?key={sig}&token={token}%3D",
+    ):
+        for form in (
+            url,
+            url.replace("&", "\\u0026"),
+            url.replace("&", "&amp;"),
+            url.replace("/", "\\/"),
+            quote(url, safe=""),
+            quote(quote(url, safe=""), safe=""),
+        ):
+            results = [
+                scrubber.scrub_url(form),
+                scrubber.scrub_body(f"text={form}"),
+                scrubber.scrub_deep({"hook": form}),
+            ]
+            for text in (
+                f"POST {form} failed (400), stop",
+                f'{{"url":"{form}"}}',
+                f'Get "{form}": dial tcp',
+                f"https://proxy.test/?u={form}",
+            ):
+                results += [
+                    scrubber.scrub_text(text),
+                    scrubber.scrub_url(text),
+                    scrubber.scrub_deep(text),
+                    scrubber.scrub_text(cut(text + " more" * 1000, 300)),
+                ]
+            assert sig not in str(results), form
+            assert token not in str(results), form
+
+
+@pytest.mark.parametrize("start", ["", "chat.googleapis.com?key="])
+def test_the_time_of_the_rule_for_webhooks_is_linear(start: str) -> None:
+    scrubber = Scrubber()
+
+    def cost(run: str, size: int) -> float:
+        text = start + run * (size // len(run))
+        began = time.process_time()
+        scrubber.scrub_text(text)
+        return time.process_time() - began
+
+    for run in (
+        "chat.googleapis.com",
+        ".logic.azure.com?sig=",
+        "chat.googleapis.com ",
+        "&key=",
+        "&key=%25",
+        "%25",
+        "%2525",
+        "&key=a",
+        "\\u003d",
+        "\\/",
+        ".api.",
+        ".api.gov.powerplatform.",
+    ):
+        assert any(cost(run, 64_000) < 10 * cost(run, 16_000) + 0.05 for _ in range(5)), run

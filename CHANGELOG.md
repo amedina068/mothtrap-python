@@ -4,6 +4,10 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+### Fixed
+
+- The secret in the webhook URL of a Microsoft Teams workflow or of Google Chat could go out, for example when JSON text had `\u0026` in place of `&`. The values of `sig`, `key` and `token` of these URLs are now `[Filtered]` in these forms too. The Mothtrap server has the same rule. In the query of another URL, the rest of the webhook URL now stays. Before, the full URL became `[Filtered]`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Changed

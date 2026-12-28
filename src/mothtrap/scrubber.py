@@ -9,6 +9,8 @@ rules are the same as the rules of mothtrap-php:
 - A card number that passes the Luhn check becomes [Filtered]. It never starts with 0, 1
   or 20.
 - A sensitive query parameter in a URL becomes key=[Filtered].
+- In the webhook URL of a Microsoft Teams workflow or of Google Chat, the same rule applies
+  when the URL is in JSON text or is percent-encoded.
 - Value patterns in free text: an email address, a bearer token, a JSON Web
   Token, a Mothtrap key, a private key, a bcrypt or Argon2 hash, the user info of
   a URL, and key=value, "key": "value" and "password: value" with a sensitive key.
@@ -242,6 +244,25 @@ _HOST = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE | re.ASCII,
 )
+# A webhook URL with its secret in the query, from its host to its end: a workflow of Power
+# Automate, which Microsoft Teams uses, and Google Chat. The server has the same rule.
+_WEBHOOK = re.compile(
+    r"""(?:\.logic\.azure\.(?:com|us|cn)"""
+    r"""|\.api\.(?:(?:gov|high)\.)?powerplatform\.(?:com|microsoft\.us|partner\.microsoftonline\.cn)"""
+    r"""|\.api\.appsplatform\.us"""
+    r"""|(?:\b|%(?:25)*2F)chat\.googleapis\.com)\b[^\s"'`<>]*""",
+    re.IGNORECASE,
+)
+# A text that each host needs. A search for it is faster than the pattern.
+_WEBHOOK_MARKS = ("chat.googleapis.", ".logic.azure.", "powerplatform.", ".appsplatform.")
+# A secret parameter and its value. In JSON text, "&" and "=" can be \u0026 and \u003d. In the
+# query of another URL, a character can be %26 or %2526.
+_WEBHOOK_SECRET = re.compile(
+    r"((?:[?&;]|\\u0026|%(?:25)*(?:26|3F))(?:sig|key|token)(?:=|\\u003d|%(?:25)*3D))"
+    r"(?:[A-Z0-9_.~+/=*\-]|\\u003d|\\/|%(?:25)*(?:2B|2D|2E|2F|3D|5F|7E))+",
+    re.IGNORECASE,
+)
+
 # The digest of an image after the "@": nginx:1.25@sha256:...
 _DIGEST = re.compile(r"sha[0-9]+:")
 
@@ -573,6 +594,8 @@ class Scrubber:
         """Scrubs a URL: the user info, the token-like path parts and the query."""
         if type(url) is CutText:
             return self._scrub_cut(url, Scrubber.scrub_url)
+        # This rule needs the full URL.
+        url = _filter_webhooks(url)
         fragment = ""
         if "#" in url:
             url, fragment = url.split("#", 1)
@@ -586,6 +609,7 @@ class Scrubber:
     def scrub_query_string(self, query: str) -> str:
         if type(query) is CutText:
             return self._scrub_cut(query, Scrubber.scrub_query_string)
+        query = _filter_webhooks(query)
         out = []
         for pair in query.split("&") if query else []:
             name, sep, value = pair.partition("=")
@@ -732,6 +756,7 @@ class Scrubber:
         return _filter_cards(text)
 
     def _scrub_values(self, text: str) -> str:
+        text = _filter_webhooks(text)
         if "PRIVATE KEY" in text:
             text = _PRIVATE_KEY.sub(FILTERED, text)
         if any(mark in text for mark in _API_KEY_MARKS):
@@ -941,6 +966,17 @@ def _has_short_word(key: str, spare: bool) -> bool:
     if names[-1] not in KEY_WORDS:
         return False
     return not (spare and len(names) > 1 and _is_normal_in(names[-2], names[-1]))
+
+
+def _filter_webhooks(text: str) -> str:
+    """Filters the secret parameters of a webhook URL."""
+    lower = text.lower()
+    if not any(mark in lower for mark in _WEBHOOK_MARKS):
+        return text
+    return _WEBHOOK.sub(
+        lambda url: _WEBHOOK_SECRET.sub(r"\1" + FILTERED, url.group()),
+        text,
+    )
 
 
 def _filter_user_info(text: str) -> str:

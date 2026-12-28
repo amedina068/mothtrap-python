@@ -45,6 +45,7 @@ These rules apply to each text of the event, also to the log messages, the sourc
 - Email addresses and card numbers. In the user that you give, email addresses stay. A number that starts with 0, 1 or 20 is not a card number.
 - `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
 - The user info of a URL: all the text before the last `@` of `https://user:password@host`. With no scheme, a host must follow the `@`, for example in `admin:PASSWORD@proxy:8080`. The text `queue:emails@redis` stays.
+- The secret in the webhook URL of a Microsoft Teams workflow (`sig`) or of Google Chat (`key` and `token`). This also applies in JSON text with `\u0026` in place of `&`, and when the URL is percent-encoded.
 - A secret in a percent-encoded text, for example `next=https%3A%2F%2Fh.test%2F%3Ftoken%3DTOKEN`. Then no part of this text goes out.
 - The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
 - The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
