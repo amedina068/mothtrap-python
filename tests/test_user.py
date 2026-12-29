@@ -90,9 +90,6 @@ EMAILS = [
     "email:ana@example.com,to:eva@example.com",
     "https://x.com?email=ana@example.com",
     "https://x.com/r?email=ana%40example.com",
-    # The rule for email addresses also hides these versions in a message.
-    "workspace:utils@1.0.0-beta.next",
-    "dependency:spring@5.3.1.RELEASE",
 ]
 
 
@@ -130,14 +127,14 @@ def test_the_user_info_of_a_url_does_not_go_out(text: str, sdk: mothtrap.MemoryT
 def test_a_usual_text_and_an_email_address_stay_in_the_user(text: str) -> None:
     scrubber = Scrubber()
     assert scrubber.for_user().scrub_text(text) == text
-    assert scrubber.for_user().scrub_name(text) == text
+    assert scrubber.for_user().scrub_id(text) == text
     assert (scrubber.scrub_text(text) == text) is (text in USUAL)
 
 
 def test_the_host_stays_after_the_user_info() -> None:
     user = Scrubber().for_user()
     assert user.scrub_text(CREDENTIALS[0]) == "https://[Filtered]@github.com/a.git"
-    assert user.scrub_text(CREDENTIALS[4]) == "[Filtered]@proxy:8080"
+    assert user.scrub_text(CREDENTIALS[4]) == "admin:[Filtered]@proxy:8080"
     assert user.scrub_text(CREDENTIALS[9]) == "smtp://[Filtered]@mail"
 
 

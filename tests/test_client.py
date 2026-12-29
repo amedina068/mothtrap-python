@@ -748,19 +748,23 @@ def test_capture_event_cleans_bad_shapes(sdk: mothtrap.MemoryTransport) -> None:
     assert event["user"] == {"id": "1"}
 
 
-def test_a_large_event_loses_optional_data(sdk: mothtrap.MemoryTransport) -> None:
+def test_a_large_event_loses_optional_data(memory: mothtrap.MemoryTransport) -> None:
+    # The scrub rules have a smaller limit of their own.
+    mothtrap.init(transport=memory, register_error_handlers=False, scrub=False)
     for _ in range(60):
         mothtrap.add_breadcrumb("b" * 8000, data={str(key): "d" * 1000 for key in range(20)})
     mothtrap.set_extra("big", {str(key): "e" * 1000 for key in range(100)})
     mothtrap.capture_message("Large")
-    event = only_event(sdk)
+    event = only_event(memory)
     assert len(json.dumps(event)) <= MAX_EVENT_BYTES
     assert len(event["breadcrumbs"]) == 10
 
 
 def test_an_event_that_stays_too_large_is_dropped(memory: mothtrap.MemoryTransport) -> None:
     errors: list[str] = []
-    mothtrap.init(transport=memory, logger=errors.append, register_error_handlers=False)
+    mothtrap.init(
+        transport=memory, logger=errors.append, register_error_handlers=False, scrub=False
+    )
 
     def huge(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any]:
         event["message"] = {"formatted": "x" * (MAX_EVENT_BYTES + 10)}

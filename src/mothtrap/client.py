@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any
+from urllib.parse import unquote
 
 from mothtrap import _logger
 from mothtrap._app_data import (
@@ -50,11 +51,12 @@ from mothtrap.scope import (
     sequence,
     writable_scope,
 )
-from mothtrap.scrubber import FILTERED, Scrubber
+from mothtrap.scrubber import Scrubber
 from mothtrap.serializer import (
     MAX_DEPTH,
     MAX_KEYS,
     cut,
+    cut_body,
     in_budget,
     repr_budget,
     safe_str,
@@ -65,6 +67,8 @@ from mothtrap.stacktrace import limit_frames
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
+# An object with this number of characters as JSON can use much of the limit of the scrubber.
+_LARGE = 10_000
 MAX_MESSAGE = 8192
 # The longest search in a chain of exceptions.
 MAX_CAUSES = 50
@@ -736,7 +740,7 @@ class Client:
             moved = own_user_fields(user)
             if not self.options.scrub:
                 # Only ``data`` goes out as it is. The other fields never have a credential.
-                moved = self._user_scrubber.scrub_deep(moved)
+                moved = self.scrubber.for_event().for_user().scrub_deep(moved)
             if moved:
                 kept = event.setdefault("user", {})
                 _add_values(kept.setdefault("data", {}), moved, added["user"])
@@ -829,8 +833,8 @@ class Client:
             return True
         text = str(value)
         if self.options.send_user_email:
-            return self._user_scrubber.scrub_name(text) == text
-        return "@" not in text and self.scrubber.scrub_name(text) == text
+            return self._user_scrubber.scrub_id(text) == text
+        return "@" not in unquote(text) and self.scrubber.scrub_id(text) == text
 
     def _build_user(self, event: Event) -> Event:
         """Gives the user fields the form of the protocol. Each field with a value stays.
@@ -922,6 +926,8 @@ class Client:
         request = event.get("request")
         if isinstance(request, dict):
             request = _cut_texts(request, {"url": 2048, "query": 8192})
+            if isinstance(request.get("body"), str):
+                request["body"] = cut_body(request["body"])
             for name in ("query", "body", "headers", "env", "cookies"):
                 if name in request and not (name == "query" and isinstance(request[name], str)):
                     request[name] = serialize(request[name])
@@ -941,35 +947,12 @@ class Client:
         return _cut_texts(event, limits)
 
     def _scrub(self, event: Event) -> Event:
-        scrubber = self.scrubber
-        request = event.get("request")
-        if isinstance(request, dict):
-            event["request"] = self._scrub_request(dict(request))
-        for name in ("extra", "contexts"):
-            if name in event:
-                event[name] = scrubber.scrub_deep(event[name])
-        contexts = event.get("contexts")
-        if isinstance(contexts, dict) and isinstance(contexts.get("exception"), dict):
-            # A login code can be in the field "code" of an exception.
-            contexts["exception"] = {
-                key: scrubber.scrub_path(value)
-                if key in SAFE_FIELDS and isinstance(value, str)
-                else value
-                for key, value in contexts["exception"].items()
-            }
-        tags = event.get("tags")
-        if isinstance(tags, dict):
-            event["tags"] = {
-                key: scrubber.scrub_item(str(key), value) for key, value in tags.items()
-            }
-        if isinstance(event.get("transaction"), str):
-            event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(event["transaction"]))
-        user = event.get("user")
-        if isinstance(user, dict):
-            event["user"] = self._scrub_user(user)
-        crumbs = event.get("breadcrumbs")
-        if isinstance(crumbs, list):
-            event["breadcrumbs"] = [self._scrub_breadcrumb(crumb) for crumb in crumbs]
+        """Applies the scrub rules to each part of the event.
+
+        The rules have a limit for the work on one event. After it, a text becomes
+        [Truncated]. So the parts that tell most about the error come first.
+        """
+        scrubber = self.scrubber.for_event()
         message = event.get("message")
         if isinstance(message, dict):
             message = dict(message)
@@ -980,110 +963,37 @@ class Client:
             event["message"] = message
         exceptions = event.get("exceptions")
         if isinstance(exceptions, list):
-            event["exceptions"] = [self._scrub_exception(item) for item in exceptions]
+            event["exceptions"] = [_scrub_exception(scrubber, item) for item in exceptions]
         stacktrace = event.get("stacktrace")
         if isinstance(stacktrace, dict) and isinstance(stacktrace.get("frames"), list):
-            frames = [self._scrub_frame(frame) for frame in stacktrace["frames"]]
+            frames = [_scrub_frame(scrubber, frame) for frame in stacktrace["frames"]]
             event["stacktrace"] = {**stacktrace, "frames": frames}
-        return event
-
-    def _scrub_user(self, user: dict[str, Any]) -> dict[str, Any]:
-        scrubber = self._user_scrubber
-        return {
-            key: scrubber.scrub_deep(value)
-            if not isinstance(value, str)
-            # The digits of an id can pass the check of a card number.
-            else scrubber.scrub_name(value)
-            if key in ("id", "username")
-            else scrubber.scrub_text(value)
-            for key, value in user.items()
-        }
-
-    def _scrub_request(self, request: dict[str, Any]) -> dict[str, Any]:
-        scrubber = self.scrubber
-        raw_headers = request.get("headers")
-        headers = raw_headers if isinstance(raw_headers, dict) else {}
-        content_type = next(
-            (str(value) for name, value in headers.items() if str(name).lower() == "content-type"),
-            "",
-        )
-        form = content_type.strip().lower().startswith("application/x-www-form-urlencoded")
-        for name in ("query", "body", "headers", "env", "cookies"):
-            if name not in request:
-                continue
-            value = request[name]
-            if name == "query" and isinstance(value, str):
-                request[name] = scrubber.scrub_query_string(value)
-            elif name == "query" and isinstance(value, dict):
-                request[name] = {
-                    key: FILTERED
-                    if scrubber.is_sensitive(str(key))
-                    else _scrub_query_value(scrubber, item)
-                    for key, item in value.items()
-                }
-            elif name == "body" and isinstance(value, str):
-                request[name] = scrubber.scrub_body(value, form)
-            else:
-                request[name] = scrubber.scrub(value)
-        if isinstance(request.get("headers"), dict):
-            request["headers"] = {
-                name: scrubber.scrub_url(value)
-                if isinstance(value, str) and str(name).lower() in ("referer", "origin")
+        # It can be the template of the route.
+        transaction = event.get("transaction")
+        transaction = transaction if isinstance(transaction, str) else ""
+        if transaction:
+            event["transaction"] = scrubber.scrub_path(scrubber.scrub_text(transaction))
+        user = event.get("user")
+        if isinstance(user, dict):
+            event["user"] = _scrub_user(scrubber.for_user(), user)
+        tags = event.get("tags")
+        if isinstance(tags, dict):
+            event["tags"] = scrubber.scrub_tags(tags)
+        _scrub_data(scrubber, event)
+        contexts = event.get("contexts")
+        if isinstance(contexts, dict) and isinstance(contexts.get("exception"), dict):
+            # A login code can be in the field "code" of an exception.
+            contexts["exception"] = {
+                key: scrubber.scrub_path(value)
+                if key in SAFE_FIELDS and isinstance(value, str)
                 else value
-                for name, value in request["headers"].items()
+                for key, value in contexts["exception"].items()
             }
-        if isinstance(request.get("url"), str):
-            request["url"] = scrubber.scrub_url(request["url"])
-        return request
-
-    def _scrub_breadcrumb(self, crumb: Any) -> Any:
-        if not isinstance(crumb, dict):
-            return crumb
-        crumb = dict(crumb)
-        scrubber = self.scrubber
-        if "data" in crumb:
-            data = scrubber.scrub_deep(crumb["data"])
-            if isinstance(data, dict) and isinstance(data.get("url"), str):
-                data["url"] = scrubber.scrub_url(data["url"])
-            crumb["data"] = data
-        if isinstance(crumb.get("message"), str):
-            crumb["message"] = scrubber.scrub_text(crumb["message"])
-        return crumb
-
-    def _scrub_exception(self, item: Any) -> Any:
-        if not isinstance(item, dict):
-            return item
-        item = dict(item)
-        if isinstance(item.get("message"), str):
-            item["message"] = self.scrubber.scrub_text(item["message"])
-        mechanism = item.get("mechanism")
-        if isinstance(mechanism, dict) and "data" in mechanism:
-            data = self.scrubber.scrub_deep(mechanism["data"])
-            item["mechanism"] = {**mechanism, "data": data}
-        if isinstance(item.get("frames"), list):
-            item["frames"] = [self._scrub_frame(frame) for frame in item["frames"]]
-        return item
-
-    def _scrub_frame(self, frame: Any) -> Any:
-        if not isinstance(frame, dict):
-            return frame
-        frame = dict(frame)
-        scrubber = self.scrubber
-        if "vars" in frame:
-            frame["vars"] = scrubber.scrub_deep(frame["vars"])
-        context = frame.get("context")
-        if isinstance(context, dict):
-            context = dict(context)
-            for side in ("pre", "post"):
-                if isinstance(context.get(side), list):
-                    context[side] = [
-                        scrubber.scrub_line(line) if isinstance(line, str) else line
-                        for line in context[side]
-                    ]
-            if isinstance(context.get("line"), str):
-                context["line"] = scrubber.scrub_line(context["line"])
-            frame["context"] = context
-        return frame
+        request = event.get("request")
+        if isinstance(request, dict):
+            # A client writes this data, so it has its own limit.
+            event["request"] = _scrub_request(self.scrubber, dict(request), transaction)
+        return event
 
     def _fit_size(self, event: Event, added: dict[str, list[str]]) -> tuple[Event, int] | None:
         """Makes sure that the JSON of the event is 1 MiB or less.
@@ -1184,12 +1094,149 @@ def _read_fields(fields: Fields | None) -> Mapping[str, Any]:
     return (fields() if callable(fields) else fields) or {}
 
 
-def _scrub_query_value(scrubber: Scrubber, value: Any) -> Any:
-    if isinstance(value, str):
-        return FILTERED if scrubber.scrub_text(value) != value else value
-    if isinstance(value, list):
-        return [_scrub_query_value(scrubber, item) for item in value]
-    return value
+def _scrub_user(scrubber: Scrubber, user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: scrubber.scrub_deep(value)
+        if not isinstance(value, str)
+        # The digits of an id can pass the check of a card number.
+        else scrubber.scrub_id(value)
+        if key in ("id", "username")
+        else scrubber.scrub_text(value)
+        for key, value in user.items()
+    }
+
+
+def _scrub_request(scrubber: Scrubber, request: dict[str, Any], transaction: str) -> dict[str, Any]:
+    raw_headers = request.get("headers")
+    headers = raw_headers if isinstance(raw_headers, dict) else {}
+    content_type = next(
+        (str(value) for name, value in headers.items() if str(name).lower() == "content-type"),
+        "",
+    )
+    form = content_type.strip().lower().startswith("application/x-www-form-urlencoded")
+    # Each of the two parts has its own limit, so long headers do not remove the body.
+    rules, body_rules = scrubber.for_request()
+    if isinstance(request.get("url"), str):
+        request["url"] = rules.scrub_url(request["url"], transaction)
+    for name in ("query", "headers", "env", "cookies", "body"):
+        scrubber = body_rules if name == "body" else rules
+        if name not in request:
+            continue
+        value = request[name]
+        if name == "query" and isinstance(value, str):
+            request[name] = scrubber.scrub_query_string(value)
+        elif name == "query":
+            request[name] = scrubber.scrub_query(value)
+        elif name == "body" and isinstance(value, str):
+            request[name] = scrubber.scrub_body(value, form)
+        elif name == "headers" and isinstance(value, dict):
+            request[name] = scrubber.scrub_headers(value)
+        elif name == "cookies":
+            request[name] = scrubber.scrub_cookies(value)
+        else:
+            request[name] = scrubber.scrub_input(value)
+    return request
+
+
+def _scrub_data(scrubber: Scrubber, event: Event) -> None:
+    """Scrubs the contexts, the breadcrumbs, ``extra`` and the local variables, small values first.
+
+    One large value can use the limit of the event. The small values, for example the id of an
+    order, tell most about the error.
+    """
+    parts: list[tuple[Any, Any, Callable[[Any, Any], Any]]] = []
+    if isinstance(event.get("contexts"), dict):
+        contexts = event["contexts"] = dict(event["contexts"])
+        parts += [(contexts, name, scrubber.scrub_context) for name in contexts]
+    if isinstance(event.get("extra"), dict):
+        extra = event["extra"] = dict(event["extra"])
+        rule = scrubber.for_fields(extra)
+        parts += [(extra, key, rule) for key in extra]
+    if isinstance(event.get("breadcrumbs"), list):
+        crumbs = event["breadcrumbs"] = list(event["breadcrumbs"])
+        # The last ones tell most about the error.
+        indexes = range(len(crumbs) - 1, -1, -1)
+        parts += [(crumbs, i, lambda crumb, _: _scrub_breadcrumb(scrubber, crumb)) for i in indexes]
+    exceptions = event.get("exceptions")
+    frames = [
+        frame
+        for part in (event.get("stacktrace"), *(exceptions if isinstance(exceptions, list) else ()))
+        if isinstance(part, dict) and isinstance(part.get("frames"), list)
+        for frame in part["frames"]
+        if isinstance(frame, dict) and "vars" in frame
+    ]
+    parts += [(frame, "vars", lambda value, _: scrubber.scrub_deep(value)) for frame in frames]
+    for target, key, scrub in sorted(parts, key=lambda part: _length(part[0][part[1]])):
+        value = target[key]
+        clean = scrub(_small_first(value), key)
+        if isinstance(value, dict) and isinstance(clean, dict) and value.keys() == clean.keys():
+            # The fields go back to their order.
+            clean = {name: clean[name] for name in value}
+        target[key] = clean
+
+
+def _small_first(value: Any) -> Any:
+    """Sorts the fields of a large object by their size.
+
+    A large field then does not use the limit of the small fields after it.
+    """
+    if not isinstance(value, dict) or _length(value) < _LARGE:
+        return value
+    return dict(sorted(value.items(), key=lambda item: _length(item[1])))
+
+
+def _length(value: Any) -> int:
+    """The number of characters of a value as JSON."""
+    try:
+        return len(json.dumps(value))
+    except (TypeError, ValueError, RecursionError):
+        return sys.maxsize
+
+
+def _scrub_breadcrumb(scrubber: Scrubber, crumb: Any) -> Any:
+    if not isinstance(crumb, dict):
+        return crumb
+    crumb = dict(crumb)
+    if "data" in crumb:
+        crumb["data"] = scrubber.scrub_crumb(crumb["data"])
+    if isinstance(crumb.get("message"), str):
+        crumb["message"] = scrubber.scrub_text(crumb["message"])
+    return crumb
+
+
+def _scrub_exception(scrubber: Scrubber, item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    item = dict(item)
+    if isinstance(item.get("message"), str):
+        item["message"] = scrubber.scrub_text(item["message"])
+    mechanism = item.get("mechanism")
+    if isinstance(mechanism, dict) and "data" in mechanism:
+        data = scrubber.scrub_deep(mechanism["data"])
+        item["mechanism"] = {**mechanism, "data": data}
+    if isinstance(item.get("frames"), list):
+        item["frames"] = [_scrub_frame(scrubber, frame) for frame in item["frames"]]
+    return item
+
+
+def _scrub_frame(scrubber: Scrubber, frame: Any) -> Any:
+    """Scrubs the source lines of a frame. ``_scrub_data`` scrubs its local variables."""
+    if not isinstance(frame, dict):
+        return frame
+    frame = dict(frame)
+    context = frame.get("context")
+    if isinstance(context, dict):
+        context = dict(context)
+        for side in ("pre", "post"):
+            if isinstance(context.get(side), list):
+                context[side] = [
+                    scrubber.scrub_line(line) if isinstance(line, str) else line
+                    for line in context[side]
+                ]
+        if isinstance(context.get("line"), str):
+            context["line"] = scrubber.scrub_line(context["line"])
+        frame["context"] = context
+    return frame
 
 
 def _cut_texts(source: Mapping[str, Any], limits: Mapping[str, int]) -> dict[str, Any]:
@@ -1206,7 +1253,7 @@ def _cut_event(event: Event) -> Event:
     The SDK cuts its own when it builds them. The rules of the scrubber need time for each
     character, and they run in the thread of the app.
     """
-    out = dict(event)
+    out = _with_lists(event, "exceptions", "breadcrumbs")
     message = out.get("message")
     if isinstance(message, dict):
         message = _cut_texts(message, {"formatted": MAX_MESSAGE, "template": MAX_MESSAGE})
@@ -1230,7 +1277,16 @@ def _cut_exception(item: Any) -> Any:
     return item
 
 
+def _with_lists(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
+    """Changes a tuple to a list, because the rules read only lists."""
+    return {
+        key: list(value) if key in names and isinstance(value, tuple) else value
+        for key, value in source.items()
+    }
+
+
 def _cut_frames(source: dict[str, Any]) -> dict[str, Any]:
+    source = _with_lists(source, "frames")
     if not isinstance(source.get("frames"), list):
         return source
     frames = []

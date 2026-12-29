@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from mothtrap.scrubber import split_key
+from mothtrap._scrub.keys import split
 from mothtrap.serializer import MAX_KEYS, safe_str, serialize
 
 # The mark on a captured exception object.
@@ -62,6 +62,8 @@ USER_LIMITS = {"email": 256, "username": 128, "name": 256, "ip_address": 45}
 _ADDRESSES = (ipaddress.IPv4Address, ipaddress.IPv6Address)
 
 _NO_WORD = re.compile(r"[^a-z0-9]+")
+# "IDs" is the word "id".
+_PLURAL = re.compile(r"(?<=[A-Z]{2})s(?![a-z])")
 
 
 def attributes(error: BaseException) -> dict[str, Any]:
@@ -189,7 +191,7 @@ def own_user_fields(user: Mapping[Any, Any]) -> dict[Any, Any]:
 def _words(key: str) -> str:
     plain = unicodedata.normalize("NFKD", key.replace("IPv", "Ipv"))
     letters = "".join(char for char in plain if not unicodedata.combining(char))
-    return _NO_WORD.sub("_", split_key(letters)).strip("_")
+    return _NO_WORD.sub("_", split(_PLURAL.sub("", letters))).strip("_")
 
 
 def _limited(items: Iterable[tuple[Any, Any]]) -> Iterable[tuple[Any, Any]]:

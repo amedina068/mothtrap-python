@@ -184,8 +184,8 @@ class EventFactory:
         if isinstance(params, Mapping):
             named = dict(params)
             if self._scrubber is not None:
-                for name in named:
-                    if isinstance(name, str) and self._scrubber.is_sensitive(name):
+                for name, value in params.items():
+                    if isinstance(name, str) and self._scrubber.is_secret(name, value):
                         named[name] = FILTERED
             text = interpolate(template, named) if formatted is None else formatted
             used = [named[name] for name in _PLACEHOLDER.findall(template) if name in named]

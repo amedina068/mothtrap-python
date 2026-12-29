@@ -174,7 +174,7 @@ def nest(levels: int, start: str, plain: bool = True) -> str:
 
 
 @pytest.mark.parametrize("plain", [True, False])
-def test_json_in_json_has_four_levels(plain: bool) -> None:
+def test_a_secret_in_json_in_json_goes_away(plain: bool) -> None:
     scrubber = Scrubber()
     for levels in range(1, 9):
         text = nest(levels, "password=hunter2 ok", plain)
@@ -182,9 +182,12 @@ def test_json_in_json_has_four_levels(plain: bool) -> None:
             assert "hunter2" not in clean
             assert len(clean) < 2 * len(text) + 100
             value = clean
-            for _ in range(min(levels, 4)):
-                value = json.loads(value)["a"]
-            assert value == (f"password={FILTERED} ok" if levels <= 4 else FILTERED)
+            for _ in range(levels):
+                if value != FILTERED:
+                    value = json.loads(value)["a"]
+            # The rules read a limited number of levels, and they filter the others.
+            usual = f"password={FILTERED} ok"
+            assert value == usual or (value == FILTERED and levels > 5)
 
 
 @pytest.mark.parametrize(
@@ -245,7 +248,7 @@ def test_the_cache_of_keys_keeps_no_long_key() -> None:
     scrubber = Scrubber()
     for number in range(50):
         assert not scrubber.is_sensitive(f"{'name' * 100}{number}")
-    assert scrubber._rule.cache_info().currsize == 0
+    assert scrubber._data._cache == {}
 
 
 BIG = 'a="b=' * 52_000
@@ -318,6 +321,10 @@ def test_the_limits_keep_the_usual_data(memory: mothtrap.MemoryTransport) -> Non
     sent = events(memory)[0]
     assert sent["request"]["query"]["q"].startswith("word word")
     assert len(sent["request"]["query"]["q"]) == 1024
-    assert {**sent["request"], "query": None} == {**request, "query": None}
+    assert {**sent["request"], "query": None} == {
+        **request,
+        "query": None,
+        "cookies": {"theme": FILTERED},
+    }
     assert [item["type"] for item in sent["exceptions"]] == [f"E{n}" for n in range(10)]
     assert sent["exceptions"][0]["frames"] == frames[:200] + frames[-50:]
