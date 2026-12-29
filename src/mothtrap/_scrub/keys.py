@@ -73,6 +73,7 @@ VALIDATIONS = frozenset(("errors", "rules", "messages", "validation", "failed"))
 MESSAGES = frozenset(("errors", "messages", "validation"))
 # The fields of an object "session" or "auth" that hold the secret.
 _HOLDER_FIELDS = frozenset(("value", "hash", "data", "payload", "basic", "digest"))
+_ID = frozenset(("id", "ids"))
 _HOLDERS = {
     "session": "session",
     "auth": "auth",
@@ -395,6 +396,11 @@ def is_code_or_key(key: str) -> bool:
 @_cached
 def is_code(key: str) -> bool:
     return _CODE.search(key) is not None and _last_name(key) == "code"
+
+
+def is_id(key: str) -> bool:
+    """True for the name of an id, for example "payment_intent_id" and "orderId"."""
+    return ends_with_word(key, _ID)
 
 
 def _last_name(key: str) -> str:

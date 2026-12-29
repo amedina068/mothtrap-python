@@ -150,7 +150,7 @@ def test_a_case_has_the_result_of_the_server(case: dict[str, Any]) -> None:
 
 
 def test_the_list_of_differences_has_only_cases_of_the_server() -> None:
-    assert len(CASES) == 377
+    assert len(CASES) == 383
     assert DIFFERENCES.keys() <= {case["name"] for case in CASES}
 
 
@@ -296,15 +296,61 @@ def test_the_rules_need_linear_time(part: str) -> None:
     assert any(seconds(48_000) < 24 * seconds(6_000) + 0.01 for _ in range(8))
 
 
-@pytest.mark.parametrize("part", ["a", "aA", "a\n", "a\\", "a" * 16 + ":", "/a", "\n"])
-def test_the_look_for_the_body_of_a_private_key_needs_linear_time(part: str) -> None:
-    def seconds(size: int) -> float:
-        text = "-----BEGIN PRIVATE KEY-----comment:" + part * (size // len(part)) + ":"
-        start = time.process_time()
+@pytest.mark.parametrize("start", ["", "comment:", "comment:x\n"])
+@pytest.mark.parametrize(
+    "part",
+    [
+        "a",
+        "aA",
+        "a\n",
+        "a\\",
+        "a" * 16 + ":",
+        "/a",
+        "\n",
+        "+",
+        "+a",
+        "/+",
+        "=",
+        "\\",
+        "\\n",
+        ">",
+        "' ",
+    ],
+)
+def test_the_look_for_the_body_of_a_private_key_needs_linear_time(start: str, part: str) -> None:
+    def seconds(size: int, end: str) -> float:
+        text = f"-----BEGIN RSA PRIVATE KEY-----{start}{part * (size // len(part))}{end}"
+        begin = time.process_time()
         filter_private_keys(text)
-        return time.process_time() - start
+        return time.process_time() - begin
 
-    assert any(seconds(48_000) < 24 * seconds(6_000) + 0.01 for _ in range(8))
+    for end in (":", "...x"):
+        assert any(seconds(24_000, end) < 24 * seconds(3_000, end) + 0.01 for _ in range(8))
+
+
+@pytest.mark.parametrize(
+    ("start", "part", "end"),
+    [
+        ('{"code":', "-", ""),
+        ("h://a:", "b/", "@x"),
+        ("h://a:", "b?", "@x"),
+        ("h%3a%2f%2fa:", "b%2f", "%40x"),
+        ("m:/", "/:A", "@"),
+        ("h://a@", "b:c#", "@x"),
+        ("://a", ":", "a,#&@"),
+    ],
+)
+def test_a_long_value_needs_linear_time(start: str, part: str, end: str) -> None:
+    scrubber = Scrubber()
+
+    def seconds(size: int) -> float:
+        text = start + part * (size // len(part)) + end
+        begin = time.process_time()
+        scrubber.scrub_text(text)
+        scrubber.scrub_body(text)
+        return time.process_time() - begin
+
+    assert any(seconds(24_000) < 24 * seconds(3_000) + 0.01 for _ in range(8))
 
 
 def test_a_cause_with_many_letters_needs_little_time() -> None:

@@ -71,16 +71,18 @@ _KEY_NAME = "[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
 _KEY_BEGIN = re.compile(f"-----BEGIN {_KEY_NAME}").search
 # The line after the body of a private key.
 _KEY_LINE = re.compile(f"-----(?:END {_KEY_NAME}|BEGIN )").search
+# "+" can be in the text before the body and in the body. So the rules match this text one time,
+# and no search goes back into it.
+_KEY_PREFIX = re.compile(r"""(?:[\s:;,"'`+>|*#]|\\+[nr])*""", re.ASCII).match
 # The first characters of the body of a private key with no END line. The lines of an encrypted key
 # and of a PGP key can come before the body, for example "DEK-Info: AES-256-CBC,0A1B". In code and
 # in JSON text, each line can be a string. The last two parts are a body that a limit cut after
 # some characters.
 _KEY_HEADER = "(?i:proc-type|dek-info|version|comment|hash|charset|messageid):"
 _KEY_BODY = re.compile(
-    r"""(?:[\s:;,"'`+>|*#]|\\+[nr])*(?:"""
     rf"(?:{_KEY_HEADER}(?s:.*?)(?<![A-Za-z0-9+/=]))?[A-Za-z0-9+/=]{{16,}}(?:[^A-Za-z0-9+/=:]|\Z)"
-    rf"|(?:{_KEY_HEADER}(?s:.*)(?:[\n\r]|\\+[nr]))?[A-Za-z0-9+/=]+(?:\.\.\.|\u2026)\Z"
-    r"""|(?<=[nr\s])[A-Za-z0-9+/=]{4,}(?:\\+[nr]|[\s"'])*\Z)""",
+    rf"|(?:{_KEY_HEADER}(?s:.*)(?:[\n\r]|\\[nr]))?[A-Za-z0-9+/=]+(?:\.\.\.|\u2026)\Z"
+    r"""|(?<=[nr\s])[A-Za-z0-9+/=]{4,}(?:\\+[nr]|[\s"'])*\Z""",
     re.ASCII,
 ).match
 # Each line can have other text before the key, for example the time of a log. A part of a key is a
@@ -146,7 +148,7 @@ def filter_text(text: str, parent: str, rules: Rules, is_id: bool = False) -> st
     if rules.of_user:
         # The app gives the address of a user on purpose.
         return filter_cards(text, bool(parent) and keys.is_phone_id(parent), True)
-    if has_colon:
+    if has_colon and (f"{FILTERED}@" in text or f"{FILTERED}%40" in text):
         text = _LOGIN_NAME(rf"{FILTERED}\1", text)
     return filter_all_cards(text if rules.keeps_emails else filter_emails(text))
 
@@ -254,12 +256,18 @@ def filter_private_keys(text: str) -> str:
             end = line_end
         else:
             end = line.start() if line else length
-            if _KEY_BODY(text, body, end) is None and _KEY_WORD(text, body, end) is None:
+            if not _starts_key(text, body, end) and _KEY_WORD(text, body, end) is None:
                 start = body
                 continue
         edits.replace(begin.start(), end, FILTERED)
         start = end
     return edits.finish()
+
+
+def _starts_key(text: str, start: int, end: int) -> bool:
+    """True when the text starts with the body of a private key."""
+    prefix = _KEY_PREFIX(text, start, end)
+    return _KEY_BODY(text, prefix.end() if prefix else start, end) is not None
 
 
 def host_length(url: str) -> int:

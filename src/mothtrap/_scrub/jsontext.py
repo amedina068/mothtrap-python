@@ -31,13 +31,14 @@ _MAX_DEPTH = 512
 _MAX_LEVELS = 128
 
 _START = re.compile(r"\s*", re.ASCII).match
+_ESCAPED_START = re.compile(r"[{\[][\s{\[]*\\", re.ASCII).match
 _JSON_MARKS = Chars("\"'{}[]")
 _BLOCK_MARKS = Chars('"{}[]')
 _STRING_MARKS = Chars('\\"')
 _LINE_STOPS = Chars("[],}\n\r\"'`\\")
 _WORD_STOPS = Chars("[],}\n\r\"'`\\ \t\f")
 _BRACKETS = re.compile(r"[\[{]").findall
-_STATUS = re.compile("-*(?=[^0-9]*[0-9]).{1,3}", re.DOTALL).fullmatch
+_STATUS = re.compile("-*(?=[^0-9]{0,2}[0-9]).{1,3}", re.DOTALL).fullmatch
 _ESCAPE = re.compile(r'\\(?:u0022|[\\"/nrt])')
 _ESCAPES = {
     r"\\": "\\",
@@ -143,6 +144,15 @@ def json_end(source: Source) -> int:
     return source.length
 
 
+def is_escaped(text: str) -> bool:
+    """True for JSON text whose quotes have backslashes, for example {\\"session\\":\\"x\\"}.
+
+    A tool that writes a JSON string with no quotes around it makes such a text. filter_keys()
+    cannot read it.
+    """
+    return _ESCAPED_START(text) is not None
+
+
 def filter_keys(text: str, parent: str, is_body: bool, depth: int, rules: Rules) -> str:
     """Applies the key rules to JSON text.
 
@@ -214,12 +224,13 @@ def filter_keys(text: str, parent: str, is_body: bool, depth: int, rules: Rules)
         if secret is RANDOM:
             item: Any = None
             if first == '"':
-                item = source.part(start, _string_end(source, start))[1:-1]
+                # Many libraries write "/" as "\/".
+                item = source.part(start, _string_end(source, start))[1:-1].replace("\\/", "/")
             elif first in ("{", "["):
                 item = decode(source.part(start, value_end(source, start)))[1]
             if source.is_over():
                 break
-            secret = YES if facts.is_random(item) else NO
+            secret = YES if facts.is_random_field(key, item) else NO
         if secret is UNCLEAR:
             has_state = False
             if keys.is_code(key):

@@ -16,7 +16,7 @@ _WORD = re.compile(r"""[^\s"'`<>]+""")
 # A ":" that is not before the port of http://host:8080/path@2, and not in "://".
 _COLON = r""":(?![0-9]{1,5}\\*[/,;)\]}]|\\*/\\*/)"""
 _LINK = re.compile(r"(?<!/)/\\*/(?=[^/?#:\[]*" + _COLON + ".)").search
-_NAME_AND_PASSWORD = re.compile(r"/\\*/([^/?#]*:[^/?#]*)\Z|:\\*/\\*/([^/?#]+)\Z").search
+_NAME_AND_PASSWORD = re.compile(r"/\\*/([^/?#:]*:[^/?#]*)\Z|:\\*/\\*/([^/?#]+)\Z").search
 # The rest of a password that has an "@".
 _REST = re.compile(rf"[^/?#@]*@|[^/?#:\[@]*{_COLON}[^@]*@").match
 # The name in name:password@host with no "//". A Windows path is not a password.

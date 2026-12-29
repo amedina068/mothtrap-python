@@ -9,6 +9,7 @@ import json
 from typing import Any
 from urllib.parse import quote
 
+import jsonschema
 import pytest
 
 import mothtrap
@@ -17,7 +18,7 @@ from mothtrap._scrub.source import Budget
 from mothtrap.scrubber import FILTERED, Scrubber
 from mothtrap.serializer import TRUNCATED
 
-from .conftest import events
+from .conftest import events, schema
 
 SECRET = "Zq7Rk2Lm9Xp4Vt8Bn3Hs6Wd1Fg5Jc0"
 GITHUB = f"ghp_{SECRET}a1B2c3"
@@ -268,6 +269,201 @@ def test_an_event_has_one_limit_for_its_texts(memory: mothtrap.MemoryTransport) 
 
     # The next event has its own limit.
     assert send(memory, {"extra": {"a": "text"}})["extra"] == {"a": "text"}
+
+
+def test_an_event_over_the_limit_keeps_its_form(
+    memory: mothtrap.MemoryTransport,
+) -> None:
+    data = {"row": {"id": "a", "tags": ["b"]}, "name": "c", "rows": HOSTILE}
+    crumb = {"timestamp": "2026-12-28T10:00:00.000000Z", "message": "open", "data": data}
+    frame = {"file": "a.py", "line": 1, "in_app": True, "vars": data}
+    event = send(
+        memory,
+        {
+            "timestamp": "2026-12-28T10:00:00.000000Z",
+            "level": "error",
+            "platform": "python",
+            "message": {"formatted": "The payment failed", "params": [HOSTILE, {"a": "b"}, ["c"]]},
+            "exceptions": [
+                {"type": "E", "frames": [frame] * 3, "mechanism": {"type": "a", "data": data}}
+            ],
+            "contexts": {f"context{index}": data for index in range(5)},
+            "breadcrumbs": [crumb] * 5,
+            "user": {"id": "7", "data": data},
+            "tags": {"region": "mx"},
+            "extra": {f"value{index}": data for index in range(5)},
+        },
+    )
+    assert json.dumps(event).count(TRUNCATED) > 50
+    assert set(event["message"]) == {"formatted", "params"}
+    for value in (
+        *(event["contexts"][f"context{index}"] for index in range(5)),
+        *(item["data"] for item in event["breadcrumbs"]),
+        *(item["vars"] for item in event["exceptions"][0]["frames"]),
+        event["exceptions"][0]["mechanism"]["data"],
+        event["user"]["data"],
+    ):
+        assert value.keys() == data.keys()
+    assert event["extra"].keys() == {f"value{index}" for index in range(5)}
+    item = {"type": "event", "id": "01234567-89ab-4cde-8f01-23456789abcd", "data": event}
+    sdk = {"name": "mothtrap.python", "version": "1"}
+    batch = {"sent_at": "2026-12-28T10:00:00.000000Z", "sdk": sdk, "items": [item]}
+    rules = schema()
+    if rules is not None:
+        jsonschema.validate(batch, rules)
+
+
+def test_a_large_value_does_not_remove_the_small_ones(memory: mothtrap.MemoryTransport) -> None:
+    rows = [{f"line{index}": "item name " * 30 for index in range(20)} for _ in range(100)]
+    small = {"order_id": 42, "customer": {"id": "c-17", "plan": "pro"}}
+    order = {"id": 42, "state": "paid"}
+    time = "2026-12-28T10:00:00.000000Z"
+    crumbs = [{"timestamp": time, "message": "open", "data": {"page": "/cart"}}] * 5
+    event = send(
+        memory,
+        {"extra": {"rows": rows, **small}, "contexts": {"order": order}, "breadcrumbs": crumbs},
+    )
+    assert TRUNCATED in json.dumps(event["extra"]["rows"])
+    assert list(event["extra"]) == ["rows", *small]
+    assert event["extra"].items() >= small.items()
+    assert event["contexts"]["order"] == order
+    assert event["breadcrumbs"] == crumbs
+
+    # The local variables of a frame do not remove the small values.
+    frame = {"file": "a.py", "line": 1, "in_app": True}
+    frames = [{**frame, "vars": {"rows": rows}}, {**frame, "vars": {"id": "a-1"}}]
+    event = send(
+        memory,
+        {"exceptions": [{"type": "E", "frames": frames}], "extra": small, "breadcrumbs": crumbs},
+    )
+    found = event["exceptions"][0]["frames"]
+    assert TRUNCATED in json.dumps(found[0]["vars"])
+    assert found[1]["vars"] == {"id": "a-1"}
+    assert event["extra"] == small
+    assert event["breadcrumbs"] == crumbs
+
+    # The same applies to the fields of one context.
+    fields = {"rows": rows, "state": "paid", "customer": {"id": "c-17"}}
+    for place in ("contexts", "extra"):
+        value = send(memory, {place: {"app": fields}})[place]["app"]
+        assert list(value) == list(fields)
+        assert TRUNCATED in json.dumps(value["rows"])
+        assert (value["state"], value["customer"]) == ("paid", {"id": "c-17"})
+
+    # A large context does not remove the small values of "extra".
+    event = send(memory, {"extra": small, "contexts": {"cart": {"rows": rows}, "order": order}})
+    assert TRUNCATED in json.dumps(event["contexts"]["cart"])
+    assert event["extra"] == small
+    assert event["contexts"]["order"] == order
+
+
+def test_a_tuple_in_an_event_has_its_secrets_filtered(memory: mothtrap.MemoryTransport) -> None:
+    frame = {"file": "a.py", "line": 1, "in_app": True, "vars": {"token": SECRET}}
+    event = send(
+        memory,
+        {
+            "exceptions": ({"type": "E", "message": f"token={SECRET}", "frames": (frame,)},),
+            "stacktrace": {"frames": (frame,)},
+            "breadcrumbs": ({"message": f"token={SECRET}"},),
+        },
+    )
+    assert SECRET not in json.dumps(event)
+    assert event["exceptions"][0]["frames"][0]["vars"] == {"token": FILTERED}
+
+
+@pytest.mark.parametrize("size", [195, 250, 1100, 3000])
+def test_the_end_of_a_long_key_tells_about_a_secret(
+    memory: mothtrap.MemoryTransport, size: int
+) -> None:
+    key = "a" * size + "_password"
+    data = {key: SECRET, "row": {key: [SECRET]}, "plan": "pro"}
+    event = send(
+        memory,
+        {
+            "extra": data,
+            "contexts": {"app": data},
+            "request": {"url": "https://a.test/", "body": data},
+        },
+    )
+    assert SECRET not in json.dumps(event)
+    for value in (event["extra"], event["contexts"]["app"], event["request"]["body"]):
+        assert list(value) == [key[:197] + "...", "row", "plan"]
+        assert value["plan"] == "pro"
+    # A long key with no word for a secret keeps its value.
+    event = send(memory, {"extra": {"a" * 300: "blue"}})
+    assert event["extra"] == {"a" * 197 + "...": "blue"}
+
+
+# The key rules find a random value under "code" and "key", and in the object of a session.
+WORD = "zq9XkT2mVbR7pLs4Wd8N"
+RANDOM = [
+    WORD,
+    *("4/0AX4XfWhzq9XkT2mVbR7", f"1//0g{WORD}", f"M.C507_BAY.2.U.-{WORD}"),
+    *(f"0.AXoA{WORD}.AgABAAEAAAD", f"12|{WORD}", f"123456789:AA{WORD}"),
+    *("base64:zq9X/kT2mVb+R7pLs4Wd8Nq1Zx3CzQ7Wm2Tk9Rb4Vx8=", "zq9X/kT2mVb+R7pLs4Wd8Nq1Zx3C"),
+    "qL9+/x7Zk3P/a8Vd1Tm2Yw==",
+]
+USUAL = [
+    *("E1234", "23000", "hunter2", "users.email_unique", "products:123:price", "1.14.0-beta.2"),
+    *("uploads/aB3dE5fG7hJ9kL2mN4.jpg", r"App\Http\Controllers\OrderV2Controller", "es_MX"),
+    *("7c9e6679-7425-40de-944b-e07fc1f90ae7", "orders:7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+    *("2026-12-28T10:00:00Z", "2026-12-28T10:00:00.123456+00:00", "invoices/2026/Q4/final.pdf"),
+]
+
+
+@pytest.mark.parametrize("value", RANDOM + USUAL)
+def test_a_random_value_is_a_secret_under_some_names(value: str) -> None:
+    clean = value if value in USUAL else FILTERED
+    scrubber = Scrubber()
+    for key in ("code", "key"):
+        assert scrubber.scrub_text(f"failed {key}={value} now") == f"failed {key}={clean} now"
+        assert scrubber.scrub_text(f"failed {key}='{value}' now") == f"failed {key}='{clean}' now"
+        assert scrubber.scrub_tags({key: value}) == {key: clean}
+    for data, expected in (
+        ({"code": value, "a": [{"key": value}]}, {"code": clean, "a": [{"key": clean}]}),
+        ({"auth": {"header": value}}, {"auth": {"header": clean}}),
+        ({"session": {"login_web_59ba36": value}}, {"session": {"login_web_59ba36": clean}}),
+        ({"session": {"a": {"b": value}}}, {"session": {"a": {"b": clean}}}),
+    ):
+        assert scrubber.scrub_deep(data) == expected
+        assert scrubber.scrub_input(data).get("auth") == expected.get("auth")
+        assert scrubber.scrub_contexts(data) == expected
+        text = json.dumps(data)
+        assert json.loads(scrubber.scrub_text(text)) == expected
+        assert json.loads(scrubber.scrub_text(text.replace("/", "\\/"))) == expected
+    items = scrubber.scrub_deep({"session": {"a": [value]}})
+    assert items == {"session": {"a": [value] if value in USUAL else FILTERED}}
+
+
+def test_a_json_text_with_no_escapes_in_a_value_has_its_keys_filtered() -> None:
+    scrubber = Scrubber()
+    for start in ("", "sent "):
+        text = start + r"{\"password\":\"{\"user\":\"x\",\"token\": \"hunter2"
+        assert "hunter2" not in scrubber.scrub_text(text)
+        text = start + r"{\"password\":\"{\"password\":\"hunter2"
+        clean = start + r"{\"password\":\"[Filtered]\"password\":\"[Filtered]"
+        assert scrubber.scrub_text(text) == clean
+
+
+def test_the_usual_fields_of_a_session_stay() -> None:
+    session = {
+        "user": "x",
+        "last_page": "/cart/12",
+        "started_at": "2026-12-28T10:00:00Z",
+        "payment_intent_id": "pi_3MtwBwLkdIwHu7ix28a3tqPa",
+        "orderId": WORD,
+        "id": None,
+        "cart": [{"payment_intent_id": "pi_3MtwBwLkdIwHu7ix28a3tqPa", "count": 1}],
+    }
+    data = {"session": session, "auth": {"guard": "web", "id": 7}}
+    scrubber = Scrubber()
+    assert scrubber.scrub_deep(data) == data
+    assert scrubber.scrub_contexts(data) == data
+    assert json.loads(scrubber.scrub_text(json.dumps(data))) == data
+    ids = {"session_id": WORD, "id": WORD, "sid": WORD}
+    assert scrubber.scrub_deep({"session": ids}) == {"session": dict.fromkeys(ids, FILTERED)}
+    allowed = {"session": {"public_mark": WORD}}
+    assert Scrubber(allow=["public_mark"]).scrub_deep(allowed) == allowed
 
 
 def test_the_time_is_a_second_limit(

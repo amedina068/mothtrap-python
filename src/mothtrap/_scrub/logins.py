@@ -64,7 +64,6 @@ _CLOSES = {"<": ">", ">": "<", "[": "]", "{": "}"}
 
 _STOPS = re.compile("[^<>@:/?#\"'` \t\n\f\r&]*").match
 _ENCODED_STOPS = re.compile("[^<>@:/?#\"'` \t\n\f\r&%]*").match
-_NO_MARKS = str.maketrans("", "", "/?#\"'`")
 _PORT = re.compile(r"[0-9\[\]:\\]*").fullmatch
 _BACKSLASHES = re.compile(r"\\*").match
 _STRING_END = re.compile(r"""["'`](?=[,;)\]}>\\]|\Z)|<(?=/)""").search
@@ -152,9 +151,12 @@ def _read_login(text: str, start: int, encoded: bool) -> _Login:
     at: int | None = None
     password = start
     has_address = False
-    # The text after the last "@" or after a ":".
+    # The start of the text that _is_host_piece() did not read. It is after the last "@", after a
+    # ":" or after the last mark.
     piece = start
     after_colon = False
+    # The text before the last mark is a part of a password.
+    is_open = False
     index = start
     length = len(text)
     stops = _ENCODED_STOPS if encoded else _STOPS
@@ -172,7 +174,7 @@ def _read_login(text: str, start: int, encoded: bool) -> _Login:
         if char == "@":
             at = index
             piece = following
-            after_colon = False
+            after_colon = is_open = False
         elif char == ":":
             if _starts_url(text, following, encoded):
                 break
@@ -182,25 +184,32 @@ def _read_login(text: str, start: int, encoded: bool) -> _Login:
                 has_address = at is not None
                 piece = following
                 after_colon = True
+                is_open = False
             elif at is not None:
                 piece = following
                 after_colon = True
-        elif char in "/?#\"'`" and (
-            (at is None and colon is None)
-            or _is_host_piece(text[piece:index], after_colon, encoded)
-        ):
-            break
+                is_open = False
+        elif char in "/?#\"'`":
+            if (at is None and colon is None) or _is_host_piece(
+                text[piece:index], after_colon, is_open, encoded
+            ):
+                break
+            piece = following
+            is_open = True
         index = following
     return _Login(colon, password, at, has_address, min(index, length))
 
 
-def _is_host_piece(piece: str, after_colon: bool, encoded: bool) -> bool:
-    """True when the text is a host or a port, and not a part of a password."""
-    if not after_colon and piece.lower() == "localhost":
+def _is_host_piece(piece: str, after_colon: bool, is_open: bool, encoded: bool) -> bool:
+    """True when the text is a host or a port, and not a part of a password.
+
+    ``is_open`` tells that a part of the password is before this text. Then it cannot be a port.
+    """
+    if after_colon:
+        return not is_open and _PORT(_decoded(piece) if encoded else piece) is not None
+    if not is_open and piece.lower() == "localhost":
         return True
-    # The marks before the last one are not a part of a port or of a host.
-    read = (_decoded(piece) if encoded else piece).translate(_NO_MARKS)
-    return _PORT(read) is not None if after_colon else "." in read
+    return "." in (_decoded(piece) if encoded else piece)
 
 
 def _character(text: str, index: int, encoded: bool) -> tuple[str, int]:

@@ -1,7 +1,8 @@
 """Removes secrets before the event leaves the app.
 
-The rules are the default rules of the Mothtrap server, and tests/filter-cases.json has the
-cases of the server. The rules of version 0.5.0 that find more also stay.
+The rules have the default rules of the Mothtrap server, and tests/filter-cases.json has the
+cases of the server. The rules of version 0.5.0 that find more also stay, so the SDK also
+filters some values that the server keeps.
 
 The rules look for credentials: passwords, tokens, keys, cookies, the logins of a URL, private
 keys and card numbers. The secret becomes [Filtered], and the text around it stays. An email
@@ -101,7 +102,7 @@ class Scrubber:
         """
         found = self._data.rule(key, "")
         if found is RANDOM:
-            return facts.is_random(value)
+            return facts.is_random_field(key, value)
         if found is UNCLEAR:
             return facts.of(key).holds_secret(value)
         return self.is_sensitive(key)
@@ -134,8 +135,20 @@ class Scrubber:
         return {key: self._data.entry(str(key), value) for key, value in tags.items()}
 
     @_safe
+    def scrub_context(self, value: Any, name: str) -> Any:
+        return self._data.context(name, value)
+
     def scrub_contexts(self, contexts: Mapping[Any, Any]) -> dict[Any, Any]:
-        return {name: self._data.context(str(name), value) for name, value in contexts.items()}
+        return {name: self.scrub_context(value, name) for name, value in contexts.items()}
+
+    def for_fields(self, values: Mapping[Any, Any]) -> Callable[[Any, Any], Any]:
+        """The rules for each value of an object and its key. The client can choose the order."""
+        read = self._data.reader(values)
+
+        def scrub(_: Scrubber, value: Any, key: Any) -> Any:
+            return read(key, value)
+
+        return functools.partial(_safe(scrub), self)
 
     @_safe
     def scrub_headers(self, headers: Mapping[Any, Any]) -> dict[Any, Any]:

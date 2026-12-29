@@ -92,6 +92,10 @@ _RANDOM = re.compile(
     r"(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=[^0-9]*[0-9])[A-Za-z0-9_\-]{16,}", re.ASCII
 ).fullmatch
 
+_CREDENTIAL = re.compile(r"[A-Za-z0-9._~+/=|:\-]{16,}", re.ASCII).fullmatch
+# "uploads/aB3dE5fG7hJ9kL2mN4.jpg" is the name of a file.
+_FILE = re.compile(r"\.(?=[0-9]*[a-z])[a-z0-9]{1,5}\Z").search
+
 
 class Facts:
     __slots__ = (
@@ -216,7 +220,8 @@ def is_token_like(part: str) -> bool:
 def is_random(value: Any) -> bool:
     """True for a text such as "Zq7Rk2Lm9Xp4Vt8B": one word that is not the name of a class.
 
-    A hash with 32 or more characters is also random. In a list and in a dict, each item counts.
+    The word can have the marks of a credential, for example "4/0AX4XfWhzq9XkT2mVbR7". A hash with
+    32 or more characters is also random. In a list and in a dict, each item counts.
     """
     if isinstance(value, dict):
         return any(is_random(item) for item in value.values())
@@ -224,7 +229,26 @@ def is_random(value: Any) -> bool:
         return any(is_random(item) for item in value)
     if not isinstance(value, str):
         return False
-    return is_token_like(value) or (_RANDOM(value) is not None and _is_long_token(value))
+    if is_token_like(value) or (_RANDOM(value) is not None and _is_long_token(value)):
+        return True
+    if _CREDENTIAL(value) is None or _UUID(value) or _FILE(value):
+        return False
+    if value.endswith("="):
+        # Only Base64 ends with "=". There, "+" and "/" are characters of the word.
+        value = value.replace("+", "").replace("/", "")
+    return any(_RANDOM(part) and _is_long_token(part) for part in _LONG_PARTS(value))
+
+
+def is_random_field(key: str, value: Any) -> bool:
+    """Tells if the value of a key with the rule RANDOM is a secret.
+
+    In the object of a session, the rules read each field, so only a text or a list of texts
+    counts there.
+    """
+    if not keys.is_code_or_key(key):
+        items = value if isinstance(value, list) else [value]
+        value = [item for item in items if isinstance(item, str)]
+    return is_random(value)
 
 
 def is_secret_part(name: str, before: str, value: str, rule: Secret) -> bool:

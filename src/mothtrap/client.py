@@ -67,6 +67,8 @@ from mothtrap.stacktrace import limit_frames
 from mothtrap.transport import BackgroundWorker, HttpTransport, SendState, Transport
 
 MAX_EVENT_BYTES = 1024 * 1024
+# An object with this number of characters as JSON can use much of the limit of the scrubber.
+_LARGE = 10_000
 MAX_MESSAGE = 8192
 # The longest search in a chain of exceptions.
 MAX_CAUSES = 50
@@ -977,11 +979,8 @@ class Client:
         tags = event.get("tags")
         if isinstance(tags, dict):
             event["tags"] = scrubber.scrub_tags(tags)
-        if "extra" in event:
-            event["extra"] = scrubber.scrub_deep(event["extra"])
+        _scrub_data(scrubber, event)
         contexts = event.get("contexts")
-        if isinstance(contexts, dict):
-            contexts = event["contexts"] = scrubber.scrub_contexts(contexts)
         if isinstance(contexts, dict) and isinstance(contexts.get("exception"), dict):
             # A login code can be in the field "code" of an exception.
             contexts["exception"] = {
@@ -990,11 +989,6 @@ class Client:
                 else value
                 for key, value in contexts["exception"].items()
             }
-        crumbs = event.get("breadcrumbs")
-        if isinstance(crumbs, list):
-            # The last ones tell most about the error.
-            clean = [_scrub_breadcrumb(scrubber, crumb) for crumb in reversed(crumbs)]
-            event["breadcrumbs"] = clean[::-1]
         request = event.get("request")
         if isinstance(request, dict):
             # A client writes this data, so it has its own limit.
@@ -1144,6 +1138,61 @@ def _scrub_request(scrubber: Scrubber, request: dict[str, Any], transaction: str
     return request
 
 
+def _scrub_data(scrubber: Scrubber, event: Event) -> None:
+    """Scrubs the contexts, the breadcrumbs, ``extra`` and the local variables, small values first.
+
+    One large value can use the limit of the event. The small values, for example the id of an
+    order, tell most about the error.
+    """
+    parts: list[tuple[Any, Any, Callable[[Any, Any], Any]]] = []
+    if isinstance(event.get("contexts"), dict):
+        contexts = event["contexts"] = dict(event["contexts"])
+        parts += [(contexts, name, scrubber.scrub_context) for name in contexts]
+    if isinstance(event.get("extra"), dict):
+        extra = event["extra"] = dict(event["extra"])
+        rule = scrubber.for_fields(extra)
+        parts += [(extra, key, rule) for key in extra]
+    if isinstance(event.get("breadcrumbs"), list):
+        crumbs = event["breadcrumbs"] = list(event["breadcrumbs"])
+        # The last ones tell most about the error.
+        indexes = range(len(crumbs) - 1, -1, -1)
+        parts += [(crumbs, i, lambda crumb, _: _scrub_breadcrumb(scrubber, crumb)) for i in indexes]
+    exceptions = event.get("exceptions")
+    frames = [
+        frame
+        for part in (event.get("stacktrace"), *(exceptions if isinstance(exceptions, list) else ()))
+        if isinstance(part, dict) and isinstance(part.get("frames"), list)
+        for frame in part["frames"]
+        if isinstance(frame, dict) and "vars" in frame
+    ]
+    parts += [(frame, "vars", lambda value, _: scrubber.scrub_deep(value)) for frame in frames]
+    for target, key, scrub in sorted(parts, key=lambda part: _length(part[0][part[1]])):
+        value = target[key]
+        clean = scrub(_small_first(value), key)
+        if isinstance(value, dict) and isinstance(clean, dict) and value.keys() == clean.keys():
+            # The fields go back to their order.
+            clean = {name: clean[name] for name in value}
+        target[key] = clean
+
+
+def _small_first(value: Any) -> Any:
+    """Sorts the fields of a large object by their size.
+
+    A large field then does not use the limit of the small fields after it.
+    """
+    if not isinstance(value, dict) or _length(value) < _LARGE:
+        return value
+    return dict(sorted(value.items(), key=lambda item: _length(item[1])))
+
+
+def _length(value: Any) -> int:
+    """The number of characters of a value as JSON."""
+    try:
+        return len(json.dumps(value))
+    except (TypeError, ValueError, RecursionError):
+        return sys.maxsize
+
+
 def _scrub_breadcrumb(scrubber: Scrubber, crumb: Any) -> Any:
     if not isinstance(crumb, dict):
         return crumb
@@ -1171,11 +1220,10 @@ def _scrub_exception(scrubber: Scrubber, item: Any) -> Any:
 
 
 def _scrub_frame(scrubber: Scrubber, frame: Any) -> Any:
+    """Scrubs the source lines of a frame. ``_scrub_data`` scrubs its local variables."""
     if not isinstance(frame, dict):
         return frame
     frame = dict(frame)
-    if "vars" in frame:
-        frame["vars"] = scrubber.scrub_deep(frame["vars"])
     context = frame.get("context")
     if isinstance(context, dict):
         context = dict(context)
@@ -1205,7 +1253,7 @@ def _cut_event(event: Event) -> Event:
     The SDK cuts its own when it builds them. The rules of the scrubber need time for each
     character, and they run in the thread of the app.
     """
-    out = dict(event)
+    out = _with_lists(event, "exceptions", "breadcrumbs")
     message = out.get("message")
     if isinstance(message, dict):
         message = _cut_texts(message, {"formatted": MAX_MESSAGE, "template": MAX_MESSAGE})
@@ -1229,7 +1277,16 @@ def _cut_exception(item: Any) -> Any:
     return item
 
 
+def _with_lists(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
+    """Changes a tuple to a list, because the rules read only lists."""
+    return {
+        key: list(value) if key in names and isinstance(value, tuple) else value
+        for key, value in source.items()
+    }
+
+
 def _cut_frames(source: dict[str, Any]) -> dict[str, Any]:
+    source = _with_lists(source, "frames")
     if not isinstance(source.get("frames"), list):
         return source
     frames = []

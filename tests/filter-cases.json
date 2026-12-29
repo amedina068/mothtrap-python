@@ -396,5 +396,11 @@
   {"name": "a secret after a name with a path and a space", "place": "message", "input": "bad setting config/passphrase: hunter2", "expected": "bad setting config/passphrase: [Filtered]"},
   {"name": "a secret after a name with @ and a space", "place": "message", "input": "bad setting @refreshToken: notareal0token123", "expected": "bad setting @refreshToken: [Filtered]"},
   {"name": "the port of a host stays", "place": "message", "input": "GET http://my-secret:8200/v1 failed", "expected": "GET http://my-secret:8200/v1 failed"},
-  {"name": "the port of a host stays", "place": "message", "input": "cannot connect to ana@my-secret:8200/v1", "expected": "cannot connect to ana@my-secret:8200/v1"}
+  {"name": "the port of a host stays", "place": "message", "input": "cannot connect to ana@my-secret:8200/v1", "expected": "cannot connect to ana@my-secret:8200/v1"},
+  {"name": "a secret in JSON text with escaped quotes", "place": "message", "input": "{\\\"session\\\":\\\"zq9XkT2mVbR7pLs4Wd8N\\\"}", "expected": "{\\\"session\\\":\\\"[Filtered]\\\"}"},
+  {"name": "a secret in JSON text with escaped quotes", "place": "message", "input": "{\\\"auth\\\":\\\"zq9XkT2mVbR7pLs4Wd8N\\\"}", "expected": "{\\\"auth\\\":\\\"[Filtered]\\\"}"},
+  {"name": "a secret in JSON text with escaped quotes", "place": "message", "input": "{\\\"clave\\\":\\\"zq9XkT2mVbR7pLs4Wd8N\\\"}", "expected": "{\\\"clave\\\":\\\"[Filtered]\\\"}"},
+  {"name": "a secret in JSON text with escaped quotes", "place": "message", "input": "[{\\\"session\\\":\\\"zq9XkT2mVbR7pLs4Wd8N\\\"}]", "expected": "[{\\\"session\\\":\\\"[Filtered]\\\"}]"},
+  {"name": "JSON text with escaped quotes and no secret stays", "place": "message", "input": "{\\\"page\\\":\\\"/cart/12\\\",\\\"step\\\":2}", "expected": "{\\\"page\\\":\\\"/cart/12\\\",\\\"step\\\":2}"},
+  {"name": "the fields of a session in JSON in JSON stay", "place": "message", "input": "{\"a\":\"{\\\"session\\\":{\\\"theme\\\":\\\"dark\\\"}}\"}", "expected": "{\"a\":\"{\\\"session\\\":{\\\"theme\\\":\\\"dark\\\"}}\"}"}
 ]

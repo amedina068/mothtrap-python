@@ -139,7 +139,7 @@ def filter_fields(text: str, parent: str, depth: int, rules: Rules) -> str:
     JSON text also gets the rules of jsontext.filter_keys(), which know the parent of a key.
     ``depth`` is the number of JSON strings around the text.
     """
-    if rules.is_source or not jsontext.is_json(text):
+    if rules.is_source or jsontext.is_escaped(text) or not jsontext.is_json(text):
         return _Scan(text, rules).run()
     scan = _Scan(jsontext.filter_keys(text, parent, False, depth, rules), rules)
     scan.json_end = jsontext.json_end(scan.source)
@@ -469,7 +469,7 @@ class _Scan:
                 sign == "=>" and self._is_field_rule(start, end)
             ):
                 return None
-            return self._replace(start, end)
+            return self._replace(start, self._nested_end(start, end, quote))
         if sign in (":", "=>"):
             if key.secret is COMMON:
                 return None
@@ -491,6 +491,19 @@ class _Scan:
         ):
             return None
         return self._assigned(key, at + line)
+
+    def _nested_end(self, start: int, end: int, quote: str) -> int:
+        """The end of a value, before a key that is in the value.
+
+        In "password": "{"token": "x"}", the value has JSON text with no escapes. Its first
+        quotes are the quotes of a key, so the scan must read this key.
+        """
+        source = self.source
+        after = source.skip_space(end + len(quote))
+        if source.at(after) != ":" or "{" not in (value := source.part(start, end)):
+            return end
+        key = value.rfind(quote)
+        return end if key < 1 else start + key
 
     def _is_field_rule(self, start: int, end: int) -> bool:
         """True for 'password' => 'required|min:8' in the source lines of a frame."""

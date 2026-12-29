@@ -147,6 +147,8 @@ class Rules:
             found = YES
         else:
             found = keys.rule(key, parent, self.is_input)
+            if found is NO and self._in_session and not keys.is_id(key):
+                found = RANDOM
         if (
             found is NO
             or (found is UNCLEAR and self._in_answer and keys.is_code(key))
@@ -166,7 +168,7 @@ class Rules:
     def is_secret_pair(self, key: str, value: str) -> bool:
         found = self.rule(key, "")
         if found is RANDOM:
-            return facts.is_random(value)
+            return facts.is_random_field(key, value)
         return facts.of(key).is_secret_text(value) if found is UNCLEAR else found is not NO
 
     def has_app_word(self, key: str) -> bool:
@@ -188,21 +190,34 @@ class Rules:
         """
         if isinstance(value, str):
             return self.text(value, parent)
-        if value and isinstance(value, (list, dict)) and self._is_over(0):
-            return TRUNCATED
         if isinstance(value, list):
-            return [self.deep(item, parent) for item in value]
+            return [
+                TRUNCATED
+                if item and isinstance(item, (list, dict)) and self._is_over(0)
+                else self.deep(item, parent)
+                for item in value
+            ]
         return self._fields(value, parent) if isinstance(value, dict) else value
 
     def _fields(self, values: dict[Any, Any], parent: str) -> dict[Any, Any]:
+        """The fields of an object. After the limit, it is still an object with its keys."""
+        read = self.reader(values, parent)
+        return {key: read(key, value) for key, value in values.items()}
+
+    def reader(self, values: Mapping[Any, Any], parent: str = "") -> Callable[[Any, Any], Any]:
+        """The rules for each key of an object and its value."""
         is_oauth = not self.is_input and any(name in values for name in _OAUTH_NAMES)
         has_state = jsontext.STATE in values
-        return {
-            key: (self.of_input() if is_oauth and keys.is_code(str(key)) else self).entry(
-                str(key), value, parent, has_state
-            )
-            for key, value in values.items()
-        }
+
+        def read(key: Any, value: Any) -> Any:
+            if type(key) is CutText and not key.is_full:
+                # The rules cannot read the end of the name.
+                return value if _is_plain(value) else FILTERED
+            name = full_name(key)
+            rules = self.of_input() if is_oauth and keys.is_code(name) else self
+            return rules.entry(name, value, parent, has_state)
+
+        return read
 
     def entry(self, key: str, value: Any, parent: str = "", has_state: bool = False) -> Any:
         """The value of a key after the rules.
@@ -212,13 +227,7 @@ class Rules:
         # The rule for the key of a number is fast, so a number does not need the limit.
         if self._is_over(len(key)) and not isinstance(value, (int, float)):
             return value if _is_plain(value) else TRUNCATED
-        found = self.rule(key, parent)
-        if found is UNCLEAR:
-            found = YES if facts.of(key, parent, has_state).holds_secret(value) else NO
-        elif found is RANDOM:
-            found = YES if facts.is_random(value) else NO
-        is_object = isinstance(value, dict)
-        if found is not NO and (found is not NOT_OBJECT or not is_object):
+        if self._hides(key, value, parent, has_state):
             return value if _is_plain(value) and not self.has_app_word(key) else FILTERED
         if not isinstance(value, dict) and _has_clear_secret(value) and keys.is_hinted(key):
             value = _filter_clear_secrets(value)
@@ -233,15 +242,23 @@ class Rules:
             return self.text(value, name)
         return self.under(name).deep(value, name)
 
-    def context(self, name: str, value: Any) -> Any:
+    def _hides(self, key: str, value: Any, parent: str = "", has_state: bool = False) -> bool:
+        """True when the key tells that the full value is a secret."""
+        found = self.rule(key, parent)
+        if found is UNCLEAR:
+            return facts.of(key, parent, has_state).holds_secret(value)
+        if found is RANDOM:
+            return facts.is_random_field(key, value)
+        return found is not NO and (found is not NOT_OBJECT or not isinstance(value, dict))
+
+    def context(self, key: Any, value: Any) -> Any:
         """The fields of a context after the rules. A context is always an object."""
+        name = full_name(key)
         if not isinstance(value, dict):
             return self.entry(name, value)
-        if self.entry(name, value) != FILTERED:
-            clean = self.under(name).deep(value, name)
-            if self.rule(name, "") is not RANDOM or not isinstance(clean, dict):
-                return clean
-            return {key: FILTERED if facts.is_random(item) else item for key, item in clean.items()}
+        self._is_over(len(name))
+        if not self._hides(name, value):
+            return self.under(name).deep(value, name)
         is_kept = self.has_app_word(name)
         return {
             key: item if _is_plain(item) and not is_kept else FILTERED
@@ -571,6 +588,11 @@ class Rules:
                 return text[:at] + FILTERED + text[min(stops, default=len(text)) :]
             start = end + 1
         return text
+
+
+def full_name(key: Any) -> str:
+    """The name of a key from before its cut. Its end can tell that the value is a secret."""
+    return key.source if type(key) is CutText else str(key)
 
 
 def _is_clear_secret(value: Any) -> bool:

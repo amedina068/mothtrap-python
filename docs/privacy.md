@@ -43,8 +43,8 @@ These values stay:
 - `True`, `False`, `None` and an empty value.
 - The value of a usual key, for example `author`, `className`, `possession`, `secretary`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
 - The value of a key that tells about a secret, when the value looks like no secret. Examples are `token_type: "bearer"`, `max_tokens: 4096` and `session_driver: "redis"`. If the value looks like a token, it becomes `[Filtered]`.
-- In an object such as `session` or `auth`, the fields that are not sensitive.
-- `code` and `key` in the data that your app writes, for example in `extra`. If the value is a random text of 16 or more characters, or a hash of 32 or more characters, it becomes `[Filtered]`. In the data of an OAuth request, for example next to `grant_type`, `code` always becomes `[Filtered]`.
+- In an object such as `session` or `auth`, the fields that are not sensitive. In these two objects, a random text of 16 or more characters also becomes `[Filtered]`, for example `login_web_59ba36` in the session. The value of a field that ends in `_id` stays, for example `payment_intent_id`.
+- `code` and `key` in the data that your app writes, for example in `extra`. If the value is a random text of 16 or more characters, or a hash of 32 or more characters, it becomes `[Filtered]`. A random text has a small letter, a capital and a digit in no order. It can also have punctuation, for example `4/0AX4XfWhz…`. A UUID, a date and the name of a file are not random texts. In the data of an OAuth request, for example next to `grant_type`, `code` always becomes `[Filtered]`.
 
 If the name of a context is a sensitive key, for example `password`, each field of the context becomes `[Filtered]`.
 
@@ -85,7 +85,7 @@ Your app waits while the rules read an event, so the rules read a limited number
 | The body of the request | 50,000 characters more |
 | The other data of the request, for example the headers | 30,000 characters more |
 
-Some characters need more work, so each one counts more than one time: `@`, `:`, `=`, `%`, `\`, quotes, brackets, long groups of digits, and names such as `token`. A text that does not fit becomes `[Truncated]`. The message, the exceptions and the tags come first, and the breadcrumbs come last. The request has its own limits, so a client cannot use the limit of your app.
+Some characters need more work, so each one counts more than one time: `@`, `:`, `=`, `%`, `\`, quotes, brackets, long groups of digits, and names such as `token`. A text that does not fit becomes `[Truncated]`. The message, the exceptions and the tags come first. The contexts, `extra`, the breadcrumbs and the local variables come next. In this group, a small value comes before a large one, so one large value does not remove the id of an order. The request has its own limits, so a client cannot use the limit of your app.
 
 A usual event is far below the limits. The rules also stop after 0.5 seconds of processor time.
 
