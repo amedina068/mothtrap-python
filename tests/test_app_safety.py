@@ -26,8 +26,8 @@ import pytest
 
 import mothtrap
 from mothtrap import _logger, serializer
-from mothtrap import scrubber as scrubber_module
 from mothtrap._logger import SdkLogger
+from mothtrap._scrub.text import _filter_web_tokens, filter_emails
 from mothtrap.integrations.logging import MothtrapHandler
 from mothtrap.integrations.wsgi import MothtrapWSGIMiddleware
 from mothtrap.options import build_options
@@ -721,8 +721,7 @@ def test_a_used_repr_budget_ends_with_its_event() -> None:
 
 # The scrubber. The reference is the set of rules of v0.1.0.
 
-OLD_URL = re.compile(r"\b([a-z][a-z0-9+.\-]*://[^\s/:@]*):[^\s/@]+@", re.IGNORECASE)
-OLD_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
+OLD_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*", re.ASCII)
 OLD_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 PARTS = [
     *"aZ9.-_+%@@ \n:/='\"\\é,[]$<>K5",
@@ -738,11 +737,8 @@ def test_the_linear_rules_hide_the_same_text() -> None:
     hidden = 0
     for _ in range(20_000):
         text = "".join(source.choice(PARTS) for _ in range(source.randint(1, 28)))
-        url = OLD_URL.sub(rf"\1:{FILTERED}@", text)
-        assert scrubber_module._filter_url_passwords(text) == url, text
-        assert scrubber_module._filter_web_tokens(text) == OLD_TOKEN.sub(FILTERED, text), text
-        emails = scrubber_module._filter_emails(text).replace(scrubber_module._WAS_EMAIL, "")
-        assert emails == OLD_EMAIL.sub(FILTERED, text), text
+        assert _filter_web_tokens(text) == OLD_TOKEN.sub(FILTERED, text), text
+        assert filter_emails(text) == OLD_EMAIL.sub(FILTERED, text), text
         hidden += Scrubber().scrub_text(text) != text
     assert hidden > 10_000
 

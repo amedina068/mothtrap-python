@@ -26,15 +26,27 @@
 
 ## Keys that the scrubber filters
 
+The SDK has the rules of the Mothtrap server. The tests of the SDK run the cases of the server. The SDK also keeps the rules that version 0.5.0 had, so it can filter more than the server.
+
+The value of a sensitive key becomes `[Filtered]`. Upper case, `-`, `_` and camel case make no difference, for example `dbPass`.
+
 | Rule | Words |
 |---|---|
-| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `credential`, `cvc`, `passcode`, `access_code` and more |
-| The word is a whole part of the key, for example `otp_code` | `sig`, `otp`, `pin`, `sid` |
+| The key contains the word | `password`, `token`, `secret`, `session`, `cookie`, `signature`, `jwt`, `bearer`, `sessid`, `credential`, `passcode`, `access_code` and more |
+| The word is a whole part of the key, for example `otp_code` | `sig`, `otp`, `pin`, `sid`, `cvc` |
 | The key contains the word, but not in a usual name such as `className` or `goodsNumber` | `ssn`, `dsn` |
 | The word is the last part of the key | `pass` |
-| The word is the whole key or its last part, for example `user[code]` | `code`, `key` |
+| The word is the whole key or its last part, for example `user[code]` | `clave`. In the request, also `code` and `key` |
 
-Usual keys stay, for example `author`, `className`, `possession`, `secretary`, `token_count`, `session_minutes`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
+These values stay:
+
+- `True`, `False`, `None` and an empty value.
+- The value of a usual key, for example `author`, `className`, `possession`, `secretary`, `status_code`, `error.code` and `sort[key]`. The file [`tests/keys.json`](../tests/keys.json) has more examples.
+- The value of a key that tells about a secret, when the value looks like no secret. Examples are `token_type: "bearer"`, `max_tokens: 4096` and `session_driver: "redis"`. If the value looks like a token, it becomes `[Filtered]`.
+- In an object such as `session` or `auth`, the fields that are not sensitive.
+- `code` and `key` in the data that your app writes, for example in `extra`. If the value is a random text of 16 or more characters, or a hash of 32 or more characters, it becomes `[Filtered]`. In the data of an OAuth request, for example next to `grant_type`, `code` always becomes `[Filtered]`.
+
+If the name of a context is a sensitive key, for example `password`, each field of the context becomes `[Filtered]`.
 
 `scrub_fields` adds words. `scrub_allow` keeps the exact name of a key, and upper case, `-` and `_` do not count. If a name is in both options, the scrubber filters it. The rules for the values still apply to an allowed key.
 
@@ -42,18 +54,48 @@ Usual keys stay, for example `author`, `className`, `possession`, `secretary`, `
 
 These rules apply to each text of the event, also to the log messages, the source lines and the local variables.
 
-- Email addresses and card numbers. In the user that you give, email addresses stay. A number that starts with 0, 1 or 20 is not a card number.
-- `Bearer` tokens, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
-- The user info of a URL: all the text before the last `@` of `https://user:password@host`. With no scheme, a host must follow the `@`, for example in `admin:PASSWORD@proxy:8080`. The text `queue:emails@redis` stays.
-- The secret in the webhook URL of a Microsoft Teams workflow (`sig`) or of Google Chat (`key` and `token`). This also applies in JSON text with `\u0026` in place of `&`, and when the URL is percent-encoded.
-- A secret in a percent-encoded text, for example `next=https%3A%2F%2Fh.test%2F%3Ftoken%3DTOKEN`. Then no part of this text goes out.
-- The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab.
-- The value after a sensitive key: `key=value` and `"key": "value"`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
-- The value in `password: value1`, when it has 6 or more characters with a letter and a digit.
+- Card numbers: 13 to 19 digits with a correct check digit. A number that starts with 0, 1 or 20 is not a card number. In the user, the number must also have the first digits and the length of a card brand.
+- Email addresses. In the user, in the headers and in the fields of a request body, an email address stays. But the scrubber filters it in `Referer`, in `Origin` and in a body that is a text. The names that your app gives also keep it, for example `logger` and `server_name`.
+- `Bearer` tokens, `Basic` credentials, JSON Web Tokens, Mothtrap keys, and bcrypt and Argon2 hashes.
+- The login in a URL. All the text between `://` and the last `@` of `https://user:password@host` becomes `[Filtered]`.
+- The login in `user:password@db.example.com` and in `admin:password@proxy:8080`. In the user, the name before the password stays. The text `queue:emails@redis` stays.
+- The secret in a webhook URL of Slack, Discord, Telegram, Zapier, Make, Microsoft Teams or Google Chat. This also applies in JSON text and when the URL is percent-encoded.
+- The keys of Stripe, OpenAI, Anthropic, GitHub, AWS, Slack, Google and GitLab, and private keys in PEM form, also with no END line.
+- The value after a sensitive key: `key=value`, `"key": "value"`, `<password>x</password>`, `--password=x` and `--password x`. The rule also applies in the value of another key, for example `url='https://host/?api_key=value'`.
+- The value in `password: value1`, when it looks like a secret. So `Invalid password: too short` stays.
 - The value of a placeholder with a sensitive name, for example `{password}`.
+- The sensitive keys of a text that is JSON, also when the JSON is cut or is in a JSON string.
+- A secret in a percent-encoded text, for example `next=https%3A%2F%2Fh.test%2F%3Ftoken%3DTOKEN`.
 
-The scrubber reads JSON in JSON to 4 levels. A deeper JSON text becomes `[Filtered]`.
+In a source line, the scrubber filters the known tokens, the login in a URL, `name=value` with no space around the `=`, and a text in quotes after `=`, for example `password = "x"`.
 
-A secret with no known form stays in the text. Remove it in `before_send`.
+If a rule fails, the text becomes `[Filtered]`, and the event still goes out.
+
+## The body of a request
+
+The rules read JSON text, the fields of a form and the elements of XML. In another text body, for example CSV text, a secret can have a form that no rule reads. If such a body has a word such as `password`, the full body becomes `[Filtered]`. The scrubber also looks for the word in the part of the body that does not go out.
+
+## The limit for one event
+
+Your app waits while the rules read an event, so the rules read a limited number of characters:
+
+| Part | Limit |
+|---|---|
+| The data that your app gives | 200,000 characters |
+| The body of the request | 50,000 characters more |
+| The other data of the request, for example the headers | 30,000 characters more |
+
+Some characters need more work, so each one counts more than one time: `@`, `:`, `=`, `%`, `\`, quotes, brackets, long groups of digits, and names such as `token`. A text that does not fit becomes `[Truncated]`. The message, the exceptions and the tags come first, and the breadcrumbs come last. The request has its own limits, so a client cannot use the limit of your app.
+
+A usual event is far below the limits. The rules also stop after 0.5 seconds of processor time.
+
+## What the scrubber does not find
+
+- A secret with no known form, for example `the password is x`.
+- A login with no scheme and no port before a host with no dot, for example `admin:x@proxy`.
+- A token of less than 32 characters in a URL path.
+- A value in a table that is not a request body, for example in CSV text or in the `value` of an HTML field.
+
+Remove these values in `before_send`.
 
 The Mothtrap server applies its own rules to each event.

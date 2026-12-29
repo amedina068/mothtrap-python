@@ -17,6 +17,7 @@ import pytest
 
 import mothtrap
 from mothtrap._request import RequestInfo
+from mothtrap._scrub.source import Budget
 from mothtrap.scrubber import FILTERED
 
 from .conftest import events, only_event
@@ -397,7 +398,7 @@ def test_the_credentials_of_the_user_never_go_out(memory: mothtrap.MemoryTranspo
             **filtered,
             "profile": {"email": "ana@example.com", "deep": filtered},
             "note": f"card {FILTERED} password={FILTERED} of ana@example.com",
-            "site": f"https://{FILTERED}@example.com/x",
+            "site": f"https://ana:{FILTERED}@example.com/x",
         },
     }
 
@@ -586,8 +587,11 @@ SMALL = {f"old{n}": "y" * 900 for n in range(90)}
 
 @pytest.mark.parametrize("part", ["exception", "extra", "message", "notes", "user", "all"])
 def test_2_mb_of_new_data_never_cost_the_data_of_the_app(
-    memory: mothtrap.MemoryTransport, part: str
+    memory: mothtrap.MemoryTransport, part: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # This test is about the size of an event, not about the limit of the scrubber.
+    monkeypatch.setattr(Budget, "EVENT", 100_000_000)
+    monkeypatch.setattr(Budget, "SECONDS", 60.0)
     start(memory, logging_event_level=logging.ERROR, send_exception_properties=True)
     parts = {part, *(("exception", "extra", "message", "notes", "user") if part == "all" else ())}
     for key, value in SMALL.items():

@@ -256,8 +256,6 @@ def test_cut_and_safe_repr() -> None:
         "PHPSESSID",
         "otp_code",
         "user[pin]",
-        "code",
-        "redis.key",
         "SENTRY_DSN",
     ],
 )
@@ -277,7 +275,7 @@ def test_extra_words() -> None:
 
 
 def test_the_scrubber_filters_values_of_sensitive_keys_at_all_depths() -> None:
-    value = Scrubber().scrub(
+    value = Scrubber().scrub_deep(
         {"user": {"password": "hunter2", "name": "Ana"}, "list": [{"token": 1}]}
     )
     assert value == {
@@ -287,8 +285,8 @@ def test_the_scrubber_filters_values_of_sensitive_keys_at_all_depths() -> None:
 
 
 def test_the_scrubber_filters_card_numbers() -> None:
-    assert Scrubber().scrub("card 4111 1111 1111 1111 ok") == f"card {FILTERED} ok"
-    assert Scrubber().scrub("order 1234567890123") == "order 1234567890123"
+    assert Scrubber().scrub_deep("card 4111 1111 1111 1111 ok") == f"card {FILTERED} ok"
+    assert Scrubber().scrub_deep("order 1234567890123") == "order 1234567890123"
 
 
 @pytest.mark.parametrize(
@@ -366,7 +364,7 @@ def test_the_body_rules() -> None:
 
 def test_filter_json_keys_with_nested_values() -> None:
     text = '{"secret": {"a": [1, "}"]}, "token": 5, "ok": "y", "x'
-    out = Scrubber().filter_json_keys(text)
+    out = Scrubber().scrub_body(text)
     assert out.startswith('{"secret": "[Filtered]", "token": "[Filtered]", "ok": "y"')
 
 

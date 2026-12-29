@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 
 from mothtrap import _logger
 from mothtrap.options import Options
-from mothtrap.serializer import MAX_KEYS, cut, serialize
+from mothtrap.serializer import MAX_KEYS, cut, cut_body, serialize
 
 SMALL_BODY = 10 * 1024
 LARGE_BODY = 64 * 1024
@@ -122,10 +122,10 @@ def read_body(
     try:
         decoded = json.loads(text) if text.strip() else None
     except (ValueError, RecursionError):
-        return cut(text, 1024), None
+        return cut_body(text), None
     if isinstance(decoded, (dict, list)):
         return serialize(decoded), None
-    return (cut(text, 1024), None) if text else (None, None)
+    return (cut_body(text), None) if text else (None, None)
 
 
 def trace_from(traceparent: str | None) -> dict[str, str] | None:

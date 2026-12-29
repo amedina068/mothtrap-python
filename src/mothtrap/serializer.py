@@ -109,6 +109,8 @@ class CutText(str):
     source: str
     # True when ``source`` is the full text.
     is_full: bool
+    # For a body: all the text after the cut. A word in it can tell about a secret before the cut.
+    rest: str = ""
 
 
 # The number of characters that the scrubber reads after a cut.
@@ -134,6 +136,14 @@ def cut(text: str, max_length: int) -> str:
     out = CutText(source[: max_length - 3] + "...")
     out.source = source[: max_length + CUT_MARGIN]
     out.is_full = is_full and len(out.source) == len(source)
+    return out
+
+
+def cut_body(text: str) -> str:
+    """Cuts a body that is a text. The scrubber also looks at the text after the cut."""
+    out = cut(text, MAX_STRING)
+    if type(out) is CutText and type(text) is not CutText:
+        out.rest = text[MAX_STRING - 3 :]
     return out
 
 

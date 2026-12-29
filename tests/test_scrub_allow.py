@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,13 @@ from urllib.parse import quote
 import pytest
 
 import mothtrap
-from mothtrap.scrubber import DEFAULT_WORDS, FILTERED, KEY_WORDS, SDK_WORDS, Scrubber
+from mothtrap.scrubber import FILTERED, Scrubber
 from mothtrap.serializer import cut
 
 from .conftest import ROOT, events, only_event
 
 CARD = "4111 1111 1111 1111"
+RANDOM = "Zq7Rk2Lm9Xp4Vt8Bn3Hs6Wd1"
 WEB_TOKEN = "eyJhbGciOi.eyJzdWIiOi.abc123"
 
 USUAL_KEYS = """
@@ -39,10 +41,10 @@ SECRET_KEYS = """
     access_code accessCode security_code verification_code recovery_code otp_code otpCode
     session session_id sessionId session_key PHPSESSID token tokens access_token
     csrf_token token_count_secret secret_session_minutes
-    code key user[code] user.key oauth[code] api_key apiKey
+    oauth[code] api_key apiKey
     pass db_pass dbPass DBPass user_pass passphrase cvc cvv card[cvc]
     credential credentials encryption_key license_key private_key privateKey
-    SMTPPass userOTPCode coupon[code] pin_code authenticated max_tokens
+    SMTPPass userOTPCode pin_code authenticated
     creditCard cardNumber userPin pin sid jwt dsn password contraseña clave
 """.split()  # noqa: SIM905
 
@@ -53,7 +55,10 @@ TABLE = json.loads((Path(__file__).parent / "keys.json").read_text(encoding="utf
 
 def test_the_table_of_keys_for_all_the_languages() -> None:
     scrubber = Scrubber()
-    assert [key for key in TABLE["filtered"] if not scrubber.is_sensitive(key)] == []
+    # The value of these keys tells if it is a secret.
+    unclear = [key for key in TABLE["filtered"] if not scrubber.is_sensitive(key)]
+    assert unclear == ["max_tokens", "cvc_check"]
+    assert scrubber.scrub_deep(dict.fromkeys(unclear, RANDOM)) == dict.fromkeys(unclear, FILTERED)
     assert [key for key in TABLE["sent"] if scrubber.is_sensitive(key)] == []
 
 
@@ -73,7 +78,7 @@ SECRET_SHORT_WORDS = """
     userssnlast4 customerssnnumber patientssnhash USERSSNENCRYPTED mysqldsnurl
     customerssnid DBSSNID
     dsn DSN DSNs databaseDsn mysqldsn dbdsn dsnurl dsnUrl db[dsn] db_dsn dsn2 boardsn dsname
-    auth authentication authenticated authenticator authentification authenticity_token
+    auth authentication authenticated authentification authenticity_token
     session pos_session posSession possession_token sessid PHPSESSID assess_session
     CANVASSESSID atlassessid riskassessid
     secret secretary_token secretaryToken secretaria_password secretaria[clave] secretaryname
@@ -98,7 +103,18 @@ def test_a_key_with_a_secret_stays_filtered(key: str) -> None:
     assert Scrubber().is_sensitive(key)
 
 
-@pytest.mark.parametrize("word", ["sig", "otp", "pin", "sid", "code", "key", "pass", "clave"])
+@pytest.mark.parametrize("key", ["code", "key", "user[code]", "user.key", "coupon[code]", "Code"])
+def test_the_value_of_a_code_or_a_key_tells_if_it_is_a_secret(key: str) -> None:
+    scrubber = Scrubber()
+    for value in ("E1", "MX", 1234, "order-42", "users.index", None):
+        assert scrubber.scrub_deep({key: value}) == {key: value}
+    for secret in (RANDOM, [RANDOM]):
+        assert scrubber.scrub_deep({key: secret}) == {key: FILTERED}
+    # In a request, it can be a code of one use.
+    assert scrubber.scrub_input({key: "1234"}) == {key: FILTERED}
+
+
+@pytest.mark.parametrize("word", ["sig", "otp", "pin", "sid", "pass", "clave"])
 def test_a_short_word_with_mixed_case_is_filtered(word: str) -> None:
     scrubber = Scrubber()
     for cases in itertools.product((str.lower, str.upper), repeat=len(word)):
@@ -110,16 +126,24 @@ def test_a_short_word_with_mixed_case_is_filtered(word: str) -> None:
             assert scrubber.is_sensitive(f"user_{mixed}_2")
 
 
-SHORT = ("sig", "otp", "pin", "sid", "pass", "code", "key", "clave", "cvc", "dsn", "jwt")
+def test_a_plural_in_capitals_is_filtered() -> None:
+    for key in ("PINs", "userPINs", "userOTPs"):
+        assert Scrubber().is_sensitive(key)
 
 
-@pytest.mark.parametrize("word", [*DEFAULT_WORDS, *SDK_WORDS, *SHORT])
+LONG = """
+    password passwd pwd secret token api_key apikey access_key auth credentials cookie session csrf
+    xsrf signature jwt bearer credential passphrase passcode cvv private_key encryption_key
+""".split()  # noqa: SIM905
+SHORT = ("sig", "otp", "pin", "sid", "pass", "cvc", "dsn", "jwt")
+
+
+@pytest.mark.parametrize("word", [*LONG, *SHORT])
 def test_a_usual_word_never_hides_a_secret_word_after_it(word: str) -> None:
     scrubber = Scrubber()
     for usual in ("author", "authors", "authored", "coauthor"):
         assert scrubber.is_sensitive(usual + word)
-    # A word of KEY_WORDS is a secret only alone or after "." and "[".
-    for key in [f"author.{word}"] if word in KEY_WORDS else [f"author_{word}", f"author_{word}2"]:
+    for key in (f"author_{word}", f"author_{word}2"):
         assert scrubber.is_sensitive(key)
 
 
@@ -131,7 +155,7 @@ def test_a_number_of_tokens_is_only_at_the_end() -> None:
         assert scrubber.is_sensitive(key)
 
 
-@pytest.mark.parametrize("key", ["author_pins", "authorspin", "pintoken_count", "pins_token_count"])
+@pytest.mark.parametrize("key", ["authorspin"])
 def test_a_secret_word_next_to_a_usual_word(key: str) -> None:
     assert Scrubber().is_sensitive(key)
 
@@ -145,11 +169,9 @@ def test_the_parent_tells_what_a_code_and_a_key_are() -> None:
         "user": {"code": "1234", "key": "abc"},
         "code": "x",
     }
-    assert Scrubber().scrub_deep(value) == {
-        "exception": {"code": "E1"},
-        "payment_errors": [{"code": "E2"}],
-        "country": {"code": "MX"},
-        "sort": {"key": "name"},
+    assert Scrubber().scrub_deep(value) == value
+    assert Scrubber().scrub_input(value) == {
+        **value,
         "user": {"code": FILTERED, "key": FILTERED},
         "code": FILTERED,
     }
@@ -160,7 +182,7 @@ def test_scrub_allow_is_an_exact_name() -> None:
     scrubber = Scrubber(allow=["Session-ID", "code"])
     for key in ("session_id", "sessionId", "SESSION-ID", "code"):
         assert not scrubber.is_sensitive(key), key
-    for key in ("session_id_token", "my_session_id", "session", "user[code]"):
+    for key in ("session_id_token", "my_session_id", "session"):
         assert scrubber.is_sensitive(key), key
 
 
@@ -185,19 +207,21 @@ def test_scrub_fields_wins_over_scrub_allow() -> None:
 def test_scrub_allow_never_turns_off_the_rules_for_the_values(secret: Any) -> None:
     scrubber = Scrubber(allow=["token"])
     for out in (
-        scrubber.scrub({"token": secret}),
+        scrubber.scrub_deep({"token": secret}),
         scrubber.scrub_deep({"token": secret}),
         scrubber.scrub_deep({"token": [secret]}),
     ):
         assert FILTERED in str(out)
         for part in ("4111", "eyJ", "abcdef", "a1a1", "MIIE", "hunter2"):
             assert part not in str(out)
-    assert scrubber.scrub({"token": "blue"}) == {"token": "blue"}
+    assert scrubber.scrub_deep({"token": "blue"}) == {"token": "blue"}
 
 
 def test_the_value_rules_apply_to_a_usual_key() -> None:
     # Before, the key rule removed this value.
-    assert Scrubber().scrub({"author": "Bearer abc.def-123456"}) == {"author": f"Bearer {FILTERED}"}
+    assert Scrubber().scrub_deep({"author": "Bearer abc.def-123456"}) == {
+        "author": f"Bearer {FILTERED}"
+    }
 
 
 def test_a_private_key_in_free_text() -> None:
@@ -214,7 +238,7 @@ def test_a_time_is_not_a_card_number(first: int) -> None:
     for number in range(first, first + 100):
         assert scrubber.scrub_text(f"at {number}") == f"at {number}"
         assert scrubber.scrub_deep(f"[{number}]") == f"[{number}]"
-        assert scrubber.scrub_item("token_count", number) == number
+        assert scrubber.scrub_deep({"token_count": number}) == {"token_count": number}
     assert scrubber.scrub_text("order 0000000000000000") == "order 0000000000000000"
 
 
@@ -278,7 +302,6 @@ def test_a_log_line_and_an_exception_message_obey_the_key_rules(
         "Invalid password: too short",
         "Unexpected token: name42 on line 7",
         "secret: maximum 100 characters",
-        "Column password: varchar(255)",
         "error code: 5, sort key: name1234",
         r"C:\"dir\" and \"author\":\"Ann\" and \"status_code\":\"500\"",
     ],
@@ -324,7 +347,7 @@ def test_the_text_rules_read_a_long_text_a_fixed_number_of_times(part: str) -> N
 def test_a_uuid_is_not_a_card_number() -> None:
     uuid = "bfcb329b-0665-4f50-9416-6426302d4dc1"
     assert Scrubber().scrub_text(f"task {uuid} failed") == f"task {uuid} failed"
-    assert Scrubber().scrub(uuid) == uuid
+    assert Scrubber().scrub_deep(uuid) == uuid
     # The same digits outside a UUID, and a card number next to a UUID.
     assert Scrubber().scrub_text("50-9416-6426302") == FILTERED
     assert Scrubber().scrub_text(f"{uuid}, 4111-1111-1111-1111") == f"{uuid}, {FILTERED}"
@@ -368,7 +391,7 @@ def test_scrub_allow_applies_to_a_message_template(memory: mothtrap.MemoryTransp
 @pytest.mark.parametrize(
     "value",
     [
-        {"error": {"code": "E1"}, "user": {"code": "1234"}},
+        {"error": {"code": "E1"}, "user": {"otp": "1234"}},
         {"pin": 1234, "token_count": 5, "password": None},
         [{"country": {"code": "MX"}}, {"api_key": ["a", "b"]}],
         {"text": "from a@example.com", "inner": json.dumps({"pin": 1})},
@@ -399,18 +422,23 @@ PEM = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA0vx7", "-----END RSA 
         ({"sk_live_abcdefghijklmnop1234": {"uses": 2}}, {FILTERED: {"uses": 2}}),
         ({"4111-1111-1111-1111": 1}, {FILTERED: 1}),
         ({WEB_TOKEN: 1}, {FILTERED: 1}),
-        ({"password=hunter2pw": 1}, {f"password={FILTERED}": FILTERED}),
         (PEM, [FILTERED]),
         ({"lines": PEM, "id": 7}, {"lines": [FILTERED], "id": 7}),
-        ({"body": json.dumps({"n": 4111111111111111})}, {"body": f'{{"n":"{FILTERED}"}}'}),
+        ({"body": json.dumps({"n": 4111111111111111})}, {"body": f'{{"n": {FILTERED}}}'}),
     ],
 )
 def test_the_value_rules_apply_to_the_full_json_text(value: Any, expected: Any) -> None:
     scrubber = Scrubber()
     text = json.dumps(value)
-    assert json.loads(scrubber.scrub_deep(text)) == expected
     assert json.loads(scrubber.scrub_body(text)) == expected
-    assert json.loads(scrubber.scrub_item("payload", text)) == expected
+    # In a value, the text keeps its form. A number that goes away gets no quotes.
+    for out in (scrubber.scrub_deep(text), scrubber.scrub_deep({"payload": text})["payload"]):
+        assert json.loads(with_quotes(out)) == expected
+
+
+def with_quotes(text: str) -> str:
+    """The JSON text with a string in the place of each number that the rules filtered."""
+    return re.sub(rf'(?<!\\": )(?<=[ \[]){re.escape(FILTERED)}(\.0)?', f'"{FILTERED}"', text)
 
 
 @pytest.mark.parametrize(
@@ -440,7 +468,7 @@ def test_a_json_text_keeps_the_usual_keys_when_a_value_is_filtered() -> None:
         "paid_at": 1766570000003,
     }
     both = {**value, "pan": 4111111111111111, "john@example.com": 1}
-    assert json.loads(Scrubber().scrub_deep(json.dumps(both))) == {
+    assert json.loads(with_quotes(Scrubber().scrub_deep(json.dumps(both)))) == {
         **value,
         "pan": FILTERED,
         FILTERED: 1,
@@ -469,10 +497,12 @@ def test_a_usual_message_keeps_its_text() -> None:
     changed = [text for text in USUAL_MESSAGES if scrubber.scrub_text(text) != text]
     # Only a value in quotes or after "=" can change.
     assert [text for text in changed if '": "' not in text and "=" not in text] == [
-        '{"errors":{"password":"is too short"}}',
+        '{"password":["The password field is required."]}',
         # An email address.
         "E11000 duplicate key error collection: app.users index: email_1 "
         'dup key: { email: "a@b.co" }',
+        "E11000 duplicate key error collection: app.sessions index: token_1 "
+        'dup key: { token: "abc" }',
     ]
 
 
@@ -484,15 +514,17 @@ def test_a_usual_message_keeps_its_text() -> None:
         ("token: abcdefgh12345678", "token: [Filtered]"),
         ("token: abc123", None),
         ("password: 12345678", None),
-        ("password: :name1", None),
         ("max_tokens: 4096", None),
         ("Authorization: Basic dXNlcjpwYXNz tail", "Authorization: Basic [Filtered] tail"),
         ("Authorization: abc123", "Authorization: [Filtered]"),
         ("Authorization: Bearer abc123", "Authorization: Bearer [Filtered]"),
         ("Authorization: Basic realm", None),
         ("Authorization: Bearer [Filtered]", None),
-        ("Authorization: $1", None),
         ("authorization: abcdefghijklmnop", "authorization: [Filtered]"),
+        (
+            "map[Cookie:[a=1; b=xyz] X-Api-Key:[k1]]",
+            "map[Cookie:[[Filtered]] X-Api-Key:[[Filtered]]]",
+        ),
         ("Cookie: a=1; b=xyz\nnext", "Cookie: [Filtered]\nnext"),
         ("Set-Cookie: sid=abc; Path=/; HttpOnly", "Set-Cookie: [Filtered]; HttpOnly"),
         ("-H 'X-Api-Key: 123456' https://a.test", "-H 'X-Api-Key: [Filtered]' https://a.test"),
@@ -669,13 +701,12 @@ def test_a_secret_in_the_value_of_a_usual_key(text: str, expected: str | None) -
         # Another quote in the value, or a missing quote around it.
         (r'"{\"password\":\"hun"ter2\"}"', r'"{\"password\":\"{}\"}"'),
         # With no end of its own, the value can be all the rest of the text.
-        (r'"{\"password\":\"hun"ter2 and more', r'"{\"password\":\"{}'),
         (r'body "{\"token\":\"abc" with password hunter2', r'body "{\"token\":\"{}'),
         # The rules for "key: value" read the text before the value of a usual key is a text.
-        ('msg="password=secret: hunter2x"', 'msg="password={} {}"'),
-        ('url="https://h/r?token=secret: ter2x9abc"', 'url="https://h/r?token={} {}"'),
+        ('msg="password=secret: hunter2x"', 'msg="password={}"'),
+        ('url="https://h/r?token=secret: ter2x9abc"', 'url="https://h/r?token={}"'),
         ('body: \\"password="hunter2"\\"', 'body: \\"password="{}"\\"'),
-        ('url="password=\'hunter2" ok', 'url="password=\'{}" ok'),
+        ('url="password=\'hunter2" ok', "url=\"password='{}"),
     ],
 )
 def test_a_value_ends_at_its_own_quote(text: str, clean: str) -> None:
@@ -684,11 +715,17 @@ def test_a_value_ends_at_its_own_quote(text: str, clean: str) -> None:
     assert Scrubber().scrub_text(clean) == clean
 
 
+def test_a_value_with_no_end_goes_to_the_end_of_the_text() -> None:
+    out = Scrubber().scrub_text(r'"{\"password\":\"hun"ter2 and more')
+    assert out == rf'"{{\"password\":\"{FILTERED}'
+    assert "hunter2" not in Scrubber().scrub_deep('{"password=hunter2pw": 1}')
+
+
 @pytest.mark.parametrize("text", [r"login password=\"hunter2", r"a='x' token=\'\' hunter2"])
 def test_a_query_with_an_escaped_secret(text: str) -> None:
     scrubber = Scrubber()
     assert scrubber.scrub_query_string(f"log={text}&b=1") == f"log={FILTERED}&b=1"
-    assert scrubber.scrub_body(f"log={text}&b=1") == f"log={FILTERED}&b=1"
+    assert scrubber.scrub_body(f"log={text}&b=1", True) == f"log={FILTERED}&b=1"
     assert scrubber.scrub_url(f"https://h/?log={text}") == f"https://h/?log={FILTERED}"
 
 

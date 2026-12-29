@@ -4,9 +4,26 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
-- The secret in the webhook URL of a Microsoft Teams workflow or of Google Chat could go out, for example when JSON text had `\u0026` in place of `&`. The values of `sig`, `key` and `token` of these URLs are now `[Filtered]` in these forms too. The Mothtrap server has the same rule. In the query of another URL, the rest of the webhook URL now stays. Before, the full URL became `[Filtered]`.
+- The secret in the webhook URL of Slack, Discord, Telegram, Zapier, Make or Microsoft Teams could go out in a message or in a URL. It is now `[Filtered]`. This also applies to `sig`, `key` and `token` in the URL of a Microsoft Teams workflow or of Google Chat, when JSON text has `\u0026` in place of `&`.
+- The scrubber finds more secrets in a text: the value of a command option such as `--api-key x`, `Basic` credentials, the token of a Telegram bot, `Key (token)=(x)` in the message of a database, and all the cookies of a `Cookie` header.
+- A private key with no END line is now `[Filtered]` also when other text is between its lines, for example the time of a log. A text that only names the BEGIN line stays.
+- If a request body is text in a form that no rule reads, for example CSV text, and it has a word such as `password`, the full body becomes `[Filtered]`.
+
+### Changed
+
+- The scrubber now has the same rules as the Mothtrap server. The tests run the cases of the server. The rules of version 0.5.0 that find more secrets stay.
+- More data that is no secret stays: `True`, `None` and empty values, `token_type: "bearer"`, `max_tokens: 4096`, `session_driver: "redis"`, and `code` and `key` in the data that your app writes when the value is no random text.
+- An object with the name `auth` or `session` keeps its fields. Only its sensitive fields become `[Filtered]`. Before, the full object became `[Filtered]`.
+- **An event with very much text now has a limit.** The rules read about 200,000 characters of an event, 50,000 more of its request body, and 30,000 more of the other data of its request. A text that does not fit becomes `[Truncated]`. Before, an event with many long texts could use some seconds.
+- If a rule fails, the text becomes `[Filtered]`, and the event still goes out.
+- An email address in a text still becomes `[Filtered]`. In the user, in the headers and in the fields of a request body, it still stays.
+- In the user, the name in a login with a password stays, for example `admin:[Filtered]@proxy:8080`.
+
+### Removed
+
+- `Scrubber.scrub()`, `scrub_item()`, `filter_json_keys()`, `scrub_card_numbers()`, `scrub_name()`, and the functions and constants of `mothtrap.scrubber` with keys and words: `normalize_key()`, `split_key()`, `DEFAULT_WORDS`, `SDK_WORDS` and `KEY_WORDS`. The documentation did not name them.
 
 ## [0.5.0] - 2026-12-24
 
