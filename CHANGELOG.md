@@ -4,13 +4,21 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+In short:
+
+- The scrubber finds more secrets, for example the URL of a webhook and a private key with no END line.
+- In the data that your app writes, `code` and `key` with a usual value now stay visible, for example `code: "E1234"`. Version 0.5.0 filtered all of them. A random value with small letters, capitals and digits is still `[Filtered]`, and also a hash of 32 or more characters.
+- A large event keeps its small values, for example the id of an order. A long text becomes `[Truncated]` when the event has more than about 200,000 characters.
+- Some methods of `Scrubber` are gone. If your code uses `mothtrap.scrubber`, read "Removed".
+
 ### Security
 
 - The secret in the webhook URL of Slack, Discord, Telegram, Zapier, Make or Microsoft Teams could go out in a message or in a URL. It is now `[Filtered]`. This also applies to `sig`, `key` and `token` in the URL of a Microsoft Teams workflow or of Google Chat, when JSON text has `\u0026` in place of `&`.
 - The scrubber finds more secrets in a text: the value of a command option such as `--api-key x`, `Basic` credentials, the token of a Telegram bot, `Key (token)=(x)` in the message of a database, and all the cookies of a `Cookie` header.
 - A private key with no END line is now `[Filtered]` also when other text is between its lines, for example the time of a log. A text that only names the BEGIN line stays.
 - If a request body is text in a form that no rule reads, for example CSV text, and it has a word such as `password`, the full body becomes `[Filtered]`.
-
 - The scrubber also reads the exceptions, the frames and the breadcrumbs that your code gives to `capture_event()` as a tuple.
 - The scrubber reads the end of a long key and of a long header name. Before, a name with more than 200 characters could lose its last part, for example `_password`, and the value went out.
 

@@ -516,7 +516,7 @@ The SDK writes its problems to the Python logger `mothtrap` with the prefix `[mo
 
 | SDK | Python | Protocol | Oldest Mothtrap server |
 |---|---|---|---|
-| 0.2 to 0.5 | 3.10, 3.11, 3.12, 3.13, 3.14 | 1.3 | v0.4.0 |
+| 0.2 to 0.6 | 3.10, 3.11, 3.12, 3.13, 3.14 | 1.3 | v0.4.0 |
 
 Until version 1.0.0, the SDK also reads the old `RUSTYBAR_*` variables, and logs one warning for each.
 
