@@ -306,7 +306,8 @@ class _Serializer:
             if type(key) in _FAST_KEYS:
                 return str(key)
             if type(key) is bytes:
-                return repr(key[:200])
+                # cut() keeps the end of the name for the scrubber.
+                return repr(key[: 200 + CUT_MARGIN])
             key, name = _without_query(key)
             if name is not None:
                 return name

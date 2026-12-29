@@ -210,8 +210,7 @@ class Rules:
         has_state = jsontext.STATE in values
 
         def read(key: Any, value: Any) -> Any:
-            if type(key) is CutText and not key.is_full:
-                # The rules cannot read the end of the name.
+            if _is_unknown(key):
                 return value if _is_plain(value) else FILTERED
             name = full_name(key)
             rules = self.of_input() if is_oauth and keys.is_code(name) else self
@@ -257,7 +256,7 @@ class Rules:
         if not isinstance(value, dict):
             return self.entry(name, value)
         self._is_over(len(name))
-        if not self._hides(name, value):
+        if not _is_unknown(key) and not self._hides(name, value):
             return self.under(name).deep(value, name)
         is_kept = self.has_app_word(name)
         return {
@@ -331,13 +330,14 @@ class Rules:
         out: dict[Any, Any] = {}
         others = self._with_emails()
         for name, value in headers.items():
-            lower = str(name).lower()
-            if lower in _SECRET_HEADERS:
+            full = full_name(name)
+            lower = full.lower()
+            if lower in _SECRET_HEADERS or _is_unknown(name):
                 out[name] = value if value == "" else FILTERED
                 continue
-            out[name] = (self if lower in _URL_HEADERS else others).entry(str(name), value)
+            out[name] = (self if lower in _URL_HEADERS else others).entry(full, value)
             if lower in _URL_HEADERS and isinstance(value, str) and out[name] != FILTERED:
-                out[name] = self._text_and(self.url, value, str(name))
+                out[name] = self._text_and(self.url, value, full)
         return out
 
     def crumb(self, data: Any) -> Any:
@@ -593,6 +593,11 @@ class Rules:
 def full_name(key: Any) -> str:
     """The name of a key from before its cut. Its end can tell that the value is a secret."""
     return key.source if type(key) is CutText else str(key)
+
+
+def _is_unknown(key: Any) -> bool:
+    """True when the SDK does not have the end of a very long key. Its value is a secret."""
+    return type(key) is CutText and not key.is_full
 
 
 def _is_clear_secret(value: Any) -> bool:

@@ -445,6 +445,45 @@ def test_a_json_text_with_no_escapes_in_a_value_has_its_keys_filtered() -> None:
         assert scrubber.scrub_text(text) == clean
 
 
+@pytest.mark.parametrize("value", RANDOM + USUAL)
+def test_escaped_json_has_the_same_rule_for_a_random_value(value: str) -> None:
+    scrubber = Scrubber()
+    for key in ("key", "code"):
+        for slash in ("/", r"\/"):
+            text = json.dumps({"id": 7, key: value}).replace("/", slash)
+            clean = text if value in USUAL else json.dumps({"id": 7, key: FILTERED})
+            # The text is in one JSON string, and then in two.
+            for _ in range(2):
+                text = json.dumps(text)[1:-1].replace("/", slash)
+                clean = json.dumps(clean)[1:-1].replace("/", slash)
+                assert scrubber.scrub_text(text) == clean
+                assert scrubber.scrub_text(f"sent {text} now") == f"sent {clean} now"
+
+
+@pytest.mark.parametrize("size", [195, 250, 1190, 1240, 3000])
+def test_the_end_of_a_long_name_tells_about_a_secret(
+    memory: mothtrap.MemoryTransport, size: int
+) -> None:
+    text = "a" * size + "_password"
+    for key in (text, text.encode()):
+        fields = {key: SECRET, "plan": "pro"}
+        event = send(
+            memory,
+            {
+                "extra": fields,
+                "contexts": {text: {"a": SECRET}},
+                "request": {"url": "https://a.test/", "body": fields, "headers": {text: SECRET}},
+            },
+        )
+        assert SECRET not in json.dumps(event)
+        assert event["extra"]["plan"] == "pro"
+        assert event["request"]["body"]["plan"] == "pro"
+    # A long name with no word for a secret keeps its value.
+    headers = {"a" * 300: "blue", b"b" * 300: "blue"}
+    event = send(memory, {"request": {"url": "https://a.test/", "headers": headers}})
+    assert list(event["request"]["headers"].values()) == ["blue", "blue"]
+
+
 def test_the_usual_fields_of_a_session_stay() -> None:
     session = {
         "user": "x",

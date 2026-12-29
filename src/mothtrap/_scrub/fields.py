@@ -116,6 +116,7 @@ _SHELL_QUOTE = re.compile(r"""'(?:\\'|"'")'""").match
 _LINE_BREAK = re.compile(r"[\r\n]").search
 _CLAVE = re.compile(r"clave\]?\Z", _NO_CASE).search
 _PORT = re.compile(r":[0-9]{1,5}(?!\w)").match
+_SLASH = re.compile(r"(?<!\\)\\+/").sub
 # The letters before a text in Python code: b"x" and rb"x".
 _PREFIX = re.compile("""[ \t]*(?:[bruf]|br|rb|fr|rf)(?=["'])""", re.IGNORECASE).match
 
@@ -298,6 +299,10 @@ class _Scan:
         found = stops.others(rest)
         text = found.group() if found else ""
         if key.secret is RANDOM:
+            if quote is not None and quote[0] == "\\":
+                # In JSON text that is a JSON string, a backslash is before the last quote and
+                # before "/".
+                text = _SLASH("/", text).rstrip("\\")
             return facts.is_random(_first_value(text) if quote is None else text)
         return facts.of(key.name).is_secret_text(_first_value(text) if quote is None else text)
 

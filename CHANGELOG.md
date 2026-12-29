@@ -12,7 +12,7 @@ All notable changes to the `mothtrap` package are in this file. The format follo
 - If a request body is text in a form that no rule reads, for example CSV text, and it has a word such as `password`, the full body becomes `[Filtered]`.
 
 - The scrubber also reads the exceptions, the frames and the breadcrumbs that your code gives to `capture_event()` as a tuple.
-- The scrubber reads the end of a long key. Before, a key with more than 200 characters could lose its last part, for example `_password`, and the value went out.
+- The scrubber reads the end of a long key and of a long header name. Before, a name with more than 200 characters could lose its last part, for example `_password`, and the value went out.
 
 ### Changed
 
