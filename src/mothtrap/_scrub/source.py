@@ -60,8 +60,15 @@ def is_digits(text: str) -> bool:
 
 
 # The rules start a search at each of these characters, so each one costs more.
-_MARKS = (("@", 7), (":", 15), ("=", 15), ("%", 15), ("\\", 23), ('"', 6), ("'", 6), (".", 3))
-_BRACKETS = (("[", 12), ("]", 12), ("{", 12), ("}", 12), ("<", 12))
+_MARKS = (
+    *(("@", 7), (":", 15), ("=", 15), ("%", 15), ("\\", 23), ('"', 6), ("'", 6), (".", 3)),
+    *(("[", 12), ("]", 12), ("{", 12), ("}", 12), ("<", 12)),
+)
+_SHORT = 128
+_SHORT_MARK = 15
+_ANY_MARK = re.compile(
+    r"[^\w\s,/\-]|\d{4}|token|secret|key|code|pass|auth|sk-|eyj|hook", re.ASCII | re.IGNORECASE
+).findall
 # The start of a token, and the names of secrets. The rules look at the text around each of them.
 _NAMES = (
     *((name, 32) for name in ("token", "secret", "key", "code", "pass", "auth", "cookie")),
@@ -76,7 +83,11 @@ _DIGITS = 16
 
 def cost(text: str) -> int:
     """The work of the rules for a text, as a number of usual characters."""
-    size = len(text) + sum(extra * text.count(mark) for mark, extra in _MARKS + _BRACKETS)
+    size = len(text)
+    if size < _SHORT:
+        # An event has many short texts, and a search for each mark costs more than the rules.
+        return size + _SHORT_MARK * len(_ANY_MARK(text))
+    size += sum(extra * text.count(mark) for mark, extra in _MARKS)
     lower = text.lower()
     size += sum(extra * lower.count(name) for name, extra in _NAMES)
     if _LONG_NUMBER(text):

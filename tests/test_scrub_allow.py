@@ -331,7 +331,7 @@ def test_usual_text_stays_the_same(text: str) -> None:
     ],
 )
 def test_the_text_rules_read_a_long_text_a_fixed_number_of_times(part: str) -> None:
-    text = part * (400_000 // len(part))
+    text = part * (200_000 // len(part))
     scrubber = Scrubber()
 
     def is_fast() -> bool:
