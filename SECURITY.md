@@ -25,6 +25,6 @@ One person maintains this project, so answers are not immediate. The maintainer 
 
 - The key goes only into the `Authorization` header, never into the URL or a log line. The SDK needs `https://` for a public host, and it never follows a redirect.
 - The `repr()` of the options and of the client does not show the key.
-- By default, the SDK sends no cookies, no `Authorization` header, no request body and no local variables. It sends only the id of the user.
+- By default, the SDK sends no cookies, no `Authorization` header, no request body and no local variables. It sends only the id and the IP address of the user that it finds.
 - The scrubber removes secrets before the event leaves the app. See [Privacy](docs/privacy.md).
 - The SDK has no dependencies.
